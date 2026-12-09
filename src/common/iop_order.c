@@ -174,6 +174,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {65.0f }, "finalscale", 0},
   { {66.0f }, "overexposed", 0},
   { {67.0f }, "rawoverexposed", 0},
+  { {67.25f }, "finalize", 0},     // resize, output sharpening and frame
   { {67.5f }, "dither", 0},
   { {68.0f }, "borders", 0},
   { {69.0f }, "watermark", 0},
@@ -301,6 +302,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {72.0f }, "finalscale", 0},
   { {73.0f }, "overexposed", 0},
   { {74.0f }, "rawoverexposed", 0},
+  { {74.5f }, "finalize", 0},       // resize, output sharpening and frame
   { {75.0f }, "dither", 0},
   { {76.0f }, "borders", 0},
   { {77.0f }, "watermark", 0},
@@ -427,6 +429,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {71.0f }, "clahe", 0},
   { {73.0f }, "overexposed", 0},
   { {74.0f }, "rawoverexposed", 0},
+  { {74.5f }, "finalize", 0},       // resize, output sharpening and frame
   { {75.0f }, "dither", 0},
   { {76.0f }, "borders", 0},
   { {77.0f }, "watermark", 0},
@@ -556,6 +559,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 72.0f }, "finalscale", 0 },
   { { 73.0f }, "overexposed", 0 },
   { { 74.0f }, "rawoverexposed", 0 },
+  { { 74.5f }, "finalize", 0 },       // resize, output sharpening and frame
   { { 75.0f }, "dither", 0 },
   { { 76.0f }, "borders", 0 },
   { { 77.0f }, "watermark", 0 },
@@ -685,6 +689,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 71.0f }, "clahe", 0 },
   { { 73.0f }, "overexposed", 0 },
   { { 74.0f }, "rawoverexposed", 0 },
+  { { 74.5f }, "finalize", 0 },       // resize, output sharpening and frame
   { { 75.0f }, "dither", 0 },
   { { 76.0f }, "borders", 0 },
   { { 77.0f }, "watermark", 0 },
@@ -784,6 +789,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
   _insert_before_after(iop_order_list, "blurs", "glow", FALSE);
+  _insert_before_after(iop_order_list, "dither", "finalize", TRUE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)
