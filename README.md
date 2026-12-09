@@ -32,6 +32,7 @@ if you use spektrafilm without print paper to make faux negatives, as I do, the 
 ### film highlights
 
 highlight reconstruction works per channel and assumes a neutral scene, so a light that clips in all three channels comes out white. this module takes the colour from the unclipped pixels around the light, gives it to the clipped pixels and keeps their luminance. when used with the highlight compression (scales the brightest channel down with a soft knee, using the same factor on all channels), a tone mapper (in my case spektrafilm) finally doesnt blow uniformly colored lights into white.
+
 <img width="393" height="238" alt="image" src="https://github.com/user-attachments/assets/eed99bc8-4b86-4134-90cf-feacbcbb8b10" />
 
 ### upscale
