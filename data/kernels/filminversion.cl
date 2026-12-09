@@ -50,6 +50,10 @@
 #define FI_BLUE_HUE_FULL_HI 310.0f
 #define FI_BLUE_HUE_ZERO_HI 340.0f
 #define FI_BLUE_FLOOR 0.5f
+// what to do with the protection weights, as in process_cl()
+#define FI_WEIGHTS_OWN 0
+#define FI_WEIGHTS_WRITE 1
+#define FI_WEIGHTS_READ 2
 
 static inline float fi_smoothstep01(const float t)
 {
@@ -144,6 +148,8 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
      timing, see _adjust_dyes() and _apply_timing()
    skin_protect, skin_hue, skin_range (radians) and skin_chroma are the skin
      protection, blue_protect the blue protection
+   wmode is one of FI_WEIGHTS_*, weights the buffer of each pixel's skin
+     and blue weights it writes or reads, two floats a pixel
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -165,11 +171,14 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float skin_protect, const float skin_hue, const float skin_range, const float skin_chroma,
               const float blue_protect,
               const int crosstalk, const float4 xt_r, const float4 xt_g, const float4 xt_b,
-              const float paper_white, const float4 midtone_gamma, const float4 mid_c)
+              const float paper_white, const float4 midtone_gamma, const float4 mid_c,
+              const int wmode, global float2 *weights)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
+  // the color path below has a float x of its own
+  const int pos = mad24(y, width, x);
 
   const float4 pix = readpixel(in, x, y);
 
@@ -225,7 +234,19 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     }
 
     float protect = 0.0f, blue = 0.0f;
-    if(skin_protect > 0.0f || blue_protect > 0.0f)
+    if(wmode == FI_WEIGHTS_READ)
+    {
+      const float2 w = weights[pos];
+      protect = skin_protect * w.x;
+      blue = blue_protect * w.y;
+    }
+    else if(wmode == FI_WEIGHTS_WRITE)
+    {
+      const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
+      weights[pos] = (float2)(fi_skin_weight(pre, skin_hue, skin_range, skin_chroma), fi_blue_weight(pre));
+      return;
+    }
+    else if(skin_protect > 0.0f || blue_protect > 0.0f)
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
       if(skin_protect > 0.0f) protect = skin_protect * fi_skin_weight(pre, skin_hue, skin_range, skin_chroma);

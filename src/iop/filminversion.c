@@ -19,6 +19,7 @@
 #include "bauhaus/bauhaus.h"
 #include "common/color_picker.h"
 #include "common/darktable.h"
+#include "common/gaussian.h"
 #include "common/iop_profile.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -28,6 +29,7 @@
 #include "develop/openmp_maths.h"
 #include "develop/pixelpipe_cache.h"
 #include "develop/pixelpipe_hb.h"
+#include "develop/tiling.h"
 #include "dtgtk/paint.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
@@ -235,7 +237,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(23, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(24, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -338,6 +340,9 @@ typedef struct dt_iop_filminversion_params_t
   // less subtractive saturation on blues and violets: at 1 they keep their
   // original saturation, above 1 they get less of it than they had
   float blue_protect;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "blue protection"
+  // softens the skin and blue protection masks, in percent of the image's
+  // shorter side, so grain and noise don't break them into speckles
+  float protect_smooth;       // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.2 $DESCRIPTION: "protection smoothing"
 } dt_iop_filminversion_params_t;
 
 
@@ -390,6 +395,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float skin_range; // radians
   float skin_chroma; // Oklab chroma where the protection reaches 0
   float blue_protect;
+  float protect_smooth; // percent of the image's shorter side
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
   float xt[3][4];       // rows: red, green, blue density; columns: cyan, magenta, yellow dye
@@ -458,7 +464,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *blue_protect, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
+  GtkWidget *blue_protect, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
   GtkWidget *timing_heading[3], *timing_shadows[3], *timing_midtones[3], *timing_highlights[3];
@@ -548,7 +554,7 @@ int legacy_params(dt_iop_module_t *self,
   // v18 without the dye crosstalk, v19 without the midtone gamma, v20
   // without the layer curves bypass, v21 without the skin saturation limit
   // (its default is the limit those versions had built in), v22 without
-  // the blue protection; all of those
+  // the blue protection, v23 without the protection smoothing; all of those
   // load doing nothing, so older
   // edits keep their look. Nothing older is carried
   // over: such an edit keeps the module on with default params, which
@@ -582,11 +588,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_chroma));
   else if(old_version == 22)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_protect));
+  else if(old_version == 23)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, protect_smooth));
+  // on by default for new edits only, so older ones keep their look
+  n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 23;
+  *new_version = 24;
   return 0;
 }
 
@@ -722,6 +732,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->skin_range = p->skin_range * (float)(M_PI / 180.0);
   t->skin_chroma = p->skin_chroma;
   t->blue_protect = p->blue_protect;
+  t->protect_smooth = p->protect_smooth;
   t->paper_white_at_one = p->paper_white_at_one;
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
@@ -1955,10 +1966,14 @@ static inline void _print_densities(const dt_aligned_pixel_t pix_in,
 // linear -> log10 density -> per-channel normalization -> pivot/slope
 // bridge -> H&D curve -> dye adjustment -> linear -> mid-gray anchor. The result is in print
 // primaries, see _output_matrix().
+//
+// weights, if not NULL, holds this pixel's skin and blue weights, already
+// smoothed, see _protection_weights(); otherwise the pixel's own are used.
 static inline void _process_print(const dt_aligned_pixel_t pix_in,
                                   dt_aligned_pixel_t print,
                                   const dt_iop_filminversion_data_t *const d,
-                                  const dt_iop_filminversion_frame_t *const frame)
+                                  const dt_iop_filminversion_frame_t *const frame,
+                                  const float *const weights)
 {
   if(d->mode == DT_FILMINVERSION_BW)
   {
@@ -1981,7 +1996,12 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     dt_aligned_pixel_t D_print = { 0.0f, 0.0f, 0.0f, 0.0f };
     _print_densities(pix_in, D_print, d, frame);
     float protect = 0.0f, blue = 0.0f;
-    if(d->tune.skin_protect > 0.0f || d->tune.blue_protect > 0.0f)
+    if(weights)
+    {
+      protect = d->tune.skin_protect * weights[0];
+      blue = d->tune.blue_protect * weights[1];
+    }
+    else if(d->tune.skin_protect > 0.0f || d->tune.blue_protect > 0.0f)
     {
       float pre[3];
       for(int c = 0; c < 3; c++)
@@ -2004,10 +2024,11 @@ static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
                                   dt_aligned_pixel_t pix_out,
                                   const dt_iop_filminversion_data_t *const d,
                                   const dt_iop_filminversion_frame_t *const frame,
-                                  const dt_colormatrix_t out_matrix)
+                                  const dt_colormatrix_t out_matrix,
+                                  const float *const weights)
 {
   dt_aligned_pixel_t print;
-  _process_print(pix_in, print, d, frame);
+  _process_print(pix_in, print, d, frame, weights);
   for(int r = 0; r < 3; r++)
     pix_out[r] = out_matrix[r][0] * print[0] + out_matrix[r][1] * print[1] + out_matrix[r][2] * print[2];
   pix_out[3] = pix_in[3];
@@ -2384,6 +2405,53 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
   dt_iop_gui_leave_critical_section(self);
 }
 
+// How far the skin and blue protection masks are softened, as the sigma of
+// a gaussian in pixels of this roi, or 0 when there is nothing to soften.
+// Relative to the image's shorter side, as grain does, so the preview, a
+// zoomed view and the export look alike.
+static float _protect_sigma(const dt_dev_pixelpipe_iop_t *const piece, const dt_iop_roi_t *const roi)
+{
+  const dt_iop_filminversion_data_t *const d = piece->data;
+  if(d->mode == DT_FILMINVERSION_BW || d->tune.protect_smooth <= 0.0f
+     || (d->tune.skin_protect <= 0.0f && d->tune.blue_protect <= 0.0f))
+    return 0.0f;
+  const float side = fminf(piece->buf_in.width, piece->buf_in.height);
+  const float sigma = d->tune.protect_smooth * 0.01f * side * roi->scale / piece->iscale;
+  // below that the blur would change next to nothing
+  return sigma >= 0.3f ? sigma : 0.0f;
+}
+
+// A pixel's skin and blue weights, before the protection amounts, read from
+// the print before the dye adjustment as _process_print() does
+static inline void _protection_weights(const dt_aligned_pixel_t pix_in, float w[2],
+                                       const dt_iop_filminversion_data_t *const d,
+                                       const dt_iop_filminversion_frame_t *const frame)
+{
+  dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+  _print_densities(pix_in, D, d, frame);
+  float pre[3];
+  for(int c = 0; c < 3; c++)
+    pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
+  w[0] = _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
+  w[1] = _blue_weight(pre);
+}
+
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  const float sigma = _protect_sigma(piece, roi_in);
+  // input and output, plus the two-channel weights and the blur's own
+  // buffers when the protection masks are softened
+  tiling->factor = sigma > 0.0f ? 3.5f : 2.0f;
+  tiling->factor_cl = tiling->factor;
+  tiling->maxbuf = 1.0f;
+  tiling->maxbuf_cl = 1.0f;
+  tiling->overhead = 0;
+  tiling->overlap = sigma > 0.0f ? (int)ceilf(4.0f * sigma) : 0;
+  tiling->align = 1;
+}
+
 void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
              const void *const restrict ivoid, void *const restrict ovoid,
              const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
@@ -2401,17 +2469,29 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   dt_colormatrix_t out_matrix;
   _output_matrix(self, piece, out_matrix);
 
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
+  const size_t npixels = (size_t)roi_out->height * roi_out->width;
+  const float sigma = _protect_sigma(piece, roi_in);
+  float *const restrict weights = sigma > 0.0f ? dt_alloc_align_float(npixels * 2) : NULL;
+  if(weights)
   {
-    const float *const restrict pix_in = in + k;
-    float *const restrict pix_out = out + k;
-    _process_pixel(pix_in, pix_out, d, &frame, out_matrix);
+    DT_OMP_FOR()
+    for(size_t i = 0; i < npixels; i++)
+      _protection_weights(in + 4 * i, weights + 2 * i, d, &frame);
+    dt_gaussian_mean_blur(weights, roi_out->width, roi_out->height, 2, sigma);
   }
+
+  DT_OMP_FOR()
+  for(size_t i = 0; i < npixels; i++)
+    _process_pixel(in + 4 * i, out + 4 * i, d, &frame, out_matrix, weights ? weights + 2 * i : NULL);
 
   // the print, with how much each pixel counts as skin in the mask channel,
   // which darktable draws over it as its usual yellow mask
-  if(d->skin_mask)
+  if(d->skin_mask && weights)
+  {
+    DT_OMP_FOR()
+    for(size_t i = 0; i < npixels; i++) out[4 * i + 3] = weights[2 * i];
+  }
+  else if(d->skin_mask)
   {
     DT_OMP_FOR()
     for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
@@ -2423,12 +2503,29 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
         print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
       out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
     }
+  }
+  if(d->skin_mask)
+  {
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
     piece->pipe->bypass_blendif = TRUE;
   }
+  dt_free_align(weights);
 }
 
 #ifdef HAVE_OPENCL
+// what the kernel does with the protection weights, FI_WEIGHTS_* in
+// filminversion.cl: work out each pixel's own, write them to the weights
+// buffer instead of printing, or print with the (smoothed) ones from it
+#define FI_WEIGHTS_OWN 0
+#define FI_WEIGHTS_WRITE 1
+#define FI_WEIGHTS_READ 2
+
+static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_data_t *const gd,
+                             cl_mem dev_in, cl_mem dev_out, const int width, const int height,
+                             const dt_iop_filminversion_data_t *const d,
+                             const dt_iop_filminversion_frame_t *const frame_p,
+                             const dt_colormatrix_t M, const int wmode, cl_mem dev_w);
+
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
@@ -2464,12 +2561,39 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   if(buf && _skin_picker_active(self, piece)) _sample_skin(self, piece, buf, roi_in, &frame);
   dt_free_align(buf);
 
+  dt_colormatrix_t M;
+  _output_matrix(self, piece, M);
+
+  // softened protection masks: one run writes each pixel's weights, they
+  // are blurred, and the second run prints with them
+  const float sigma = _protect_sigma(piece, roi_in);
+  cl_mem dev_w = NULL;
+  cl_int err = CL_SUCCESS;
+  if(sigma > 0.0f)
+  {
+    dev_w = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 2 * width * height);
+    if(!dev_w) return DT_OPENCL_DEFAULT_ERROR;
+    err = _enqueue_print(devid, gd, dev_in, dev_out, width, height, d, &frame, M, FI_WEIGHTS_WRITE, dev_w);
+    if(err == CL_SUCCESS) err = dt_gaussian_mean_blur_cl(devid, dev_w, width, height, 2, sigma);
+  }
+  if(err == CL_SUCCESS)
+    err = _enqueue_print(devid, gd, dev_in, dev_out, width, height, d, &frame, M,
+                         dev_w ? FI_WEIGHTS_READ : FI_WEIGHTS_OWN, dev_w);
+  dt_opencl_release_mem_object(dev_w);
+  return err;
+}
+
+static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_data_t *const gd,
+                             cl_mem dev_in, cl_mem dev_out, const int width, const int height,
+                             const dt_iop_filminversion_data_t *const d,
+                             const dt_iop_filminversion_frame_t *const frame_p,
+                             const dt_colormatrix_t M, const int wmode, cl_mem dev_w)
+{
+  const dt_iop_filminversion_frame_t frame = *frame_p;
   const int mode = d->mode;
   const int xt_on = d->tune.crosstalk;
   const float frame_bw[4] = { frame.floor_bw, frame.ceil_bw, frame.slope_bw, frame.pivot_bw };
   const float curve[4] = { frame.a_sh, frame.a_hl, frame.d_min_eff, frame.d_max_eff };
-  dt_colormatrix_t M;
-  _output_matrix(self, piece, M);
   const float out_r[4] = { M[0][0], M[0][1], M[0][2], 0.0f };
   const float out_g[4] = { M[1][0], M[1][1], M[1][2], 0.0f };
   const float out_b[4] = { M[2][0], M[2][1], M[2][2], 0.0f };
@@ -2489,7 +2613,8 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
       CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
       CLARG(d->tune.blue_protect),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
-      CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma));
+      CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
+      CLARG(wmode), CLARG(dev_w));
 }
 #endif
 
@@ -3245,6 +3370,12 @@ void gui_init(dt_iop_module_t *self)
                                  "hue picker sets it to cover the colors it was drawn over"), 0);
   // shown as Oklab chroma x 100
   dt_bauhaus_slider_set_factor(g->skin_chroma, 100.0f);
+  g->protect_smooth = _new_slider(self, "protect_smooth", N_("protection smoothing"),
+                                  _("softens the skin and blue protection, so grain and noise don't\n"
+                                    "break them into speckles that get the full saturation. the\n"
+                                    "picture itself isn't blurred. too much lets the protection\n"
+                                    "spill onto colors next to a face or a sky. 0 is off"), 2);
+  dt_bauhaus_slider_set_format(g->protect_smooth, "%");
 
   // grouped by layer like the layer curves; the overall density is applied
   // after the print curve, the three tone zones before it. Folded away by
@@ -3411,6 +3542,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   }
   if(!w || w == g->dye_separation)
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
+  if(!w || w == g->skin_protect || w == g->blue_protect)
+    gtk_widget_set_sensitive(g->protect_smooth, p->skin_protect > 0.0f || p->blue_protect > 0.0f);
   // grayed out rather than hidden, so the panel doesn't jump while comparing
   if(!w || w == g->bypass_timing)
     gtk_widget_set_sensitive(g->timing_box, !p->bypass_timing);
