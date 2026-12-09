@@ -216,15 +216,16 @@
 // protection up to the chroma of ordinary skin, none from that of vivid
 // color (CIELab chroma 35 and 60 at skin hue), nothing for near-grays
 // whose hue is noise, and fading out towards black and paper white.
-#define HD_SKIN_CHROMA_FULL 0.093f
-#define HD_SKIN_CHROMA_ZERO 0.149f
+// full protection up to this share of the skin saturation limit (NegPy's
+// window: full to 0.093, none from 0.149, the default limit)
+#define HD_SKIN_CHROMA_FULL_SHARE (0.093f / 0.149f)
 #define HD_SKIN_CHROMA_NOISE_LO 0.003f
 #define HD_SKIN_CHROMA_NOISE_HI 0.012f
 #define HD_SKIN_L_LO 0.15f
 #define HD_SKIN_L_HI 0.95f
 
 
-DT_MODULE_INTROSPECTION(21, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(22, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -321,6 +322,9 @@ typedef struct dt_iop_filminversion_params_t
   float layer_midtones[4];   // $MIN: -0.5 $MAX: 0.5 $DEFAULT: 0.0 $DESCRIPTION: "layer midtone contrast"
   // prints as if every layer curve trim were 0, keeping the stored values
   gboolean bypass_layer_curves; // $DEFAULT: FALSE $DESCRIPTION: "bypass layer curves"
+  // Oklab chroma of the print above which a color no longer counts as skin;
+  // the protection is full up to HD_SKIN_CHROMA_FULL_SHARE of it
+  float skin_chroma;          // $MIN: 0.05 $MAX: 0.4 $DEFAULT: 0.149 $DESCRIPTION: "skin saturation limit"
 } dt_iop_filminversion_params_t;
 
 
@@ -371,6 +375,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float skin_protect;
   float skin_hue;   // radians
   float skin_range; // radians
+  float skin_chroma; // Oklab chroma where the protection reaches 0
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
   float xt[3][4];       // rows: red, green, blue density; columns: cyan, magenta, yellow dye
@@ -439,7 +444,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *skin_protect, *skin_hue, *skin_range, *skin_picker;
+  GtkWidget *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
   GtkWidget *timing_heading[3], *timing_shadows[3], *timing_midtones[3], *timing_highlights[3];
@@ -458,6 +463,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   gboolean skin_pick_valid;
   dt_imgid_t skin_pick_imgid;
   float skin_pick_hue, skin_pick_range; // degrees
+  float skin_pick_chroma;
   gboolean skin_mask; // the skin mask is shown in the center view
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
@@ -526,7 +532,9 @@ int legacy_params(dt_iop_module_t *self,
   // the saturation damping and color timing, v15 without the bypass, v16
   // without the skin protection, v17 without the paper white normalization,
   // v18 without the dye crosstalk, v19 without the midtone gamma, v20
-  // without the layer curves bypass; all of those load doing nothing, so older
+  // without the layer curves bypass, v21 without the skin saturation limit
+  // (its default is the limit those versions had built in); all of those
+  // load doing nothing, so older
   // edits keep their look. Nothing older is carried
   // over: such an edit keeps the module on with default params, which
   // re-measures the frame.
@@ -555,11 +563,13 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, midtone_gamma));
   else if(old_version == 20)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_layer_curves));
+  else if(old_version == 21)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_chroma));
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 21;
+  *new_version = 22;
   return 0;
 }
 
@@ -693,6 +703,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->skin_protect = p->skin_protect;
   t->skin_hue = p->skin_hue * (float)(M_PI / 180.0);
   t->skin_range = p->skin_range * (float)(M_PI / 180.0);
+  t->skin_chroma = p->skin_chroma;
   t->paper_white_at_one = p->paper_white_at_one;
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
@@ -1775,7 +1786,8 @@ static inline void _print_to_oklab(const float print[3], float lab[3])
 
 // How much a print color (linear, print primaries) is skin, 0 to 1: a
 // gaussian around the skin hue, times windows on chroma and lightness.
-static inline float _skin_weight(const float print[3], const float hue, const float range)
+static inline float _skin_weight(const float print[3], const float hue, const float range,
+                                 const float chroma_zero)
 {
   float lab[3];
   _print_to_oklab(print, lab);
@@ -1783,7 +1795,8 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
   float dh = atan2f(lab[2], lab[1]) - hue;
   dh -= 2.0f * (float)M_PI * rintf(dh / (2.0f * (float)M_PI));
   const float w_hue = expf(-0.5f * dh * dh / (range * range));
-  const float w_chroma = (1.0f - _smoothstep01((chroma - HD_SKIN_CHROMA_FULL) / (HD_SKIN_CHROMA_ZERO - HD_SKIN_CHROMA_FULL)))
+  const float chroma_full = HD_SKIN_CHROMA_FULL_SHARE * chroma_zero;
+  const float w_chroma = (1.0f - _smoothstep01((chroma - chroma_full) / (chroma_zero - chroma_full)))
                        * _smoothstep01((chroma - HD_SKIN_CHROMA_NOISE_LO) / (HD_SKIN_CHROMA_NOISE_HI - HD_SKIN_CHROMA_NOISE_LO));
   const float w_light = _smoothstep01(lab[0] / HD_SKIN_L_LO)
                       * (1.0f - _smoothstep01((lab[0] - HD_SKIN_L_HI) / (1.0f - HD_SKIN_L_HI)));
@@ -1932,7 +1945,7 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
       float pre[3];
       for(int c = 0; c < 3; c++)
         pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
-      protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range);
+      protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
     }
     _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, d->tune.layer_density,
                  d->tune.paper_black);
@@ -2280,6 +2293,9 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
   // about 40000 samples are plenty for a mean and a spread
   const int step = MAX(1, (int)sqrtf((float)(x1 - x0) * (y1 - y0) / 40000.0f));
 
+  // chroma histogram for the saturation limit, bins of 0.002 up to 0.5
+  enum { NBINS = 250 };
+  double hist[NBINS] = { 0.0 };
   double sx = 0.0, sy = 0.0, sw = 0.0;
   for(int y = y0; y < y1; y += step)
     for(int x = x0; x < x1; x += step)
@@ -2298,6 +2314,7 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
       sx += w * lab[1] / chroma;
       sy += w * lab[2] / chroma;
       sw += w;
+      hist[MIN((int)(chroma / 0.002f), NBINS - 1)] += w;
     }
   if(sw < 1.0) return; // nothing with a hue in the area
 
@@ -2308,9 +2325,16 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
   double hue = atan2(sy, sx) * 180.0 / M_PI;
   if(hue < 0.0) hue += 360.0;
 
+  // the limit puts 95% of the area's colors under full protection
+  double acc = 0.0;
+  int bin = 0;
+  while(bin < NBINS - 1 && (acc += hist[bin]) < 0.95 * sw) bin++;
+  const float chroma95 = (bin + 1) * 0.002f;
+
   dt_iop_gui_enter_critical_section(self);
   g->skin_pick_hue = (float)hue;
   g->skin_pick_range = CLAMP((float)(2.0 * spread), 10.0f, 60.0f);
+  g->skin_pick_chroma = CLAMP(chroma95 / HD_SKIN_CHROMA_FULL_SHARE, 0.05f, 0.4f);
   g->skin_pick_imgid = self->dev->image_storage.id;
   g->skin_pick_valid = TRUE;
   dt_iop_gui_leave_critical_section(self);
@@ -2353,7 +2377,7 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
       float print[3];
       for(int c = 0; c < 3; c++)
         print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
-      out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range);
+      out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
     }
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
     piece->pipe->bypass_blendif = TRUE;
@@ -2418,7 +2442,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
       CLARG(d->tune.separation_damping), CLARG(frame.v_mid),
       CLFLARRAY(4, d->tune.timing_shadows), CLFLARRAY(4, d->tune.timing_midtones),
       CLFLARRAY(4, d->tune.timing_highlights),
-      CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range),
+      CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
       CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma));
 }
@@ -2601,13 +2625,14 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     const dt_iop_filminversion_frame_t frame = _frame_from_measurement(&d.m, &d);
     dt_iop_gui_enter_critical_section(self);
     const gboolean have = g->skin_pick_valid && g->skin_pick_imgid == self->dev->image_storage.id;
-    const float hue = g->skin_pick_hue, range = g->skin_pick_range;
+    const float hue = g->skin_pick_hue, range = g->skin_pick_range, chroma = g->skin_pick_chroma;
     g->skin_pick_valid = FALSE;
     dt_iop_gui_leave_critical_section(self);
     if(have)
     {
       p->skin_hue = hue;
       p->skin_range = range;
+      p->skin_chroma = chroma;
     }
     else
     {
@@ -2622,6 +2647,7 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     ++darktable.gui->reset;
     dt_bauhaus_slider_set(g->skin_hue, p->skin_hue);
     dt_bauhaus_slider_set(g->skin_range, p->skin_range);
+    dt_bauhaus_slider_set(g->skin_chroma, p->skin_chroma);
     --darktable.gui->reset;
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     return;
@@ -3146,7 +3172,7 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_digits(g->skin_protect, 0);
   g->skin_hue = _new_slider(self, "skin_hue", N_("skin hue"),
                             _("the hue that counts as skin, as the print shows it. the\n"
-                              "picker takes it from a face, along with the skin range"), 0);
+                              "picker takes it from a face, with the range and the saturation limit"), 0);
   dt_bauhaus_slider_set_format(g->skin_hue, "°");
   g->skin_picker = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, g->skin_hue);
   g->skin_range = _new_slider(self, "skin_range", N_("skin range"),
@@ -3157,8 +3183,15 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->skin_range, "°");
   // in the slider's own button, as color equalizer shows its masks
   dt_bauhaus_widget_set_quad(g->skin_range, self, dtgtk_cairo_paint_showmask, TRUE, _skin_mask_callback,
-                             _("show what counts as skin: the skin hue and range, before the\n"
-                               "protection amount, as a mask over the image"));
+                             _("show what counts as skin: the skin hue, range and saturation\n"
+                               "limit, before the protection amount, as a mask over the image"));
+  g->skin_chroma = _new_slider(self, "skin_chroma", N_("skin saturation limit"),
+                               _("how saturated a color can be and still count as skin. above it\n"
+                                 "vivid oranges, like stage lights or a sunset sky, get the full\n"
+                                 "saturation; raise it for strongly lit or sunset skin. the skin\n"
+                                 "hue picker sets it to cover the colors it was drawn over"), 0);
+  // shown as Oklab chroma x 100
+  dt_bauhaus_slider_set_factor(g->skin_chroma, 100.0f);
 
   // grouped by layer like the layer curves; the overall density is applied
   // after the print curve, the three tone zones before it. Folded away by

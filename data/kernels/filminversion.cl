@@ -39,8 +39,7 @@
 #define FI_SEP_DAMPING_REF 0.35f
 #define FI_SEP_DAMPING_MAX 3.0f
 // HD_SKIN_* in src/iop/filminversion.c
-#define FI_SKIN_CHROMA_FULL 0.093f
-#define FI_SKIN_CHROMA_ZERO 0.149f
+#define FI_SKIN_CHROMA_FULL_SHARE (0.093f / 0.149f)
 #define FI_SKIN_CHROMA_NOISE_LO 0.003f
 #define FI_SKIN_CHROMA_NOISE_HI 0.012f
 #define FI_SKIN_L_LO 0.15f
@@ -53,7 +52,7 @@ static inline float fi_smoothstep01(const float t)
 }
 
 // mirror of _skin_weight(): print is linear, in the print's primaries
-static inline float fi_skin_weight(const float4 print, const float hue, const float range)
+static inline float fi_skin_weight(const float4 print, const float hue, const float range, const float chroma_zero)
 {
   const float l = cbrt(fmax(0.576470467f * print.x + 0.369889566f * print.y + 0.053639967f * print.z, 0.0f));
   const float m = cbrt(fmax(0.296350558f * print.x + 0.591667029f * print.y + 0.111982413f * print.z, 0.0f));
@@ -65,7 +64,8 @@ static inline float fi_skin_weight(const float4 print, const float hue, const fl
   float dh = atan2(b, a) - hue;
   dh -= 2.0f * M_PI_F * rint(dh / (2.0f * M_PI_F));
   const float w_hue = exp(-0.5f * dh * dh / (range * range));
-  const float w_chroma = (1.0f - fi_smoothstep01((chroma - FI_SKIN_CHROMA_FULL) / (FI_SKIN_CHROMA_ZERO - FI_SKIN_CHROMA_FULL)))
+  const float chroma_full = FI_SKIN_CHROMA_FULL_SHARE * chroma_zero;
+  const float w_chroma = (1.0f - fi_smoothstep01((chroma - chroma_full) / (chroma_zero - chroma_full)))
                        * fi_smoothstep01((chroma - FI_SKIN_CHROMA_NOISE_LO) / (FI_SKIN_CHROMA_NOISE_HI - FI_SKIN_CHROMA_NOISE_LO));
   const float w_light = fi_smoothstep01(L / FI_SKIN_L_LO) * (1.0f - fi_smoothstep01((L - FI_SKIN_L_HI) / (1.0f - FI_SKIN_L_HI)));
   return w_hue * w_chroma * w_light;
@@ -120,7 +120,8 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
      frame_slope, frame_pivot and frame_curv
    sep_damping, v_mid and timing_* are the saturation damping and color
      timing, see _adjust_dyes() and _apply_timing()
-   skin_protect, skin_hue and skin_range (radians) are the skin protection
+   skin_protect, skin_hue, skin_range (radians) and skin_chroma are the skin
+     protection
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -139,7 +140,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float sep_damping, const float v_mid,
               const float4 timing_shadows, const float4 timing_midtones,
               const float4 timing_highlights,
-              const float skin_protect, const float skin_hue, const float skin_range,
+              const float skin_protect, const float skin_hue, const float skin_range, const float skin_chroma,
               const int crosstalk, const float4 xt_r, const float4 xt_g, const float4 xt_b,
               const float paper_white, const float4 midtone_gamma, const float4 mid_c)
 {
@@ -204,7 +205,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(skin_protect > 0.0f)
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
-      protect = skin_protect * fi_skin_weight(pre, skin_hue, skin_range);
+      protect = skin_protect * fi_skin_weight(pre, skin_hue, skin_range, skin_chroma);
     }
 
     // mirror of _adjust_dyes()
