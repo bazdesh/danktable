@@ -1841,9 +1841,12 @@ static inline void _apply_timing(float v[3], const dt_iop_filminversion_frame_t 
 
 // Subtractive saturation and per-layer density, on the three dye densities
 // the print is made of. Separation scales how far each layer's density is
-// from the pixel's mean density: a gray has equal densities, so it stays
-// gray for any separation, 1 is unchanged, 0 is gray, above 1 is more
-// saturated (NegPy's dye separation). The layer densities add dye to one
+// from the pixel's lightest layer, so raising it only adds dye and colors
+// get deeper as they get stronger, as on a print with more dye. Measuring
+// from the mean instead (NegPy's dye separation) takes dye away from the
+// light layer as it adds to the others, which leaves yellows and oranges
+// lighter rather than deeper. A gray has equal densities, so it stays gray
+// for any separation; 1 is unchanged. The layer densities add dye to one
 // layer: cyan absorbs red, magenta green, yellow blue. Nothing gets lighter
 // than the paper, which is the lowest density the curve gave, or denser
 // than paper black.
@@ -1857,7 +1860,7 @@ static inline void _apply_timing(float v[3], const dt_iop_filminversion_frame_t 
 static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, const float damping,
                                 const float protect, const float layer[4], const float paper_black)
 {
-  const float mean = (D[0] + D[1] + D[2]) / 3.0f;
+  const float lightest = fminf(D[0], fminf(D[1], D[2]));
   float k = separation;
   if(damping > 0.0f)
   {
@@ -1871,7 +1874,7 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
   if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
   for(int c = 0; c < 3; c++)
   {
-    const float adjusted = D[c] + (k - 1.0f) * (D[c] - mean) + layer[c];
+    const float adjusted = D[c] + (k - 1.0f) * (D[c] - lightest) + layer[c];
     // no lighter than the paper and no denser than paper black, which the
     // black point compensation maps to 0: beyond it the print went negative
     D[c] = fminf(fmaxf(adjusted, fminf(D[c], 0.0f)), paper_black);
@@ -3155,9 +3158,9 @@ void gui_init(dt_iop_module_t *self)
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "saturation")));
   g->dye_separation = _new_slider(self, "dye_separation", N_("subtractive saturation"),
-                                  _("saturation in print density: how far each dye layer's density is\n"
-                                    "from the mean density of the pixel. grays stay gray.\n"
-                                    "1 is unchanged, 3 triples that distance"), 2);
+                                  _("deepens colors by adding dye to the print where a color is\n"
+                                    "already strong, the way a print with more dye looks. grays\n"
+                                    "stay gray. 1 is unchanged"), 2);
   g->separation_damping = _new_slider(self, "separation_damping", N_("saturation damping"),
                                       _("eases the subtractive saturation off on colors that are already\n"
                                         "strong: muted colors get the full change, vivid ones less, and at\n"

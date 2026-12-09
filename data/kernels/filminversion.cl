@@ -209,7 +209,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     }
 
     // mirror of _adjust_dyes()
-    const float mean = (d_print.x + d_print.y + d_print.z) / 3.0f;
+    const float lightest = fmin(d_print.x, fmin(d_print.y, d_print.z));
     float k = dye_separation;
     if(sep_damping > 0.0f)
     {
@@ -221,7 +221,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
         : 0.0f;
     }
     if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
-    const float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(mean)) + layer_density;
+    const float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest)) + layer_density;
     // paper black, whose transmittance bpc_black is: see _adjust_dyes()
     d_print = fmin(fmax(adjusted, fmin(d_print, 0.0f)), -log10(bpc_black));
 
