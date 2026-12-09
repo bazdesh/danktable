@@ -97,7 +97,39 @@
 #include "common/spektra_core.h"
 #include "common/spektra_sim.h"
 
-DT_MODULE_INTROSPECTION(3, dt_iop_spektrafilm_params_t)
+DT_MODULE_INTROSPECTION(14, dt_iop_spektrafilm_params_t)
+
+/* clump variation: the coarse copy's blur as a multiple of the clump sigma
+   is the "clump range" slider (4 by default, the v12 fixed value, held in
+   this range); the medium copy sits halfway on a ratio scale, its square root */
+#define SF_CLUMP_RANGE_MIN 1.5f
+#define SF_CLUMP_RANGE_MAX 16.0f
+#define SF_CLUMP_COARSE(p) CLAMP((p)->grain_clump_range, SF_CLUMP_RANGE_MIN, SF_CLUMP_RANGE_MAX)
+#define SF_CLUMP_MEDIUM(p) sqrtf(SF_CLUMP_COARSE(p))
+/* mottle at 100%: development contrast varying by 1.5% rms over the film
+   (twice that already read as heavy, dirty-glass mottle on a sky) */
+#define SF_MOTTLE_RMS 0.015f
+/* sparkle: specks per square micrometre of film, so a pixel's share follows
+   its area (about 0.1 per pixel at 6 um) and preview and export agree; and the
+   floor that keeps a tiny pixel's rare spike from growing without bound */
+#define SF_SPARKLE_PER_UM2 0.003f
+#define SF_SPARKLE_LAM_MIN 0.01f
+/* scanner noise at strength 1, on linear scanned RGB with white near 1:
+   shot noise sd 1% at white, read noise sd 0.2%, which sits where a negative
+   is dense; per full-resolution pixel, so a preview pixel (an average of
+   several) gets less, by preview_scale */
+#define SF_SCAN_NOISE_SHOT 1e-4f
+#define SF_SCAN_NOISE_READ 0.002f
+/* grain per EV: nodes every SF_TONE_SPACING EV from -SF_TONE_NODES_HALF
+   spacings to +, and the gain table interpolated from them, in tenths of an
+   EV over a range one EV wider on each side (held flat there) */
+#define SF_TONE_NODES_HALF 3
+#define SF_TONE_SPACING 2
+#define SF_TONE_NODES (2 * SF_TONE_NODES_HALF + 1)
+#define SF_TONE_EV_MAX (SF_TONE_NODES_HALF * SF_TONE_SPACING)
+#define SF_TONE_LUT_LO (-(float)(SF_TONE_EV_MAX + 1))
+#define SF_TONE_LUT_STEPS 10
+#define SF_TONE_LUT_N (2 * (SF_TONE_EV_MAX + 1) * SF_TONE_LUT_STEPS + 1)
 
 /* Spatial-scale constants, micrometres on film unless noted (see the LUT
    module for the full rationale; these are shared with modify_roi_in() and
@@ -406,10 +438,99 @@ typedef struct dt_iop_spektrafilm_params_t
      clips it: shadow detail traded away deliberately, which is what crushing
      a print means and what the reference's own 0 floor cannot express. Above
      about a tenth the densest tone is already a mid gray and the render is
-     flat, so the useful span is a fraction of the range; the hard limits stay
-     wide and the soft range carries the part worth dragging through */
+     flat, so the useful span is a fraction of the range; the slider's square
+     curve gives that part most of the travel */
   float scan_black_level;      // $MIN: -0.1 $MAX: 1.0 $DEFAULT: 0.01 $DESCRIPTION: "black level"
   float scan_white_level;      // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.98 $DESCRIPTION: "white level"
+  /* v4: the reference's own GrainParams.rms_granularity, per channel and
+     absolute, replacing grain_granularity's single scale in the GUI. -1 means
+     "the stock's value times grain_granularity", which is what every v3 edit
+     and every fresh instance carries until a slider is touched; choosing a
+     film puts all three back on -1 (the stock's own numbers). The GUI shows
+     the resolved values either way. */
+  float grain_rms_r;           // $MIN: -1.0 $MAX: 100.0 $DEFAULT: -1.0 $DESCRIPTION: "rms granularity red"
+  float grain_rms_g;           // $MIN: -1.0 $MAX: 100.0 $DEFAULT: -1.0 $DESCRIPTION: "rms granularity green"
+  float grain_rms_b;           // $MIN: -1.0 $MAX: 100.0 $DEFAULT: -1.0 $DESCRIPTION: "rms granularity blue"
+  /* v4: Langmuir saturation of the DIR couplers, the pack's
+     langmuir_donor_k_rgb (used on negatives) and langmuir_receiver_k_rgb (used
+     on positives). Lower saturates sooner; SF_LANGMUIR_LINEAR_K (the maximum)
+     is the linear model. -1 = the stock's value, as for rms above. */
+  float langmuir_donor_r;      // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "donor saturation red"
+  float langmuir_donor_g;      // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "donor saturation green"
+  float langmuir_donor_b;      // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "donor saturation blue"
+  float langmuir_receiver_r;   // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "receiver saturation red"
+  float langmuir_receiver_g;   // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "receiver saturation green"
+  float langmuir_receiver_b;   // $MIN: -1.0 $MAX: 20.0 $DEFAULT: -1.0 $DESCRIPTION: "receiver saturation blue"
+  /* v5: the coupler matrix per entry, the pack's gamma_samelayer_rgb (the
+     diagonal) and gamma_interlayer_* (the rest), donor first: coupler_rg is
+     how strongly the red-recording layer inhibits the green one. Absolute,
+     -1 = the stock's value; the inhibition sliders and the coupler amount
+     still scale on top. */
+  float coupler_rr;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "red on red"
+  float coupler_rg;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "red on green"
+  float coupler_rb;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "red on blue"
+  float coupler_gr;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "green on red"
+  float coupler_gg;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "green on green"
+  float coupler_gb;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "green on blue"
+  float coupler_br;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "blue on red"
+  float coupler_bg;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "blue on green"
+  float coupler_bb;            // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "blue on blue"
+  /* v6: the rest of the reference's GrainParams, absolute, replacing the
+     uniformity, density floor and sub-layer scales in the GUI the way
+     grain_rms_* replaced granularity: -1 = the stock's value times that old
+     scale. Particle scale is per sub-layer, not per channel, relative to the
+     coarsest, which is always 1 (scaling all of them together cancels). */
+  float grain_density_min_r;   // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "density min red"
+  float grain_density_min_g;   // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "density min green"
+  float grain_density_min_b;   // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "density min blue"
+  float grain_uniformity_r;    // $MIN: -1.0 $MAX: 0.999 $DEFAULT: -1.0 $DESCRIPTION: "uniformity red"
+  float grain_uniformity_g;    // $MIN: -1.0 $MAX: 0.999 $DEFAULT: -1.0 $DESCRIPTION: "uniformity green"
+  float grain_uniformity_b;    // $MIN: -1.0 $MAX: 0.999 $DEFAULT: -1.0 $DESCRIPTION: "uniformity blue"
+  float grain_particle_2;      // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "sublayer 2 particle scale"
+  float grain_particle_3;      // $MIN: -1.0 $MAX: 2.0 $DEFAULT: -1.0 $DESCRIPTION: "sublayer 3 particle scale"
+  /* v6: the pack's per-film halation strength and scatter tail weight per
+     channel, absolute, -1 = the stock's value. halation_amount still scales
+     the strength. Applied at process time, not in the sim, so dragging them
+     needs no rebuild. */
+  float halation_strength_r;   // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "halation red"
+  float halation_strength_g;   // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "halation green"
+  float halation_strength_b;   // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "halation blue"
+  float scatter_tail_weight_r; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "scatter tail red"
+  float scatter_tail_weight_g; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "scatter tail green"
+  float scatter_tail_weight_b; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: -1.0 $DESCRIPTION: "scatter tail blue"
+  /* v7: the reference's CameraParams.lens_blur_um, a Gaussian on the film
+     exposure between the diffusion filter and halation. Micrometres on the
+     film, so it follows frame size like the other spatial effects */
+  float lens_blur_um;          // $MIN: 0.0 $MAX: 50.0 $DEFAULT: 0.0 $DESCRIPTION: "lens blur"
+  /* v8, darktable additions to the grain texture (0 = the reference's grain):
+     grain_luma couples the three color layers' particle draws so the grain
+     carries brightness as well as color (grain_coupled_channel() in
+     grain.h); grain_clump_spread mixes coarser copies of the grain into it at
+     the same overall strength, for a spread of clump sizes */
+  float grain_luma;            // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "luma grain"
+  float grain_clump_spread;    // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "clump variation"
+  /* v9: the share of the grain moved into sparse bright specks shared by the
+     layers (grain_sparkle() in grain.h), 0 = off */
+  float grain_sparkle;         // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "sparkle"
+  /* v10: the scanner's sensor noise, 0 = off */
+  float scan_noise;            // $MIN: 0.0 $MAX: 8.0 $DEFAULT: 0.0 $DESCRIPTION: "scanner noise"
+  /* v12: grain gain every 2 EV of scene exposure around middle gray, -6 to
+     +6, a darktable addition (1 everywhere = the stock's own grain). v11 had
+     one per whole EV; smoothly interpolated between the nodes
+     (_sf_grain_tone_lut()) and held beyond them; applied to the grain delta
+     before the clump blur. */
+  float grain_tone_m6;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at -6 EV"
+  float grain_tone_m4;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at -4 EV"
+  float grain_tone_m2;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at -2 EV"
+  float grain_tone_0;          // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at 0 EV"
+  float grain_tone_p2;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at +2 EV"
+  float grain_tone_p4;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at +4 EV"
+  float grain_tone_p6;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "grain at +6 EV"
+  /* v13: how far clump variation reaches, the coarse copy's blur in clump
+     sigmas (SF_CLUMP_COARSE()); 4 was fixed before */
+  float grain_clump_range;     // $MIN: 1.5 $MAX: 16.0 $DEFAULT: 4.0 $DESCRIPTION: "clump range"
+  /* v14: uneven development (grain_mottle() in grain.h), 0 = off */
+  float film_mottle;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "mottle"
 } dt_iop_spektrafilm_params_t;
 
 /* one discovered profile: stock (= file base name), display name, stage */
@@ -433,9 +554,10 @@ typedef struct dt_iop_spektrafilm_gui_data_t
   GtkWidget *film, *paper;
   GtkWidget *output_boost, *output_scale;
   GtkWidget *film_format_combo, *film_format_mm_slider;
-  GtkWidget *exposure_ev;
+  GtkWidget *exposure_ev, *lens_blur_um;
   GtkWidget *push_pull_stops, *film_gamma_factor;
-  GtkWidget *film_gamma_factor_fast, *film_gamma_factor_slow, *film_developer_exhaustion;
+  GtkWidget *film_gamma_factor_fast, *film_gamma_factor_slow, *film_developer_exhaustion,
+      *film_mottle;
   GtkWidget *adaptation_bandwidth, *adaptation_surface;
   GtkWidget *upsampling;
   GList *tables; /* sf_table_entry_t*, owned; the loaded pack's tables */
@@ -451,9 +573,15 @@ typedef struct dt_iop_spektrafilm_gui_data_t
   GtkWidget *couplers_inhibition_same, *couplers_inhibition_inter;
   GtkWidget *preflash_exposure, *preflash_m_shift, *preflash_y_shift;
   GtkWidget *grain_on, *grain_amount, *grain_blur;
-  GtkWidget *grain_granularity, *grain_uniformity, *grain_sublayer_scale;
-  GtkWidget *grain_density_min, *grain_dye_cloud;
-  GtkWidget *scan_blur, *scan_usm_sigma, *scan_usm_amount, *glare_percent;
+  GtkWidget *grain_rms[3], *grain_dmin[3], *grain_unif[3], *grain_particle[2];
+  GtkWidget *halation_ch[3], *scatter_tw[3];
+  GtkWidget *langmuir_donor[3], *langmuir_receiver[3];
+  GtkWidget *coupler[9]; /* coupler matrix, row-major as coupler_rr..coupler_bb */
+  gboolean stock_bw; /* loaded film is one layer: only the red controls act */
+  GtkWidget *grain_dye_cloud, *grain_luma, *grain_clump_spread, *grain_sparkle;
+  GtkWidget *grain_tone[SF_TONE_NODES];
+  GtkWidget *grain_clump_range;
+  GtkWidget *scan_blur, *scan_usm_sigma, *scan_usm_amount, *glare_percent, *scan_noise;
   GtkWidget *scan_black_correction, *scan_white_correction;
   GtkWidget *scan_black_level, *scan_white_level;
   GtkWidget *development_min, *print_development_min;
@@ -642,7 +770,8 @@ typedef struct dt_iop_spektrafilm_global_data_t
 {
   int kernel_expose, kernel_lograw, kernel_develop_corr, kernel_develop;
   int kernel_grain_gen_raw_sl, kernel_grain_accumulate, kernel_grain_finalize,
-      kernel_grain_add, kernel_grain_usm;
+      kernel_grain_add, kernel_grain_usm, kernel_grain_add_scaled, kernel_grain_sparkle,
+      kernel_scan_noise, kernel_grain_tone, kernel_mottle;
   int kernel_print_expose, kernel_print_develop, kernel_scan;
   int kernel_crop_out, kernel_scan_usm, kernel_glare_gen;
   int kernel_scatter_combine, kernel_halation_apply;
@@ -713,6 +842,11 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_grain_accumulate = dt_opencl_create_kernel(program, "spektrafilm_grain_accumulate");
   gd->kernel_grain_finalize = dt_opencl_create_kernel(program, "spektrafilm_grain_finalize");
   gd->kernel_grain_add = dt_opencl_create_kernel(program, "spektrafilm_grain_add");
+  gd->kernel_grain_add_scaled = dt_opencl_create_kernel(program, "spektrafilm_grain_add_scaled");
+  gd->kernel_grain_sparkle = dt_opencl_create_kernel(program, "spektrafilm_grain_sparkle");
+  gd->kernel_scan_noise = dt_opencl_create_kernel(program, "spektrafilm_scan_noise");
+  gd->kernel_grain_tone = dt_opencl_create_kernel(program, "spektrafilm_grain_tone");
+  gd->kernel_mottle = dt_opencl_create_kernel(program, "spektrafilm_mottle");
   gd->kernel_grain_usm = dt_opencl_create_kernel(program, "spektrafilm_grain_usm");
   gd->kernel_print_expose = dt_opencl_create_kernel(program, "spektrafilm_print_expose");
   gd->kernel_print_develop = dt_opencl_create_kernel(program, "spektrafilm_print_develop");
@@ -751,6 +885,11 @@ void cleanup_global(dt_iop_module_so_t *self)
     dt_opencl_free_kernel(gd->kernel_grain_accumulate);
     dt_opencl_free_kernel(gd->kernel_grain_finalize);
     dt_opencl_free_kernel(gd->kernel_grain_add);
+    dt_opencl_free_kernel(gd->kernel_grain_add_scaled);
+    dt_opencl_free_kernel(gd->kernel_grain_sparkle);
+    dt_opencl_free_kernel(gd->kernel_scan_noise);
+    dt_opencl_free_kernel(gd->kernel_grain_tone);
+    dt_opencl_free_kernel(gd->kernel_mottle);
     dt_opencl_free_kernel(gd->kernel_grain_usm);
     dt_opencl_free_kernel(gd->kernel_print_expose);
     dt_opencl_free_kernel(gd->kernel_print_develop);
@@ -914,6 +1053,39 @@ typedef struct dt_iop_spektrafilm_params_v2_t
   gboolean gamut_compress;
 } dt_iop_spektrafilm_params_v2_t;
 
+/* the v4 fields at "follow the stock", shared by legacy_params() and the
+   preset base so neither can leave a zero (= no grain) in them */
+static void _v4_tail_defaults(dt_iop_spektrafilm_params_t *n)
+{
+  n->grain_rms_r = n->grain_rms_g = n->grain_rms_b = -1.0f;
+  n->langmuir_donor_r = n->langmuir_donor_g = n->langmuir_donor_b = -1.0f;
+  n->langmuir_receiver_r = n->langmuir_receiver_g = n->langmuir_receiver_b = -1.0f;
+}
+
+/* the v5 coupler matrix at "follow the stock" */
+static void _v5_tail_defaults(dt_iop_spektrafilm_params_t *n)
+{
+  float *m = &n->coupler_rr;
+  for(int k = 0; k < 9; k++) m[k] = -1.0f;
+}
+
+/* the grain gains per EV at 1, the stock's own grain */
+static void _v11_tail_defaults(dt_iop_spektrafilm_params_t *n)
+{
+  float *t = &n->grain_tone_m6;
+  for(int k = 0; k < SF_TONE_NODES; k++) t[k] = 1.0f;
+}
+
+/* the v6 grain statistics and halation fields at "follow the stock" */
+static void _v6_tail_defaults(dt_iop_spektrafilm_params_t *n)
+{
+  float *f = &n->grain_density_min_r;
+  const int count = (int)((offsetof(dt_iop_spektrafilm_params_t, scatter_tail_weight_b)
+                           - offsetof(dt_iop_spektrafilm_params_t, grain_density_min_r))
+                          / sizeof(float)) + 1;
+  for(int k = 0; k < count; k++) f[k] = -1.0f;
+}
+
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
                   const int old_version,
@@ -921,10 +1093,72 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version != 1 && old_version != 2) return 1;
+  if(old_version < 1 || old_version > 13) return 1;
 
   dt_iop_spektrafilm_params_t *n = calloc(1, sizeof(dt_iop_spektrafilm_params_t));
   if(!n) return 1;
+  /* v3 -> v4: the per-channel rms and Langmuir fields appended, all on -1
+     (the stock's values, rms times the edit's granularity scale), which
+     renders exactly as v3 did */
+  const size_t v3_size = offsetof(dt_iop_spektrafilm_params_t, grain_rms_r);
+  /* v4 -> v5: the coupler matrix appended on -1, likewise unchanged */
+  const size_t v4_size = offsetof(dt_iop_spektrafilm_params_t, coupler_rr);
+  /* v5 -> v6: grain statistics and halation per channel appended on -1 */
+  const size_t v5_size = offsetof(dt_iop_spektrafilm_params_t, grain_density_min_r);
+  /* v6 -> v7: lens blur appended at 0 (off, as calloc left it) */
+  const size_t v6_size = offsetof(dt_iop_spektrafilm_params_t, lens_blur_um);
+  /* v7 -> v8: the two grain texture controls appended at 0 (the reference's
+     grain, as calloc left it) */
+  const size_t v7_size = offsetof(dt_iop_spektrafilm_params_t, grain_luma);
+  /* v8 -> v9: sparkle appended at 0 (off) */
+  const size_t v8_size = offsetof(dt_iop_spektrafilm_params_t, grain_sparkle);
+  /* v9 -> v10: scanner noise appended at 0 (off) */
+  const size_t v9_size = offsetof(dt_iop_spektrafilm_params_t, scan_noise);
+  /* v10 -> v11: the grain gains per EV appended at 1 (the stock's grain);
+     calloc's 0 there would mean no grain at all */
+  const size_t v10_size = offsetof(dt_iop_spektrafilm_params_t, grain_tone_m6);
+  /* v12 -> v13: clump range appended at 4, the multiple v12 had fixed */
+  const size_t v12_size = offsetof(dt_iop_spektrafilm_params_t, grain_clump_range);
+  /* v13 -> v14: mottle appended at 0 (off, as calloc left it) */
+  const size_t v13_size = offsetof(dt_iop_spektrafilm_params_t, film_mottle);
+  if(old_version == 12 || old_version == 13)
+  {
+    memcpy(n, old_params, old_version == 12 ? v12_size : v13_size);
+    if(old_version == 12) n->grain_clump_range = 4.0f;
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
+    *new_version = 14;
+    return 0;
+  }
+  if(old_version >= 3)
+  {
+    memcpy(n, old_params,
+           old_version == 3 ? v3_size
+           : old_version == 4 ? v4_size
+           : old_version == 5 ? v5_size
+           : old_version == 6 ? v6_size
+           : old_version == 7 ? v7_size
+           : old_version == 8 ? v8_size
+           : old_version == 9 ? v9_size
+                              : v10_size);
+    if(old_version < 4) _v4_tail_defaults(n);
+    if(old_version < 5) _v5_tail_defaults(n);
+    if(old_version < 6) _v6_tail_defaults(n);
+    _v11_tail_defaults(n);
+    /* v11 -> v12: v11 had 13 gains, one per whole EV from -6, after the v10
+       fields; keep the ones at the even EVs the 7 nodes sit on */
+    if(old_version == 11)
+    {
+      const float *g11 = (const float *)((const char *)old_params + v10_size);
+      float *t = &n->grain_tone_m6;
+      for(int k = 0; k < SF_TONE_NODES; k++) t[k] = g11[2 * k];
+    }
+    n->grain_clump_range = 4.0f;
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
+    *new_version = 14;
+    return 0;
+  }
   const size_t head = offsetof(dt_iop_spektrafilm_params_v2_t, quality);
   const size_t tail = offsetof(dt_iop_spektrafilm_params_v2_t, halation_on);
   memcpy(n, old_params, head);
@@ -954,10 +1188,15 @@ int legacy_params(dt_iop_module_t *self,
      fresh edit also starts at 0 and must keep resolving to the default pack,
      which is why this cannot be done in the resolver */
   if(!n->lut_hash) n->lut_hash = SF_FIRST_PUBLISHED_LUT_HASH;
+  _v4_tail_defaults(n);
+  _v5_tail_defaults(n);
+  _v6_tail_defaults(n);
+  _v11_tail_defaults(n);
+  n->grain_clump_range = 4.0f;
 
   *new_params = n;
   *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-  *new_version = 3;
+  *new_version = 14;
   return 0;
 }
 
@@ -1688,6 +1927,20 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &p->grain_uniformity, sizeof p->grain_uniformity);
   key = _mix64(key, &p->grain_sublayer_scale, sizeof p->grain_sublayer_scale);
   key = _mix64(key, &p->grain_density_min, sizeof p->grain_density_min);
+  key = _mix64(key, &p->grain_rms_r, sizeof p->grain_rms_r);
+  key = _mix64(key, &p->grain_rms_g, sizeof p->grain_rms_g);
+  key = _mix64(key, &p->grain_rms_b, sizeof p->grain_rms_b);
+  /* the Langmuir factors shape the coupler curves built with the sim */
+  key = _mix64(key, &p->langmuir_donor_r, sizeof p->langmuir_donor_r);
+  key = _mix64(key, &p->langmuir_donor_g, sizeof p->langmuir_donor_g);
+  key = _mix64(key, &p->langmuir_donor_b, sizeof p->langmuir_donor_b);
+  key = _mix64(key, &p->langmuir_receiver_r, sizeof p->langmuir_receiver_r);
+  key = _mix64(key, &p->langmuir_receiver_g, sizeof p->langmuir_receiver_g);
+  key = _mix64(key, &p->langmuir_receiver_b, sizeof p->langmuir_receiver_b);
+  key = _mix64(key, &p->coupler_rr, 9 * sizeof(float));
+  /* the grain statistics rebuild the grain layers in the sim; the halation
+     fields after them are applied at process time and stay out */
+  key = _mix64(key, &p->grain_density_min_r, 8 * sizeof(float));
   /* both change the tc LUT, which is built once per sim */
   key = _mix64(key, &p->adaptation_bandwidth, sizeof p->adaptation_bandwidth);
   key = _mix64(key, &p->adaptation_surface, sizeof p->adaptation_surface);
@@ -1966,6 +2219,27 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     sp.grain_uniformity_scale = p->grain_uniformity;
     sp.grain_particle_scale = p->grain_sublayer_scale;
     sp.grain_density_min_scale = p->grain_density_min;
+    sp.grain_rms_abs[0] = p->grain_rms_r;
+    sp.grain_rms_abs[1] = p->grain_rms_g;
+    sp.grain_rms_abs[2] = p->grain_rms_b;
+    sp.langmuir_donor_k[0] = p->langmuir_donor_r;
+    sp.langmuir_donor_k[1] = p->langmuir_donor_g;
+    sp.langmuir_donor_k[2] = p->langmuir_donor_b;
+    sp.langmuir_receiver_k[0] = p->langmuir_receiver_r;
+    sp.langmuir_receiver_k[1] = p->langmuir_receiver_g;
+    sp.langmuir_receiver_k[2] = p->langmuir_receiver_b;
+    {
+      const float *m = &p->coupler_rr;
+      for(int k = 0; k < 9; k++) sp.coupler_gamma_abs[k / 3][k % 3] = m[k];
+    }
+    sp.grain_density_min_abs[0] = p->grain_density_min_r;
+    sp.grain_density_min_abs[1] = p->grain_density_min_g;
+    sp.grain_density_min_abs[2] = p->grain_density_min_b;
+    sp.grain_uniformity_abs[0] = p->grain_uniformity_r;
+    sp.grain_uniformity_abs[1] = p->grain_uniformity_g;
+    sp.grain_uniformity_abs[2] = p->grain_uniformity_b;
+    sp.grain_particle_abs[0] = p->grain_particle_2;
+    sp.grain_particle_abs[1] = p->grain_particle_3;
     sp.coupler_diffusion_um = p->couplers_diffusion_um;
     sp.coupler_tail_um = p->couplers_tail_um;
     sp.coupler_tail_weight = p->couplers_tail_weight;
@@ -2172,7 +2446,8 @@ static float _max_halo_sigma(const dt_iop_spektrafilm_params_t *p,
      before the simulation is built. */
   const float grain = (p->grain_on && p->grain_amount > 0.0f)
                           ? fmaxf(p->grain_blur_base
-                                      * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN),
+                                      * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN)
+                                      * (p->grain_clump_spread > 0.0f ? SF_CLUMP_COARSE(p) : 1.0f),
                                   (p->grain_usm_amount > 0.0f) ? p->grain_usm_sigma : 0.0f)
                           : 0.0f;
   /* coupler halo: gaussian core plus the widest exponential-tail component.
@@ -2190,7 +2465,8 @@ static float _max_halo_sigma(const dt_iop_spektrafilm_params_t *p,
   /* scanner stage: already in pixels, so it does not go through inv_um */
   const float scan = fmaxf(p->scan_blur,
                            (p->scan_usm_amount > 0.0f) ? p->scan_usm_sigma : 0.0f);
-  return fmaxf(fmaxf(fmaxf(hal, scat), fmaxf(diff, scan)), fmaxf(grain, coupler));
+  const float lens = p->lens_blur_um * inv_um;
+  return fmaxf(fmaxf(fmaxf(hal, scat), fmaxf(diff, scan)), fmaxf(fmaxf(grain, coupler), lens));
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -2352,13 +2628,158 @@ static int _sf_scan_reach(const dt_iop_spektrafilm_params_t *const p,
 
 /* Reach of the grain stage: the widest dye-cloud blur, which process() and
    process_cl() pass in, the clump blur and the unsharp mask after it. */
+/* Clump variation: the grain delta d, a copy blurred by `medium` and one by
+   `coarse` times the clump sigma (SF_CLUMP_MEDIUM/COARSE()), mixed as k[0]*d + k[1]*med +
+   k[2]*coarse. Up to 100% the three get equal shares of the grain's energy
+   (fine, medium, coarse), not the coarse ones alone, so the texture varies
+   rather than just coarsening.
+
+   The mix is scaled so the grain keeps its strength through what follows,
+   the clump blur and the multiplicative unsharp mask, whose boost favors fine
+   grain. Each term is Gaussian-filtered white noise of some width x (from
+   the pixel grid, the dye clouds, the clump blur and its own copy blur); the
+   mask, linearised, turns a term of width s into (1+a) of width s minus a of
+   width sqrt(s^2+u^2). Filtered copies of one white noise of widths x and y
+   have covariance 2/(x^2+y^2) (variance 1/x^2) in common units, which gives
+   the variance of any mix; the scale makes the mix's equal the delta's alone,
+   so the rms granularity keeps its meaning. spread 0 is k = { 1, 0, 0 }. */
+static float _sf_clump_var(const float *c,
+                           const float *x,
+                           const int n)
+{
+  float v = 0.0f;
+  for(int m = 0; m < n; m++)
+    for(int q = 0; q < n; q++) v += c[m] * c[q] * 2.0f / (x[m] * x[m] + x[q] * x[q]);
+  return v;
+}
+
+/* usm[0] is the grain's multiplicative unsharp mask, usm[1] the scanner's
+   sharpening further down, each { sigma in pixels, amount }, sigma 0 when it
+   does not run. Two masks turn a term of width s into four:
+   (1+a)(1+b) s, -a(1+b) sqrt(s^2+u^2), -(1+a)b sqrt(s^2+v^2) and
+   ab sqrt(s^2+u^2+v^2). */
+static void _sf_clump_weights(const float spread,
+                              const float medium,
+                              const float coarse,
+                              const float clump_sigma,
+                              const float dye_sigma,
+                              const float usm[2][2],
+                              float k[3])
+{
+  const float s0sq = 1.0f / (4.0f * (float)M_PI) + dye_sigma * dye_sigma
+                     + clump_sigma * clump_sigma;
+  const float ms = medium * clump_sigma, cs = coarse * clump_sigma;
+  const float sd[3] = { sqrtf(s0sq), sqrtf(s0sq + ms * ms), sqrtf(s0sq + cs * cs) };
+  /* energy shares, each copy scaled to the delta's own variance first */
+  const float share[3] = { 1.0f - spread * 2.0f / 3.0f, spread / 3.0f, spread / 3.0f };
+  float w[3];
+  for(int i = 0; i < 3; i++) w[i] = sqrtf(share[i]) * sd[i] / sd[0];
+  const float a = usm[0][0] > 0.0f ? usm[0][1] : 0.0f, u2 = usm[0][0] * usm[0][0];
+  const float b = usm[1][0] > 0.0f ? usm[1][1] : 0.0f, v2 = usm[1][0] * usm[1][0];
+  float c[12], x[12], c_ref[12];
+  for(int i = 0; i < 3; i++)
+  {
+    const float s2 = sd[i] * sd[i];
+    const float cf[4] = { (1.0f + a) * (1.0f + b), -a * (1.0f + b), -(1.0f + a) * b, a * b };
+    const float xf[4] = { sd[i], sqrtf(s2 + u2), sqrtf(s2 + v2), sqrtf(s2 + u2 + v2) };
+    for(int t = 0; t < 4; t++)
+    {
+      x[4 * i + t] = xf[t];
+      c[4 * i + t] = w[i] * cf[t];
+      c_ref[4 * i + t] = i == 0 ? cf[t] : 0.0f;
+    }
+  }
+  const float norm = sqrtf(_sf_clump_var(c_ref, x, 12) / fmaxf(_sf_clump_var(c, x, 12), 1e-20f));
+  for(int i = 0; i < 3; i++) k[i] = norm * w[i];
+}
+
+/* Grain per EV: the gain over EV from the node values, by monotone cubic
+   (Fritsch-Carlson) interpolation, so it is smooth through the nodes and never
+   overshoots between them, in particular never below 0. Returns FALSE when
+   every node is 1, which leaves the grain as it was. */
+static gboolean _sf_grain_tone_lut(const dt_iop_spektrafilm_params_t *const p,
+                                   float lut[SF_TONE_LUT_N])
+{
+  const float *y = &p->grain_tone_m6;
+  gboolean active = FALSE;
+  for(int k = 0; k < SF_TONE_NODES; k++) active |= y[k] != 1.0f;
+  if(!active) return FALSE;
+  float dlt[SF_TONE_NODES - 1], m[SF_TONE_NODES];
+  for(int k = 0; k < SF_TONE_NODES - 1; k++) dlt[k] = y[k + 1] - y[k];
+  m[0] = dlt[0];
+  m[SF_TONE_NODES - 1] = dlt[SF_TONE_NODES - 2];
+  for(int k = 1; k < SF_TONE_NODES - 1; k++)
+    m[k] = (dlt[k - 1] * dlt[k] <= 0.0f) ? 0.0f : 0.5f * (dlt[k - 1] + dlt[k]);
+  for(int k = 0; k < SF_TONE_NODES - 1; k++)
+  {
+    if(dlt[k] == 0.0f)
+    {
+      m[k] = m[k + 1] = 0.0f;
+      continue;
+    }
+    const float a = m[k] / dlt[k], b = m[k + 1] / dlt[k], r = a * a + b * b;
+    if(r > 9.0f)
+    {
+      const float t = 3.0f / sqrtf(r);
+      m[k] = t * a * dlt[k];
+      m[k + 1] = t * b * dlt[k];
+    }
+  }
+  for(int i = 0; i < SF_TONE_LUT_N; i++)
+  {
+    const float ev = SF_TONE_LUT_LO + (float)i / SF_TONE_LUT_STEPS;
+    const float x = CLAMP((ev + SF_TONE_EV_MAX) / SF_TONE_SPACING, 0.0f, (float)(SF_TONE_NODES - 1));
+    const int k = MIN((int)x, SF_TONE_NODES - 2);
+    const float t = x - (float)k, t2 = t * t, t3 = t2 * t;
+    const float v = (2.0f * t3 - 3.0f * t2 + 1.0f) * y[k] + (t3 - 2.0f * t2 + t) * m[k]
+                    + (-2.0f * t3 + 3.0f * t2) * y[k + 1] + (t3 - t2) * m[k + 1];
+    lut[i] = fmaxf(v, 0.0f);
+  }
+  return TRUE;
+}
+
+/* EV around the scene's middle gray for log exposure le: le / log10(2) minus
+   this. The film's raw exposure puts a middle gray input at log exposure 0
+   (measured on an exposure wedge: a slider at n EV acts on the wedge's n EV
+   patch), and the film's exposure compensation (net of push/pull, as the sim
+   takes it) moves the scene along the film's curve, so taking it back out
+   keeps a slider on the same scene tones while exposure changes */
+static float _sf_grain_tone_ev_off(const dt_iop_spektrafilm_params_t *const p)
+{
+  return p->exposure_ev - p->push_pull_stops;
+}
+
+static inline float _sf_grain_tone_gain(const float lut[SF_TONE_LUT_N],
+                                        const float ev)
+{
+  const float t = CLAMP((ev - SF_TONE_LUT_LO) * SF_TONE_LUT_STEPS, 0.0f, (float)(SF_TONE_LUT_N - 1));
+  const int i = MIN((int)t, SF_TONE_LUT_N - 2);
+  const float f = t - (float)i;
+  return lut[i] + f * (lut[i + 1] - lut[i]);
+}
+
+/* the two sharpening passes after the grain, in pixels, for _sf_clump_weights() */
+static void _sf_clump_usm(const dt_iop_spektrafilm_params_t *const p,
+                          const float preview_scale,
+                          float usm[2][2])
+{
+  const gboolean g_on = p->grain_usm_sigma > 0.0f && p->grain_usm_amount > 0.0f;
+  const gboolean s_on = p->scan_usm_sigma > 0.0f && p->scan_usm_amount > 0.0f;
+  usm[0][0] = g_on ? p->grain_usm_sigma * preview_scale : 0.0f;
+  usm[0][1] = p->grain_usm_amount;
+  usm[1][0] = s_on ? p->scan_usm_sigma * preview_scale : 0.0f;
+  usm[1][1] = p->scan_usm_amount;
+}
+
 static int _sf_grain_reach(const dt_iop_spektrafilm_params_t *const p,
                            const float preview_scale,
                            const float dye_sigma_max)
 {
   int reach = _sf_kernel_reach(dye_sigma_max);
-  reach += _sf_kernel_reach(p->grain_blur_base * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN)
-                            * preview_scale);
+  const float clump = p->grain_blur_base * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN) * preview_scale;
+  /* the coarsest copy of the delta, before the clump blur */
+  if(p->grain_clump_spread > 0.0f) reach += _sf_kernel_reach(SF_CLUMP_COARSE(p) * clump);
+  reach += _sf_kernel_reach(clump);
   if(p->grain_usm_sigma > 0.0f && p->grain_usm_amount > 0.0f)
     reach += _sf_kernel_reach(p->grain_usm_sigma * preview_scale);
   return reach;
@@ -2423,6 +2844,25 @@ static void _sf_shrink_to_window(float *const plane,
   *oy -= y0;
   *wx += x0;
   *wy += y0;
+}
+
+/* the per-channel halation strength and scatter tail weight the edit asks
+   for, over the stock's. A monochrome stock is one layer and takes red. Same
+   on the CPU and OpenCL paths */
+static void _halation_overrides(const dt_iop_spektrafilm_params_t *p,
+                                const sf_sim_t *sim,
+                                double strength[3],
+                                double tail_weight[3])
+{
+  const gboolean bw = sf_sim_film_bw(sim);
+  const float *hs = &p->halation_strength_r;
+  const float *tw = &p->scatter_tail_weight_r;
+  for(int c = 0; c < 3; c++)
+  {
+    const int cc = bw ? 0 : c;
+    if(hs[cc] >= 0.0f) strength[c] = hs[cc];
+    if(tw[cc] >= 0.0f) tail_weight[c] = tw[cc];
+  }
 }
 
 void process(dt_iop_module_t *self,
@@ -2499,6 +2939,11 @@ void process(dt_iop_module_t *self,
                         (int)d->p.diffusion_filter_family,
                         d->p.diffusion_strength, d->p.diffusion_scale, d->p.diffusion_warmth,
                         buf_a, buf_b);
+  /* camera lens blur, between the diffusion filter and halation as in the
+     reference's filming stage; the recursive path at large sigma, as the
+     reference's fast_gaussian_filter takes */
+  if(d->p.lens_blur_um > 0.0f)
+    sf_blur_plane3_fast(plane, w, h, d->p.lens_blur_um / fmaxf(pixel_um, 1e-3f), buf_a);
   if(d->p.halation_on && (d->p.scatter_amount > 0.0f || d->p.halation_amount > 0.0f))
   {
     double hal_strength[3], hal_sigma_um;
@@ -2510,6 +2955,7 @@ void process(dt_iop_module_t *self,
     /* per-film scatter PSF; clamped so a pack cannot outrun the ROI padding */
     double sc_core[3], sc_tail[3], sc_w[3];
     sf_sim_scatter_params(sim, sc_core, sc_tail, sc_w);
+    _halation_overrides(&d->p, sim, hal_strength, sc_w);
     for(int c = 0; c < 3; c++)
     {
       sc_core[c] = fmin(sc_core[c], (double)SF_SCATTER_CORE_CLAMP_UM);
@@ -2581,6 +3027,29 @@ void process(dt_iop_module_t *self,
   {
     _sf_shrink_to_window(plane, &w, &h, &ox, &oy, ow, oh, scan_reach, &wx, &wy);
     npix = (size_t)w * h;
+  }
+
+  /* 3b) mottle: uneven development nudges each layer's developed density by
+         a smooth field fixed in film millimetres, before the grain is drawn
+         from it, as spektrafilm_mottle does on the device */
+  if(d->p.film_mottle > 0.0f)
+  {
+    const float amp = d->p.film_mottle * SF_MOTTLE_RMS;
+    const float pixel_mm = pixel_um * 1e-3f;
+    const uint32_t msalt = _grain_salt(piece);
+    const int bw = sf_sim_film_bw(sim);
+    const int rx = roi_in->x + wx, ry = roi_in->y + wy;
+    DT_OMP_FOR()
+    for(int y = 0; y < h; y++)
+      for(int x = 0; x < w; x++)
+      {
+        float *const v = plane + ((size_t)y * w + x) * 3;
+        const float xm = ((float)(x + rx) + 0.5f) * pixel_mm;
+        const float ym = ((float)(y + ry) + 0.5f) * pixel_mm;
+        const float sh = grain_mottle(xm, ym, 3u, msalt);
+        for(int c = 0; c < 3; c++)
+          v[c] *= 1.0f + amp * (bw ? sh : 0.9f * sh + 0.43589f * grain_mottle(xm, ym, (uint32_t)c, msalt));
+      }
   }
 
   /* 4) grain on the developed CMY film density: sample a grained density,
@@ -2664,6 +3133,23 @@ void process(dt_iop_module_t *self,
        sub-layers share */
     float *const raw = buf_a, *const sum = buf_a + npix, *const pos = buf_a + 2 * npix;
     const int n_out_ch = mono ? 1 : 3;
+    /* luma coupling only means something between color layers */
+    const float coupling = mono ? 0.0f : d->p.grain_luma;
+    const float spread = d->p.grain_clump_spread;
+    const float sparkle = d->p.grain_sparkle;
+    /* brighter in the final image: denser on a negative, which prints (or
+       inverts) light, thinner on a positive */
+    const float sparkle_sign = sf_sim_film_positive(sim) ? -1.0f : 1.0f;
+    const float sparkle_lam = fmaxf(SF_SPARKLE_PER_UM2 * pixel_um * pixel_um, SF_SPARKLE_LAM_MIN);
+    float tone_lut[SF_TONE_LUT_N];
+    const gboolean tone_on = _sf_grain_tone_lut(&d->p, tone_lut);
+    float tone_le0, tone_le_step;
+    sf_sim_le_grid(sim, &tone_le0, &tone_le_step);
+    const float tone_ev_off = _sf_grain_tone_ev_off(&d->p);
+    const float clump_sigma = d->p.grain_blur_base * fmaxf(d->p.grain_blur, SF_GRAIN_BLUR_MIN)
+                              * preview_scale;
+    float usm_px[2][2];
+    _sf_clump_usm(&d->p, preview_scale, usm_px);
     for(int oc = 0; oc < n_out_ch; oc++)
     {
       const int channel_idx = mono ? 1 : oc; /* mono uses channel 1's curve/params for the
@@ -2687,15 +3173,15 @@ void process(dt_iop_module_t *self,
 #ifdef _OPENMP
 #pragma omp parallel for default(none) shared(layers)                                           \
     firstprivate(raw, pos, w, h, roi_x, roi_y, channel_idx, seed_ch, sl, unif_ch, npart_scale,   \
-                 salt) schedule(static) num_threads(darktable.num_openmp_threads)
+                 salt, coupling) schedule(static) num_threads(darktable.num_openmp_threads)
 #endif
         for(int y = 0; y < h; y++)
           for(int x = 0; x < w; x++)
           {
             const size_t k = (size_t)y * w + x;
-            raw[k] = sf_grain_raw_sample_sl(&layers, pos[k], channel_idx, seed_ch, sl,
-                                            (uint32_t)(x + roi_x), (uint32_t)(y + roi_y),
-                                            unif_ch, npart_scale, salt);
+            raw[k] = sf_grain_raw_sample_sl_coupled(&layers, pos[k], channel_idx, seed_ch, sl,
+                                                    (uint32_t)(x + roi_x), (uint32_t)(y + roi_y),
+                                                    unif_ch, npart_scale, salt, coupling);
           }
         /* dye-cloud blur: each sub-layer independently, no variance
            restoration (matching upstream: layer_particle_model doesn't
@@ -2718,6 +3204,52 @@ void process(dt_iop_module_t *self,
     firstprivate(sum, npix, floor_d) schedule(static) num_threads(darktable.num_openmp_threads)
 #endif
       for(size_t k = 0; k < npix; k++) sum[k] -= floor_d;
+      /* sparkle: move the share t of the grain's variance into the shared
+         speck field, as spektrafilm_grain_sparkle does on the device: the
+         grained density becomes density + sqrt(1-t) (sum - density) + sign *
+         sqrt(t var) * X, so the delta below comes out zero-mean with the
+         same variance. var is the draw's own, after the dye-cloud blur. */
+      if(sparkle > 0.0f)
+      {
+        const float s0 = 1.0f / (4.0f * (float)M_PI);
+        float dye_share[SF_GRAIN_MAX_SUBLAYERS];
+        for(int sl = 0; sl < nsub; sl++)
+          dye_share[sl] = s0 / (s0 + dye_sigma[channel_idx][sl] * dye_sigma[channel_idx][sl]);
+        const float keep = sqrtf(1.0f - sparkle);
+        DT_OMP_FOR()
+        for(int y = 0; y < h; y++)
+          for(int x = 0; x < w; x++)
+          {
+            const size_t k = (size_t)y * w + x;
+            const float density = mono ? (plane[k * 3 + 0] + plane[k * 3 + 1] + plane[k * 3 + 2])
+                                             * DT_ONE_THIRD
+                                       : plane[k * 3 + channel_idx];
+            float var = 0.0f;
+            for(int sl = 0; sl < nsub; sl++)
+              var += sf_grain_var_sl(&layers, pos[k], channel_idx, sl, unif_ch, npart_scale)
+                     * dye_share[sl];
+            const float X = grain_sparkle((uint32_t)(x + roi_x), (uint32_t)(y + roi_y), salt,
+                                          sparkle_lam);
+            sum[k] = density + keep * (sum[k] - density) + sparkle_sign * sqrtf(sparkle * var) * X;
+          }
+      }
+      /* grain per EV: scale the grain by the gain at the scene exposure this
+         density came from, as spektrafilm_grain_tone does on the device */
+      if(tone_on)
+      {
+        const float inv_log2 = 1.0f / log10f(2.0f);
+        DT_OMP_FOR()
+        for(size_t k = 0; k < npix; k++)
+        {
+          const float density = mono ? (plane[k * 3 + 0] + plane[k * 3 + 1] + plane[k * 3 + 2])
+                                           * DT_ONE_THIRD
+                                     : plane[k * 3 + channel_idx];
+          const float ev = (tone_le0 + pos[k] * tone_le_step) * inv_log2 - tone_ev_off;
+          sum[k] = density + _sf_grain_tone_gain(tone_lut, ev) * (sum[k] - density);
+        }
+      }
+      if(spread <= 0.0f)
+      {
 #ifdef _OPENMP
 #pragma omp parallel for default(none) shared(plane)                                             \
     firstprivate(sum, npix, channel_idx, mono, oc, amount) schedule(static) num_threads(darktable.num_openmp_threads)
@@ -2732,6 +3264,39 @@ void process(dt_iop_module_t *self,
           for(int c = 0; c < 3; c++) plane[k * 3 + c] += delta;
         else
           plane[k * 3 + oc] = density + delta;
+      }
+      }
+      else
+      {
+        /* clump variation: the delta and two blurred copies of it, in `raw`
+           and `pos` (both free once the sub-layers are drawn), added in the
+           order the OpenCL path adds them */
+        float kw[3];
+        _sf_clump_weights(spread, SF_CLUMP_MEDIUM(&d->p), SF_CLUMP_COARSE(&d->p), clump_sigma,
+                          dye_sigma[channel_idx][0],
+                          (const float(*)[2])usm_px, kw);
+        DT_OMP_FOR()
+        for(size_t k = 0; k < npix; k++)
+        {
+          const float density = mono ? (plane[k * 3 + 0] + plane[k * 3 + 1] + plane[k * 3 + 2])
+                                           * DT_ONE_THIRD
+                                     : plane[k * 3 + channel_idx];
+          sum[k] = (sum[k] - density) * amount;
+          raw[k] = pos[k] = sum[k];
+        }
+        sf_blur_plane1(raw, w, h, SF_CLUMP_MEDIUM(&d->p) * clump_sigma, scratch);
+        sf_blur_plane1(pos, w, h, SF_CLUMP_COARSE(&d->p) * clump_sigma, scratch);
+        const int c0 = mono ? 0 : oc, c1 = mono ? 3 : oc + 1;
+        DT_OMP_FOR()
+        for(size_t k = 0; k < npix; k++)
+          for(int c = c0; c < c1; c++)
+          {
+            float v = plane[k * 3 + c];
+            v = fmaf(kw[0], sum[k], v);
+            v = fmaf(kw[1], raw[k], v);
+            v = fmaf(kw[2], pos[k], v);
+            plane[k * 3 + c] = v;
+          }
       }
     }
     /* No DC-centring pass, because the delta is zero-mean by construction: the
@@ -2834,6 +3399,26 @@ void process(dt_iop_module_t *self,
          ([sc] ScannerParams lens_blur / unsharp_mask). */
   if(d->p.scan_blur > 0.0f)
     sf_blur_plane3(plane, w, h, d->p.scan_blur * preview_scale, buf_b);
+  /* 6c) scanner sensor noise, after its optics and before its sharpening,
+         as spektrafilm_scan_noise does on the device */
+  if(d->p.scan_noise > 0.0f)
+  {
+    const float ns = d->p.scan_noise * preview_scale;
+    const float shot = ns * ns * SF_SCAN_NOISE_SHOT;
+    const float read2 = ns * ns * SF_SCAN_NOISE_READ * SF_SCAN_NOISE_READ;
+    const uint32_t salt = _grain_salt(piece);
+    const int rx = roi_in->x + wx, ry = roi_in->y + wy;
+    DT_OMP_FOR()
+    for(int y = 0; y < h; y++)
+      for(int x = 0; x < w; x++)
+      {
+        float *const v = plane + ((size_t)y * w + x) * 3;
+        const uint32_t gx = (uint32_t)(x + rx), gy = (uint32_t)(y + ry);
+        for(int c = 0; c < 3; c++)
+          v[c] += sqrtf(fmaxf(shot * fmaxf(v[c], 0.0f) + read2, 0.0f))
+                  * grain_normal(grain_pixel_seed(gx, gy, 1000u + (uint32_t)c, salt));
+      }
+  }
   if(d->p.scan_usm_sigma > 0.0f && d->p.scan_usm_amount > 0.0f)
     sf_unsharp_mask3(plane, w, h, d->p.scan_usm_sigma * preview_scale, d->p.scan_usm_amount,
                      buf_b);
@@ -3525,6 +4110,10 @@ int process_cl(dt_iop_module_t *self,
     }
   }
 
+  /* camera lens blur, the same sigma expression as process() */
+  if(d->p.lens_blur_um > 0.0f)
+    SF_GAUSS_BLUR4_FAST(plane, d->p.lens_blur_um / fmaxf(pixel_um, 1e-3f), "lens blur");
+
   /* ---- sigma parity with the CPU ------------------------------------------
      Every blur sigma below is derived from the SAME doubles, by the SAME
      expression in the SAME association, at the SAME precision, with the SAME
@@ -3553,6 +4142,7 @@ int process_cl(dt_iop_module_t *self,
     sf_sim_halation_params(sim, cl_hal_strength, &cl_hal_sigma_um);
     cl_hal_sigma_um = fmin(cl_hal_sigma_um, (double)SF_HALATION_FIRST_SIGMA_UM);
     sf_sim_scatter_params(sim, cl_sc_core, cl_sc_tail, cl_sc_w);
+    _halation_overrides(&d->p, sim, cl_hal_strength, cl_sc_w);
     for(int c = 0; c < 3; c++)
     {
       cl_sc_core[c] = fmin(cl_sc_core[c], (double)SF_SCATTER_CORE_CLAMP_UM);
@@ -3767,6 +4357,20 @@ int process_cl(dt_iop_module_t *self,
   tmpa = plane;
   acc = corr_buf;
 
+  /* ---- 3b) mottle (mirrors process()) ----------------------------------- */
+  if(err == CL_SUCCESS && d->p.film_mottle > 0.0f)
+  {
+    const float amp = d->p.film_mottle * SF_MOTTLE_RMS;
+    const float pixel_mm = pixel_um * 1e-3f;
+    const uint32_t msalt = _grain_salt(piece);
+    const int bw = g->film_bw;
+    const int rx = roi_in->x + wx, ry = roi_in->y + wy;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_mottle, w, h, CLARG(plane2), CLARG(w),
+                                           CLARG(h), CLARG(rx), CLARG(ry), CLARG(pixel_mm),
+                                           CLARG(msalt), CLARG(amp), CLARG(bw));
+    SF_CL_STEP("mottle");
+  }
+
   /* ---- 4) grain on the developed CMY density ----------------------------- */
   if(grain)
   {
@@ -3807,6 +4411,7 @@ int process_cl(dt_iop_module_t *self,
          and acc their sum over the sub-layers; both are free here. The
          achromatic draw is in .x and uses channel 1's sigma. */
       const float *const unif = g->grain_uniformity;
+      const float coupling = mono ? 0.0f : d->p.grain_luma;
       for(int sl = 0; sl < nsub && err == CL_SUCCESS; sl++)
       {
         const int reset = sl == 0;
@@ -3814,7 +4419,7 @@ int process_cl(dt_iop_module_t *self,
             devid, gd->kernel_grain_gen_raw_sl, w, h, CLARG(plane2), CLARG(tmpa), CLARG(w),
             CLARG(h), CLARG(roi_x), CLARG(roi_y), CLARG(mono), CLARG(sl), CLARG(nle),
             CLARG(maxsub), CLARG(unif[0]), CLARG(unif[1]), CLARG(unif[2]), CLARG(npart_scale),
-            CLARG(salt), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMAX]),
+            CLARG(salt), CLARG(coupling), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMAX]),
             CLARG(d->cl_tab[SF_CL_TAB_GRAIN_NPART]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMIN]),
             CLARG(d->cl_tab[SF_CL_TAB_GRAIN_TOTAL]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_CURVE]));
         if(err != CL_SUCCESS) break;
@@ -3851,6 +4456,45 @@ int process_cl(dt_iop_module_t *self,
                                                CLARG(mono), CLARG(g->grain_dmin[0]),
                                                CLARG(g->grain_dmin[1]), CLARG(g->grain_dmin[2]),
                                                CLARG(amount));
+      /* sparkle on the delta, the CPU path's step after its floor pass */
+      if(err == CL_SUCCESS && d->p.grain_sparkle > 0.0f)
+      {
+        const float dye_k = SF_GRAIN_DYE_BLUR_UM * d->p.grain_dye_cloud * preview_scale;
+        const float sparkle = d->p.grain_sparkle;
+        const float sign = g->film_positive ? -1.0f : 1.0f;
+        const float lam = fmaxf(SF_SPARKLE_PER_UM2 * pixel_um * pixel_um, SF_SPARKLE_LAM_MIN);
+        err = dt_opencl_enqueue_kernel_2d_args(
+            devid, gd->kernel_grain_sparkle, w, h, CLARG(acc), CLARG(plane2), CLARG(w), CLARG(h),
+            CLARG(roi_x), CLARG(roi_y), CLARG(mono), CLARG(nsub), CLARG(nle), CLARG(maxsub),
+            CLARG(unif[0]), CLARG(unif[1]), CLARG(unif[2]), CLARG(npart_scale), CLARG(dye_k),
+            CLARG(salt), CLARG(sparkle), CLARG(amount), CLARG(sign), CLARG(lam),
+            CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMAX]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_NPART]),
+            CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMIN]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_TOTAL]),
+            CLARG(d->cl_tab[SF_CL_TAB_GRAIN_CURVE]));
+      }
+      /* grain per EV on the delta, the CPU path's step after sparkle */
+      float tone_lut[SF_TONE_LUT_N];
+      if(err == CL_SUCCESS && _sf_grain_tone_lut(&d->p, tone_lut))
+      {
+        cl_mem dev_lut = dt_opencl_copy_host_to_device_constant(devid, sizeof(tone_lut), tone_lut);
+        if(!dev_lut)
+          err = DT_OPENCL_SYSMEM_ALLOCATION;
+        else
+        {
+          float le0, le_step;
+          sf_sim_le_grid(sim, &le0, &le_step);
+          const float inv_log2 = 1.0f / log10f(2.0f);
+          const float ev_off = _sf_grain_tone_ev_off(&d->p);
+          const int lut_n = SF_TONE_LUT_N;
+          const float lut_lo = SF_TONE_LUT_LO, lut_inv_step = (float)SF_TONE_LUT_STEPS;
+          err = dt_opencl_enqueue_kernel_2d_args(
+              devid, gd->kernel_grain_tone, w, h, CLARG(acc), CLARG(plane2), CLARG(w), CLARG(h),
+              CLARG(mono), CLARG(nle), CLARG(le0), CLARG(le_step), CLARG(inv_log2), CLARG(ev_off),
+              CLARG(dev_lut), CLARG(lut_n), CLARG(lut_lo), CLARG(lut_inv_step),
+              CLARG(d->cl_tab[SF_CL_TAB_GRAIN_TOTAL]));
+          dt_opencl_release_mem_object(dev_lut);
+        }
+      }
     }
     SF_CL_STEP("grain gen");
     /* No DC-centring reduction, matching the CPU path: the Poisson sampler is
@@ -3860,8 +4504,41 @@ int process_cl(dt_iop_module_t *self,
        absolute density, not an isolated grain layer -- same ordering as
        process(), see the long comment there for why the blur and the unsharp
        mask that follows it only make sense as a pair. */
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add, w, h, CLARG(plane2),
-                                           CLARG(acc), CLARG(w), CLARG(h));
+    if(d->p.grain_clump_spread <= 0.0f)
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add, w, h, CLARG(plane2),
+                                             CLARG(acc), CLARG(w), CLARG(h));
+    else
+    {
+      /* clump variation, the CPU path's three adds: the delta, then its
+         medium and coarse copies, each blurred into tmpa (free since the
+         sub-layers were drawn) from the delta in acc */
+      const float clump_sigma = d->p.grain_blur_base * fmaxf(d->p.grain_blur, SF_GRAIN_BLUR_MIN)
+                                * preview_scale;
+      float usm_px[2][2];
+      _sf_clump_usm(&d->p, preview_scale, usm_px);
+      float kw[3][3]; /* [channel][term] */
+      for(int c = 0; c < 3; c++)
+      {
+        const int ch = mono ? 1 : c;
+        _sf_clump_weights(d->p.grain_clump_spread, SF_CLUMP_MEDIUM(&d->p), SF_CLUMP_COARSE(&d->p),
+                          clump_sigma,
+                          _sf_cl_dye_sigma(g, &d->p, pixel_um, preview_scale, ch, 0),
+                          (const float(*)[2])usm_px, kw[c]);
+      }
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add_scaled, w, h,
+                                             CLARG(plane2), CLARG(acc), CLARG(w), CLARG(h),
+                                             CLARG(kw[0][0]), CLARG(kw[1][0]), CLARG(kw[2][0]));
+      SF_GAUSS_BLUR4_OP(acc, tmpa, SF_CLUMP_MEDIUM(&d->p) * clump_sigma, "grain clump medium");
+      if(err == CL_SUCCESS)
+        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add_scaled, w, h,
+                                               CLARG(plane2), CLARG(tmpa), CLARG(w), CLARG(h),
+                                               CLARG(kw[0][1]), CLARG(kw[1][1]), CLARG(kw[2][1]));
+      SF_GAUSS_BLUR4_OP(acc, tmpa, SF_CLUMP_COARSE(&d->p) * clump_sigma, "grain clump coarse");
+      if(err == CL_SUCCESS)
+        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add_scaled, w, h,
+                                               CLARG(plane2), CLARG(tmpa), CLARG(w), CLARG(h),
+                                               CLARG(kw[0][2]), CLARG(kw[1][2]), CLARG(kw[2][2]));
+    }
     SF_CL_STEP("grain add");
     /* fixed pixel sigma, matching process()'s CPU-side fix -- see comment
        there for the empirical validation. */
@@ -4000,6 +4677,18 @@ int process_cl(dt_iop_module_t *self,
     if(d->p.scan_blur * preview_scale >= SF_GAUSS_MIN_SIGMA)
       SF_GAUSS_BLUR4(acc, d->p.scan_blur * preview_scale, "scanner blur");
   }
+  if(err == CL_SUCCESS && d->p.scan_noise > 0.0f)
+  {
+    const float ns = d->p.scan_noise * preview_scale;
+    const float shot = ns * ns * SF_SCAN_NOISE_SHOT;
+    const float read2 = ns * ns * SF_SCAN_NOISE_READ * SF_SCAN_NOISE_READ;
+    const uint32_t salt = _grain_salt(piece);
+    const int rx = roi_in->x + wx, ry = roi_in->y + wy;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_scan_noise, w, h, CLARG(acc), CLARG(w),
+                                           CLARG(h), CLARG(rx), CLARG(ry), CLARG(salt),
+                                           CLARG(shot), CLARG(read2));
+    SF_CL_STEP("scanner noise");
+  }
   if(d->p.scan_usm_sigma > 0.0f && d->p.scan_usm_amount > 0.0f)
   {
     /* sf_unsharp_mask3() blurs with the exact kernel only, not _FAST, and
@@ -4072,6 +4761,9 @@ static float _development_default(const sf_prof_entry_t *e);
 static void _rebaseline_print_development(dt_iop_module_t *self);
 static void _sync_coupler_diffusion(dt_iop_spektrafilm_gui_data_t *g,
                                     const sf_prof_entry_t *e);
+static void _sync_stock_controls(dt_iop_module_t *self);
+static void _toggle_sensitivity(dt_iop_spektrafilm_gui_data_t *g,
+                                dt_iop_spektrafilm_params_t *p);
 
 /* forward: needs _entry_by_hash(), which is defined below with the rest of the
    stock lookups */
@@ -4266,6 +4958,15 @@ static void _film_changed(GtkWidget *w,
   /* moves the coupler spread sliders' reset targets onto this stock, without
      touching the values the user set */
   _sync_coupler_diffusion(g, e);
+  /* the per-channel grain and Langmuir values are the stock's own, as in the
+     reference: a new film loads its numbers rather than keeping the last
+     film's, which belong to another emulsion */
+  _v4_tail_defaults(p);
+  _v5_tail_defaults(p);
+  _v6_tail_defaults(p);
+  p->grain_granularity = 1.0f;
+  p->grain_uniformity = p->grain_density_min = p->grain_sublayer_scale = 1.0f;
+  _sync_stock_controls(self);
   /* last, once scan_film and the auto-followed paper have settled: both
      development sliders are gated on their own stock, and the print one also on
      there being a print stage at all */
@@ -4468,6 +5169,175 @@ static void _sync_coupler_diffusion(dt_iop_spektrafilm_gui_data_t *g,
   dt_bauhaus_slider_set_default(g->couplers_tail_um, t);
   dt_bauhaus_slider_set_default(g->couplers_tail_weight, w);
   DT_LEAVE_GUI_UPDATE();
+}
+
+/* The stock's own rms_granularity, as sf_sim_build() resolves it: the pack's
+   per-film figure, or spektrafilm's single legacy profile for a stock the pack
+   does not characterise. A B&W stock is one layer and uses the first value. */
+static void _stock_grain_rms(const sf_prof_entry_t *e,
+                             float out[3])
+{
+  double rms[3] = { 6.0, 8.0, 10.0 };
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e) sf_pack_film_grain(_pack, e->stock, rms, NULL, NULL, NULL, NULL);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  for(int c = 0; c < 3; c++) out[c] = (float)rms[(e && e->bw) ? 0 : c];
+}
+
+/* The stock's Langmuir factors; a side the pack does not carry is the linear
+   model, which the sliders spell as their maximum */
+static void _stock_langmuir(const sf_prof_entry_t *e,
+                            float donor[3],
+                            float receiver[3])
+{
+  double d[3] = { NAN, NAN, NAN }, r[3] = { NAN, NAN, NAN };
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e) sf_pack_film_langmuir(_pack, e->stock, d, r);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  for(int c = 0; c < 3; c++)
+  {
+    const int cc = (e && e->bw) ? 0 : c;
+    donor[c] = isfinite(d[cc]) ? fminf((float)d[cc], SF_LANGMUIR_LINEAR_K) : SF_LANGMUIR_LINEAR_K;
+    receiver[c] = isfinite(r[cc]) ? fminf((float)r[cc], SF_LANGMUIR_LINEAR_K) : SF_LANGMUIR_LINEAR_K;
+  }
+}
+
+/* The stock's grain statistics, as sf_sim_build() seeds them: density min and
+   uniformity per channel, and the particle scale of sub-layers 1 and 2 */
+static void _stock_grain_stats(const sf_prof_entry_t *e,
+                               float dmin[3],
+                               float unif[3],
+                               float particle[2])
+{
+  double dm[3] = { 0.03, 0.03, 0.03 }, un[3] = { 0.97, 0.97, 0.97 };
+  double ps[SF_GRAIN_MAX_SUBLAYERS] = { 1.0, 0.5, 0.25, 0, 0, 0, 0, 0 };
+  int n = 3;
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e) sf_pack_film_grain(_pack, e->stock, NULL, un, dm, ps, &n);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  for(int c = 0; c < 3; c++)
+  {
+    const int cc = (e && e->bw) ? 0 : c;
+    dmin[c] = (float)dm[cc];
+    unif[c] = (float)un[cc];
+  }
+  particle[0] = (float)ps[1];
+  particle[1] = (float)ps[2];
+}
+
+/* The stock's halation strength and scatter tail weight per channel */
+static void _stock_halation(const sf_prof_entry_t *e,
+                            float strength[3],
+                            float tail_weight[3])
+{
+  double hs[3], tw[3];
+  sf_sim_halation_params(NULL, hs, NULL);
+  sf_sim_scatter_params(NULL, NULL, NULL, tw);
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e) sf_pack_film_defaults(_pack, e->stock, NULL, NULL, NULL, NULL, hs, NULL, NULL, NULL, tw);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  for(int c = 0; c < 3; c++)
+  {
+    const int cc = (e && e->bw) ? 0 : c;
+    strength[c] = (float)hs[cc];
+    tail_weight[c] = (float)tw[cc];
+  }
+}
+
+/* The stock's coupler matrix, donor row -> receiver column, as sf_sim_build()
+   starts from it: the pack's per-film gammas over the schema defaults */
+static void _stock_coupler_matrix(const sf_prof_entry_t *e,
+                                  float out[9])
+{
+  sf_sim_params_t sp;
+  sf_sim_params_defaults(&sp);
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e)
+    sf_pack_film_defaults(_pack, e->stock, sp.gamma_samelayer, sp.gamma_inter_r_gb,
+                          sp.gamma_inter_g_rb, sp.gamma_inter_b_rg, NULL, NULL, NULL, NULL, NULL);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  const double G[9] = { sp.gamma_samelayer[0], sp.gamma_inter_r_gb[0], sp.gamma_inter_r_gb[1],
+                        sp.gamma_inter_g_rb[0], sp.gamma_samelayer[1], sp.gamma_inter_g_rb[1],
+                        sp.gamma_inter_b_rg[0], sp.gamma_inter_b_rg[1], sp.gamma_samelayer[2] };
+  for(int k = 0; k < 9; k++) out[k] = (float)G[k];
+}
+
+/* Point the per-channel rms and Langmuir sliders at the loaded stock: their
+   reset targets become its own values, and a field still on -1 ("follow the
+   stock") shows the value it resolves to. Only the side of the couplers model
+   the film uses is shown: donor saturation on negatives, receiver saturation
+   on positives. */
+static void _sync_stock_controls(dt_iop_module_t *self)
+{
+  dt_iop_spektrafilm_gui_data_t *g = (dt_iop_spektrafilm_gui_data_t *)self->gui_data;
+  const dt_iop_spektrafilm_params_t *p = (const dt_iop_spektrafilm_params_t *)self->params;
+  if(!g || !g->grain_rms[0]) return;
+  const sf_prof_entry_t *e = _current_film_entry(g, p);
+  float rms[3], donor[3], recv[3];
+  _stock_grain_rms(e, rms);
+  _stock_langmuir(e, donor, recv);
+  const float prms[3] = { p->grain_rms_r, p->grain_rms_g, p->grain_rms_b };
+  const float pd[3] = { p->langmuir_donor_r, p->langmuir_donor_g, p->langmuir_donor_b };
+  const float pr[3] = { p->langmuir_receiver_r, p->langmuir_receiver_g, p->langmuir_receiver_b };
+  const float gscale = p->grain_granularity >= 0.0f ? p->grain_granularity : 1.0f;
+  float mat[9];
+  _stock_coupler_matrix(e, mat);
+  const float *pm = &p->coupler_rr;
+  float dmin[3], unif[3], part[2], hal[3], tw[3];
+  _stock_grain_stats(e, dmin, unif, part);
+  _stock_halation(e, hal, tw);
+  const float dscale = p->grain_density_min >= 0.0f ? p->grain_density_min : 1.0f;
+  const float uscale = p->grain_uniformity >= 0.0f ? p->grain_uniformity : 1.0f;
+  const float pscale = p->grain_sublayer_scale >= 0.0f ? p->grain_sublayer_scale : 1.0f;
+  const float *pdmin = &p->grain_density_min_r, *punif = &p->grain_uniformity_r;
+  const float *ppart = &p->grain_particle_2, *phal = &p->halation_strength_r;
+  const float *ptw = &p->scatter_tail_weight_r;
+  DT_ENTER_GUI_UPDATE();
+  for(int c = 0; c < 3; c++)
+  {
+    dt_bauhaus_slider_set_default(g->grain_dmin[c], dmin[c]);
+    dt_bauhaus_slider_set(g->grain_dmin[c], pdmin[c] >= 0.0f ? pdmin[c] : dmin[c] * dscale);
+    dt_bauhaus_slider_set_default(g->grain_unif[c], unif[c]);
+    dt_bauhaus_slider_set(g->grain_unif[c],
+                          punif[c] >= 0.0f ? punif[c] : fminf(unif[c] * uscale, 0.999f));
+    dt_bauhaus_slider_set_default(g->halation_ch[c], hal[c]);
+    dt_bauhaus_slider_set(g->halation_ch[c], phal[c] >= 0.0f ? phal[c] : hal[c]);
+    dt_bauhaus_slider_set_default(g->scatter_tw[c], tw[c]);
+    dt_bauhaus_slider_set(g->scatter_tw[c], ptw[c] >= 0.0f ? ptw[c] : tw[c]);
+  }
+  for(int l = 0; l < 2; l++)
+  {
+    dt_bauhaus_slider_set_default(g->grain_particle[l], part[l]);
+    dt_bauhaus_slider_set(g->grain_particle[l], ppart[l] >= 0.0f ? ppart[l] : part[l] * pscale);
+  }
+  for(int k = 0; k < 9; k++)
+  {
+    dt_bauhaus_slider_set_default(g->coupler[k], mat[k]);
+    dt_bauhaus_slider_set(g->coupler[k], pm[k] >= 0.0f ? pm[k] : mat[k]);
+  }
+  for(int c = 0; c < 3; c++)
+  {
+    dt_bauhaus_slider_set_default(g->grain_rms[c], rms[c]);
+    dt_bauhaus_slider_set(g->grain_rms[c], prms[c] >= 0.0f ? prms[c] : rms[c] * gscale);
+    dt_bauhaus_slider_set_default(g->langmuir_donor[c], donor[c]);
+    dt_bauhaus_slider_set(g->langmuir_donor[c], pd[c] >= 0.0f ? pd[c] : donor[c]);
+    dt_bauhaus_slider_set_default(g->langmuir_receiver[c], recv[c]);
+    dt_bauhaus_slider_set(g->langmuir_receiver[c], pr[c] >= 0.0f ? pr[c] : recv[c]);
+  }
+  DT_LEAVE_GUI_UPDATE();
+  const gboolean positive = e && e->positive;
+  g->stock_bw = e && e->bw;
+  for(int c = 0; c < 3; c++)
+  {
+    gtk_widget_set_visible(g->langmuir_donor[c], !positive);
+    gtk_widget_set_visible(g->langmuir_receiver[c], positive);
+    gtk_widget_set_sensitive(g->langmuir_donor[c], c == 0 || !g->stock_bw);
+    gtk_widget_set_sensitive(g->langmuir_receiver[c], c == 0 || !g->stock_bw);
+    gtk_widget_set_sensitive(g->grain_rms[c], p->grain_on && (c == 0 || !g->stock_bw));
+  }
+  /* a monochrome stock is one layer: only its self-inhibition exists */
+  for(int k = 1; k < 9; k++) gtk_widget_set_sensitive(g->coupler[k], !g->stock_bw);
+  _toggle_sensitivity(g, (dt_iop_spektrafilm_params_t *)p);
 }
 
 /* Point one development slider at one stock: sensitive only where that stock is
@@ -4679,10 +5549,23 @@ static void _toggle_sensitivity(dt_iop_spektrafilm_gui_data_t *g,
 
   const gboolean grn = p->grain_on;
   gtk_widget_set_sensitive(g->grain_amount, grn);
-  gtk_widget_set_sensitive(g->grain_granularity, grn);
-  gtk_widget_set_sensitive(g->grain_uniformity, grn);
-  gtk_widget_set_sensitive(g->grain_sublayer_scale, grn);
-  gtk_widget_set_sensitive(g->grain_density_min, grn);
+  gtk_widget_set_sensitive(g->grain_luma, grn && !g->stock_bw);
+  gtk_widget_set_sensitive(g->grain_clump_spread, grn);
+  gtk_widget_set_sensitive(g->grain_clump_range, grn && p->grain_clump_spread > 0.0f);
+  gtk_widget_set_sensitive(g->grain_sparkle, grn);
+  for(int k = 0; k < SF_TONE_NODES; k++) gtk_widget_set_sensitive(g->grain_tone[k], grn);
+  for(int c = 0; c < 3; c++)
+    gtk_widget_set_sensitive(g->grain_rms[c], grn && (c == 0 || !g->stock_bw));
+  for(int c = 0; c < 3; c++)
+  {
+    const gboolean live = c == 0 || !g->stock_bw; /* monochrome: one layer */
+    gtk_widget_set_sensitive(g->grain_dmin[c], grn && live);
+    gtk_widget_set_sensitive(g->grain_unif[c], grn && live);
+    gtk_widget_set_sensitive(g->halation_ch[c], hal && live);
+    gtk_widget_set_sensitive(g->scatter_tw[c], hal && live);
+  }
+  gtk_widget_set_sensitive(g->grain_particle[0], grn);
+  gtk_widget_set_sensitive(g->grain_particle[1], grn);
   gtk_widget_set_sensitive(g->grain_blur, grn);
   gtk_widget_set_sensitive(g->grain_dye_cloud, grn);
   gtk_widget_set_sensitive(g->grain_usm_sigma, grn);
@@ -4738,6 +5621,50 @@ void gui_changed(dt_iop_module_t *self,
      gates the two sliders under it. */
   if(w == g->scan_black_correction || w == g->scan_white_correction)
     _update_print_sensitivity(self);
+  /* clump range only acts while clump variation is on */
+  if(w == g->grain_clump_spread)
+    gtk_widget_set_sensitive(g->grain_clump_range, p->grain_on && p->grain_clump_spread > 0.0f);
+  /* touching one channel of a group fixes all three at what the sliders show:
+     the others may still be on -1 ("follow the stock") */
+  if(w == g->grain_rms[0] || w == g->grain_rms[1] || w == g->grain_rms[2])
+  {
+    p->grain_rms_r = dt_bauhaus_slider_get(g->grain_rms[0]);
+    p->grain_rms_g = dt_bauhaus_slider_get(g->grain_rms[1]);
+    p->grain_rms_b = dt_bauhaus_slider_get(g->grain_rms[2]);
+    /* the old overall scale is folded into what the sliders show */
+    p->grain_granularity = 1.0f;
+  }
+  if(w == g->grain_dmin[0] || w == g->grain_dmin[1] || w == g->grain_dmin[2])
+  {
+    float *f = &p->grain_density_min_r;
+    for(int c = 0; c < 3; c++) f[c] = dt_bauhaus_slider_get(g->grain_dmin[c]);
+    p->grain_density_min = 1.0f;
+  }
+  if(w == g->grain_unif[0] || w == g->grain_unif[1] || w == g->grain_unif[2])
+  {
+    float *f = &p->grain_uniformity_r;
+    for(int c = 0; c < 3; c++) f[c] = dt_bauhaus_slider_get(g->grain_unif[c]);
+    p->grain_uniformity = 1.0f;
+  }
+  if(w == g->grain_particle[0] || w == g->grain_particle[1])
+  {
+    p->grain_particle_2 = dt_bauhaus_slider_get(g->grain_particle[0]);
+    p->grain_particle_3 = dt_bauhaus_slider_get(g->grain_particle[1]);
+    p->grain_sublayer_scale = 1.0f;
+  }
+  if(w == g->langmuir_donor[0] || w == g->langmuir_donor[1] || w == g->langmuir_donor[2])
+  {
+    p->langmuir_donor_r = dt_bauhaus_slider_get(g->langmuir_donor[0]);
+    p->langmuir_donor_g = dt_bauhaus_slider_get(g->langmuir_donor[1]);
+    p->langmuir_donor_b = dt_bauhaus_slider_get(g->langmuir_donor[2]);
+  }
+  if(w == g->langmuir_receiver[0] || w == g->langmuir_receiver[1]
+     || w == g->langmuir_receiver[2])
+  {
+    p->langmuir_receiver_r = dt_bauhaus_slider_get(g->langmuir_receiver[0]);
+    p->langmuir_receiver_g = dt_bauhaus_slider_get(g->langmuir_receiver[1]);
+    p->langmuir_receiver_b = dt_bauhaus_slider_get(g->langmuir_receiver[2]);
+  }
   if(w == g->halation_on || w == g->grain_on || w == g->diffusion_on
      || w == g->print_diffusion_on || w == g->boost_ev)
   {
@@ -5146,6 +6073,11 @@ static void _preset_defaults(dt_iop_spektrafilm_params_t *p)
   p->scan_black_correction = p->scan_white_correction = FALSE;
   p->scan_black_level = 0.01f;
   p->scan_white_level = 0.98f;
+  _v4_tail_defaults(p);
+  _v5_tail_defaults(p);
+  _v6_tail_defaults(p);
+  _v11_tail_defaults(p);
+  p->grain_clump_range = 4.0f;
   p->couplers_amount = 1.0f;
   p->couplers_diffusion_um = 20.0f;
   p->couplers_tail_um = 200.0f;
@@ -5905,6 +6837,7 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_toggle_set(g->print_diffusion_on, p->print_diffusion_on);
   dt_bauhaus_toggle_set(g->grain_on, p->grain_on);
 
+  _sync_stock_controls(self);
   _toggle_sensitivity(g, p);
   _update_print_sensitivity(self);
 
@@ -6196,6 +7129,42 @@ static GtkWidget *_section_add(dt_iop_module_t *self,
   return cs->expander;
 }
 
+/* uniformity lives near 1: give the top of the range the room (0.97 sits at
+   about two thirds of the slider) */
+static float _sf_uniformity_curve(const float value,
+                                  const dt_bauhaus_curve_t dir)
+{
+  return dir == DT_BAUHAUS_SET ? 1.0f - cbrtf(fmaxf(1.0f - value, 0.0f))
+                               : 1.0f - powf(fmaxf(1.0f - value, 0.0f), 3.0f);
+}
+
+/* True ratio scales: slider position = log(v / lo) / log(hi / lo), so equal
+   ratios take equal travel and, on a range symmetric in ratio around 1 (the
+   gammas' 0.25-4, the Langmuir factors' 0.05-20), 1 sits in the middle.
+   bauhaus' own log curve is log10(999 n + 1) / 3 on the normalised value,
+   which is not a ratio scale and leaves 1 well off centre. lo and hi must be
+   the slider's range, which bauhaus normalises the value to. */
+#define SF_RATIO_CURVE(name, lo, hi)                                                         \
+  static float name(const float value, const dt_bauhaus_curve_t dir)                         \
+  {                                                                                          \
+    const float span = logf((hi) / (lo));                                                    \
+    if(dir == DT_BAUHAUS_SET)                                                                \
+      return logf(fmaxf((lo) + value * ((hi) - (lo)), (lo)) / (lo)) / span;                 \
+    return ((lo) * expf(value * span) - (lo)) / ((hi) - (lo));                               \
+  }
+SF_RATIO_CURVE(_sf_ratio_gamma, 0.25f, 4.0f)
+SF_RATIO_CURVE(_sf_ratio_langmuir, 0.05f, SF_LANGMUIR_LINEAR_K)
+SF_RATIO_CURVE(_sf_ratio_scatter, 0.2f, 4.0f)
+SF_RATIO_CURVE(_sf_ratio_format, 5.0f, 250.0f)
+SF_RATIO_CURVE(_sf_ratio_clump, SF_CLUMP_RANGE_MIN, SF_CLUMP_RANGE_MAX)
+
+/* slider position = sqrt of the normalised value: the low end gets the room */
+static float _sf_square_curve(const float value,
+                              const dt_bauhaus_curve_t dir)
+{
+  return dir == DT_BAUHAUS_SET ? sqrtf(fmaxf(value, 0.0f)) : value * value;
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_spektrafilm_gui_data_t *g = IOP_GUI_ALLOC(spektrafilm);
@@ -6283,9 +7252,9 @@ void gui_init(dt_iop_module_t *self)
 
   g->film_format_mm_slider = dt_bauhaus_slider_from_params(self, "film_format_mm");
   dt_bauhaus_slider_set_format(g->film_format_mm_slider, _(" mm"));
-  /* the hard range spans every format preset, Super 8 to 8x10; dragging
-     covers the common still and cine gauges */
-  dt_bauhaus_slider_set_soft_range(g->film_format_mm_slider, 8.0f, 130.0f);
+  /* the range spans every format preset, Super 8 to 8x10; on a log scale the
+     common still and cine gauges keep their resolution */
+  dt_bauhaus_slider_set_curve(g->film_format_mm_slider, _sf_ratio_format);
   gtk_widget_set_tooltip_text(
       g->film_format_mm_slider,
       _("long edge of the film frame. a smaller format shows grain,\n"
@@ -6316,6 +7285,16 @@ void gui_init(dt_iop_module_t *self)
       g->exposure_ev,
       _("film exposure compensation. with auto print exposure on, the print\n"
         "compensates, so brightness only changes when there is no print stage."));
+  g->lens_blur_um = dt_bauhaus_slider_from_params(self, "lens_blur_um");
+  dt_bauhaus_slider_set_format(g->lens_blur_um, _(" um"));
+  dt_bauhaus_slider_set_digits(g->lens_blur_um, 1);
+  /* typical lenses sit at 2-5 um: the square curve gives them the travel */
+  dt_bauhaus_slider_set_curve(g->lens_blur_um, _sf_square_curve);
+  gtk_widget_set_tooltip_text(
+      g->lens_blur_um,
+      _("softness of the camera lens, as a blur on the film before halation\n"
+        "and grain, in micrometres on the film. about 5 for a typical lens,\n"
+        "2 to 4 for a very good one; 0 keeps the input as sharp as it is."));
   g->push_pull_stops = dt_bauhaus_slider_from_params(self, "push_pull_stops");
   dt_bauhaus_slider_set_format(g->push_pull_stops, _(" stops"));
   gtk_widget_set_tooltip_text(
@@ -6334,19 +7313,19 @@ void gui_init(dt_iop_module_t *self)
                                 "characterized at; 0 uses the stock's own default."));
 
   g->film_gamma_factor = dt_bauhaus_slider_from_params(self, "film_gamma_factor");
-  dt_bauhaus_slider_set_soft_range(g->film_gamma_factor, 0.25f, 2.0f);
+  dt_bauhaus_slider_set_curve(g->film_gamma_factor, _sf_ratio_gamma);
   gtk_widget_set_tooltip_text(
       g->film_gamma_factor,
       _("overall development contrast (1.0 = normal development)"));
 
   g->film_gamma_factor_fast = dt_bauhaus_slider_from_params(self, "film_gamma_factor_fast");
-  dt_bauhaus_slider_set_soft_range(g->film_gamma_factor_fast, 0.25f, 2.0f);
+  dt_bauhaus_slider_set_curve(g->film_gamma_factor_fast, _sf_ratio_gamma);
   gtk_widget_set_tooltip_text(
       g->film_gamma_factor_fast,
       _("contrast of the fastest (most light-sensitive) emulsion sub-layer only"));
 
   g->film_gamma_factor_slow = dt_bauhaus_slider_from_params(self, "film_gamma_factor_slow");
-  dt_bauhaus_slider_set_soft_range(g->film_gamma_factor_slow, 0.25f, 2.0f);
+  dt_bauhaus_slider_set_curve(g->film_gamma_factor_slow, _sf_ratio_gamma);
   gtk_widget_set_tooltip_text(
       g->film_gamma_factor_slow,
       _("contrast of the mid and slow emulsion sub-layers"));
@@ -6356,6 +7335,15 @@ void gui_init(dt_iop_module_t *self)
       g->film_developer_exhaustion,
       _("developer depletion in dense areas: rolls off the highlight\n"
         "shoulder without shifting mid-gray (0 = off)."));
+  g->film_mottle = dt_bauhaus_slider_from_params(self, "film_mottle");
+  dt_bauhaus_slider_set_format(g->film_mottle, "%");
+  gtk_widget_set_tooltip_text(
+      g->film_mottle,
+      _("uneven development: faint, soft, cloudy variation over a few\n"
+        "millimetres of film, seen mostly in large flat areas such as skies.\n"
+        "it varies contrast, so dense areas move most, with a slight color\n"
+        "drift between the layers. sized on the film, so it follows the frame\n"
+        "format. 0 = off; keep it subtle."));
 
   /* One mechanism, six controls, and the two spread values read as sharpening
      rather than as colour -- enough of a group, and enough of a surprise, to
@@ -6380,6 +7368,41 @@ void gui_init(dt_iop_module_t *self)
       _("how strongly each layer inhibits the other two. this is what\n"
         "produces the saturation couplers are known for."));
 
+  {
+    /* Langmuir saturation, pack-only until now. Only the side the loaded film
+       uses is shown (_sync_stock_controls()); no_show_all keeps a section's
+       show_all from bringing the other back */
+    static const char *donor_fields[3] = { "langmuir_donor_r", "langmuir_donor_g", "langmuir_donor_b" };
+    static const char *recv_fields[3] = { "langmuir_receiver_r", "langmuir_receiver_g",
+                                          "langmuir_receiver_b" };
+    for(int c = 0; c < 3; c++)
+    {
+      g->langmuir_donor[c] = dt_bauhaus_slider_from_params(self, donor_fields[c]);
+      g->langmuir_receiver[c] = dt_bauhaus_slider_from_params(self, recv_fields[c]);
+      GtkWidget *both[2] = { g->langmuir_donor[c], g->langmuir_receiver[c] };
+      for(int k = 0; k < 2; k++)
+      {
+        DT_ENTER_GUI_UPDATE();
+        dt_bauhaus_slider_set_hard_min(both[k], 0.05f);
+        DT_LEAVE_GUI_UPDATE();
+        dt_bauhaus_slider_set_digits(both[k], 2);
+        dt_bauhaus_slider_set_curve(both[k], _sf_ratio_langmuir);
+        gtk_widget_set_no_show_all(both[k], TRUE);
+      }
+      gtk_widget_set_tooltip_text(
+          g->langmuir_donor[c],
+          _("how soon this layer's inhibitor release levels off with density\n"
+            "(negative films). lower saturates sooner: dense areas inhibit less,\n"
+            "so highlights keep more contrast and color. the maximum (20) is the\n"
+            "linear model, no saturation. monochrome stocks use red."));
+      gtk_widget_set_tooltip_text(
+          g->langmuir_receiver[c],
+          _("how soon this layer's uptake of inhibitor levels off (slide films).\n"
+            "lower saturates sooner: strongly inhibited areas are held back less.\n"
+            "the maximum (20) is the linear model, no saturation."));
+    }
+  }
+
   g->couplers_diffusion_um = dt_bauhaus_slider_from_params(self, "couplers_diffusion_um");
   dt_bauhaus_slider_set_format(g->couplers_diffusion_um, _(" \302\265m"));
   gtk_widget_set_tooltip_text(
@@ -6399,6 +7422,38 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->couplers_tail_weight,
                               _("the share of the inhibitor that travels in the long tail. 0 "
                                 "removes the tail."));
+
+  /* the matrix the two inhibition sliders scale, one entry at a time. Its own
+     collapsed section: nine sliders would double the couplers section */
+  _section_add(self, C_("section", "coupler matrix"),
+               "plugins/darkroom/spektrafilm/expand_film_coupler_matrix");
+  {
+    static const char *fields[9] = { "coupler_rr", "coupler_rg", "coupler_rb",
+                                     "coupler_gr", "coupler_gg", "coupler_gb",
+                                     "coupler_br", "coupler_bg", "coupler_bb" };
+    /* the six cross terms first, the strong color controls, then the diagonal */
+    static const int order[9] = { 1, 2, 3, 5, 6, 7, 0, 4, 8 };
+    for(int i = 0; i < 9; i++)
+    {
+      const int k = order[i];
+      g->coupler[k] = dt_bauhaus_slider_from_params(self, fields[k]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->coupler[k], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->coupler[k], 3);
+      gtk_widget_set_tooltip_text(
+          g->coupler[k],
+          k % 4 == 0
+              ? _("how strongly this layer inhibits its own development. higher\n"
+                  "lowers that channel's contrast. scaled by same-layer inhibition.\n"
+                  "choosing a film loads its own values, and a reset returns to them.")
+              : _("how strongly development in the first layer holds back the second.\n"
+                  "these cross terms are where the couplers' saturation and hue shifts\n"
+                  "come from; a strong push can also tint some neutral tones.\n"
+                  "scaled by interlayer inhibition. choosing a film loads its own\n"
+                  "values, and a reset returns to them."));
+    }
+  }
 
   /* The diffusion filter sits in front of the taking lens, so it belongs with
      the rest of the film stage rather than on a tab of its own. */
@@ -6582,12 +7637,9 @@ void gui_init(dt_iop_module_t *self)
   _section_add(self, C_("section", "preflash"), "plugins/darkroom/spektrafilm/expand_print_preflash");
 
   g->preflash_exposure = dt_bauhaus_slider_from_params(self, "preflash_exposure");
-  /* The effect is strong well before 0.5, so the drag range stops there: over
-     the full 0..2 every usable setting would sit in the first quarter of the
-     travel, making the step from off to barely-on wider than the whole range
-     people work in. Higher values stay reachable by right-click, as elsewhere
-     in the module. */
-  dt_bauhaus_slider_set_soft_range(g->preflash_exposure, 0.0f, 0.5f);
+  /* the effect is strong well before 0.5: the square curve gives that part
+     half the travel (0.5 sits half way) */
+  dt_bauhaus_slider_set_curve(g->preflash_exposure, _sf_square_curve);
   gtk_widget_set_tooltip_text(
       g->preflash_exposure,
       _("brief, uniform pre-exposure of the paper before the main print\n"
@@ -6647,46 +7699,151 @@ void gui_init(dt_iop_module_t *self)
   /* Split as the reference groups these, "pixel statistics" and "texture": the
      first describes the emulsion and rebuilds the crystals, the second only
      changes how those crystals are drawn at the output size. */
-  _section_add(self, C_("section", "emulsion"), NULL);
+  _section_add(self, C_("section", "emulsion"), "plugins/darkroom/spektrafilm/expand_grain_emulsion");
 
-  g->grain_granularity = dt_bauhaus_slider_from_params(self, "grain_granularity");
-  dt_bauhaus_slider_set_soft_range(g->grain_granularity, 0.25f, 2.5f);
-  gtk_widget_set_tooltip_text(
-      g->grain_granularity,
-      _("crystal size, relative to the stock's measured granularity (1.0).\n"
-        "higher gives coarser and stronger grain, like a faster film."));
+  {
+    /* the reference's rms_granularity, one value per dye layer. -1 in the
+       params ("follow the stock") sits below the slider's real range, so the
+       hard minimum is raised here; _sync_stock_controls() shows the value -1
+       resolves to */
+    static const char *rms_fields[3] = { "grain_rms_r", "grain_rms_g", "grain_rms_b" };
+    for(int c = 0; c < 3; c++)
+    {
+      g->grain_rms[c] = dt_bauhaus_slider_from_params(self, rms_fields[c]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->grain_rms[c], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->grain_rms[c], 1);
+      /* most stocks sit between 3 and 15 and Tri-X at 44: give the low end
+         the room, half way is 25 */
+      dt_bauhaus_slider_set_curve(g->grain_rms[c], _sf_square_curve);
+      gtk_widget_set_tooltip_text(
+          g->grain_rms[c],
+          _("rms granularity of this dye layer, as on the stock's datasheet.\n"
+            "higher gives coarser and stronger grain in this channel; the three\n"
+            "together set the grain's color balance. choosing a film loads its\n"
+            "own values, and a reset returns to them. monochrome stocks use red."));
+    }
+  }
 
   g->grain_amount = dt_bauhaus_slider_from_params(self, "grain_amount");
-  dt_bauhaus_slider_set_soft_range(g->grain_amount, 0.0f, 2.0f);
+  dt_bauhaus_slider_set_curve(g->grain_amount, _sf_square_curve);
   gtk_widget_set_tooltip_text(
       g->grain_amount,
       _("grain strength (1.0 = film-accurate, 0 = off). scales the drawn\n"
-        "grain only; use granularity for coarser grain."));
-
-  g->grain_uniformity = dt_bauhaus_slider_from_params(self, "grain_uniformity");
-  dt_bauhaus_slider_set_soft_range(g->grain_uniformity, 0.9f, 1.02f);
+        "grain only; use rms granularity for coarser grain."));
+  g->grain_luma = dt_bauhaus_slider_from_params(self, "grain_luma");
+  dt_bauhaus_slider_set_format(g->grain_luma, "%");
   gtk_widget_set_tooltip_text(
-      g->grain_uniformity,
-      _("how evenly the crystals are distributed. higher lets grain peak in the\n"
-        "midtones; lower lets it keep growing into the densest areas."));
-
-  g->grain_sublayer_scale = dt_bauhaus_slider_from_params(self, "grain_sublayer_scale");
+      g->grain_luma,
+      _("how much the three dye layers share their grain. 0 is the film's own\n"
+        "independent layers: grain mostly as color. higher makes the layers'\n"
+        "grain coincide, so it shows as brightness too, at the same strength\n"
+        "per channel. no effect on monochrome stocks."));
+  g->grain_sparkle = dt_bauhaus_slider_from_params(self, "grain_sparkle");
+  dt_bauhaus_slider_set_format(g->grain_sparkle, "%");
   gtk_widget_set_tooltip_text(
-      g->grain_sublayer_scale,
-      _("scales the finer crystal sub-layers against the coarsest. lower lets\n"
-        "the coarse layer dominate. no effect on single-layer stocks."));
+      g->grain_sparkle,
+      _("share of the grain that becomes sparse bright specks, the same in all\n"
+        "three layers, so they show as light rather than color. the rest of\n"
+        "the grain dims slightly to make room: same strength, same overall\n"
+        "tone, more lopsided."));
 
-  g->grain_density_min = dt_bauhaus_slider_from_params(self, "grain_density_min");
-  /* same shape as granularity above: full range is 0-4, but everything useful
-     sits close to the stock's own value */
-  dt_bauhaus_slider_set_soft_range(g->grain_density_min, 0.25f, 2.5f);
-  gtk_widget_set_tooltip_text(
-      g->grain_density_min,
-      _("density of the crystals where the film received no light, which keeps\n"
-        "grain visible in clear areas. 1.0 is the stock's own value."));
+  /* the reference's "pixel statistics": what shapes grain from shadows to
+     highlights. Per layer, so a collapsed section of its own */
+  _section_add(self, C_("section", "pixel statistics"),
+               "plugins/darkroom/spektrafilm/expand_grain_statistics");
+  {
+    static const char *dmin_f[3] = { "grain_density_min_r", "grain_density_min_g", "grain_density_min_b" };
+    static const char *unif_f[3] = { "grain_uniformity_r", "grain_uniformity_g", "grain_uniformity_b" };
+    for(int c = 0; c < 3; c++)
+    {
+      g->grain_dmin[c] = dt_bauhaus_slider_from_params(self, dmin_f[c]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->grain_dmin[c], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->grain_dmin[c], 3);
+      dt_bauhaus_slider_set_curve(g->grain_dmin[c], _sf_square_curve);
+      gtk_widget_set_tooltip_text(
+          g->grain_dmin[c],
+          _("density of this layer's crystals where the film got no light, which\n"
+            "keeps grain visible in the clear areas of the negative. also sets\n"
+            "the floor of the film's density range. monochrome stocks use red."));
+    }
+    for(int c = 0; c < 3; c++)
+    {
+      g->grain_unif[c] = dt_bauhaus_slider_from_params(self, unif_f[c]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->grain_unif[c], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->grain_unif[c], 3);
+      dt_bauhaus_slider_set_curve(g->grain_unif[c], _sf_uniformity_curve);
+      gtk_widget_set_tooltip_text(
+          g->grain_unif[c],
+          _("how evenly this layer's crystals are distributed. higher lets grain\n"
+            "peak in the midtones and fall away in dense areas; lower lets it keep\n"
+            "growing into the densest areas. monochrome stocks use red."));
+    }
+    static const char *part_f[2] = { "grain_particle_2", "grain_particle_3" };
+    for(int l = 0; l < 2; l++)
+    {
+      g->grain_particle[l] = dt_bauhaus_slider_from_params(self, part_f[l]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->grain_particle[l], 0.01f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->grain_particle[l], 2);
+      gtk_widget_set_tooltip_text(
+          g->grain_particle[l],
+          _("crystal size of a finer sub-layer relative to the coarsest, which is\n"
+            "always 1. lower lets the coarse layer dominate. no effect on stocks\n"
+            "modelled with a single layer."));
+    }
+  }
+
+  /* grain per EV, after the stock's own figures and before the texture */
+  _section_add(self, C_("section", "grain per EV"),
+               "plugins/darkroom/spektrafilm/expand_grain_tone");
+  for(int k = 0; k < SF_TONE_NODES; k++)
+  {
+    const int ev = (k - SF_TONE_NODES_HALF) * SF_TONE_SPACING;
+    char field[32], label[16];
+    if(ev < 0) snprintf(field, sizeof(field), "grain_tone_m%d", -ev);
+    else if(ev == 0) snprintf(field, sizeof(field), "grain_tone_0");
+    else snprintf(field, sizeof(field), "grain_tone_p%d", ev);
+    g->grain_tone[k] = dt_bauhaus_slider_from_params(self, field);
+    dt_bauhaus_slider_set_format(g->grain_tone[k], "%");
+    if(ev) snprintf(label, sizeof(label), "%+d EV", ev);
+    else snprintf(label, sizeof(label), "0 EV");
+    dt_bauhaus_widget_set_label_text(g->grain_tone[k], label);
+    gtk_widget_set_tooltip_text(
+        g->grain_tone[k],
+        _("grain strength at this scene exposure, in stops from middle gray\n"
+          "(100% = the film's own). in scene terms on every film: negative,\n"
+          "slide, or a negative inverted later. follows film exposure, so it\n"
+          "stays on the same parts of the image."));
+  }
 
   _section_add(self, C_("section", "texture"),
                "plugins/darkroom/spektrafilm/expand_grain_texture");
+
+  g->grain_clump_spread = dt_bauhaus_slider_from_params(self, "grain_clump_spread");
+  dt_bauhaus_slider_set_format(g->grain_clump_spread, "%");
+  gtk_widget_set_tooltip_text(
+      g->grain_clump_spread,
+      _("spread of clump sizes. 0 is one clump size, set by blur; higher mixes\n"
+        "in larger clumps (up to clump range), up to an even mix of three sizes,\n"
+        "at the same overall grain strength, for a less even, more irregular\n"
+        "texture."));
+  g->grain_clump_range = dt_bauhaus_slider_from_params(self, "grain_clump_range");
+  dt_bauhaus_slider_set_format(g->grain_clump_range, "x");
+  dt_bauhaus_slider_set_digits(g->grain_clump_range, 1);
+  dt_bauhaus_slider_set_curve(g->grain_clump_range, _sf_ratio_clump);
+  gtk_widget_set_tooltip_text(
+      g->grain_clump_range,
+      _("how large the largest clumps of clump variation get, as a multiple of\n"
+        "the base clump size; a middle size sits halfway between. 4x is the\n"
+        "default; higher looks blotchier, like pushed or old film, lower stays\n"
+        "tighter. no effect while clump variation is 0."));
 
   g->grain_blur = dt_bauhaus_slider_from_params(self, "grain_blur");
   gtk_widget_set_tooltip_text(
@@ -6701,13 +7858,11 @@ void gui_init(dt_iop_module_t *self)
         "only visible at high magnification."));
 
   g->grain_usm_sigma = dt_bauhaus_slider_from_params(self, "grain_usm_sigma");
-  dt_bauhaus_slider_set_soft_range(g->grain_usm_sigma, 0.0f, 3.0f);
   gtk_widget_set_tooltip_text(
       g->grain_usm_sigma,
       _("radius of the recovery sharpening, in pixels (0 = off)"));
 
   g->grain_usm_amount = dt_bauhaus_slider_from_params(self, "grain_usm_amount");
-  dt_bauhaus_slider_set_soft_range(g->grain_usm_amount, 0.0f, 2.0f);
   gtk_widget_set_tooltip_text(
       g->grain_usm_amount,
       _("strength of the recovery sharpening, restoring what the grain blur\n"
@@ -6734,13 +7889,11 @@ void gui_init(dt_iop_module_t *self)
         "and the maximum). softens the whole frame; lower for a sharper result."));
 
   g->scatter_scale = dt_bauhaus_slider_from_params(self, "scatter_scale");
-  /* Upstream fixes scatter_spatial_scale at 1.0 -- it is a schema field with no
-     UI, no preset and no per-stock override. Exposing it is a darktable
-     addition, so keep the drag range close to the value the film model actually
-     claims and leave the rest reachable by right-click. At 4.0 on a 50 MP frame
-     the effective blur is ~14 px across the whole image, far outside anything
-     the reference produces. */
-  dt_bauhaus_slider_set_soft_range(g->scatter_scale, 0.2f, 1.5f);
+  /* Upstream fixes scatter_spatial_scale at 1.0; exposing it is a darktable
+     addition. At 4.0 on a 50 MP frame the effective blur is ~14 px across the
+     whole image, far outside anything the reference produces, so a log scale
+     keeps 1.0 near the middle of the travel. */
+  dt_bauhaus_slider_set_curve(g->scatter_scale, _sf_ratio_scatter);
   gtk_widget_set_tooltip_text(
       g->scatter_scale,
       _("scales the in-emulsion scatter radius (1.0 = film-accurate).\n"
@@ -6749,13 +7902,49 @@ void gui_init(dt_iop_module_t *self)
   _section_add(self, C_("section", "halation"), NULL);
 
   g->halation_amount = dt_bauhaus_slider_from_params(self, "halation_amount");
-  dt_bauhaus_slider_set_soft_range(g->halation_amount, 0.0f, 2.0f);
+  dt_bauhaus_slider_set_curve(g->halation_amount, _sf_square_curve);
   gtk_widget_set_tooltip_text(g->halation_amount,
                               _("halation strength. 1.0 is film-accurate."));
 
   g->halation_scale = dt_bauhaus_slider_from_params(self, "halation_scale");
   gtk_widget_set_tooltip_text(g->halation_scale,
                               _("halation size: scales the glow radius (1.0 = film-accurate)"));
+
+  /* the stock's numbers behind the two strength sliders above, per layer */
+  _section_add(self, C_("section", "per layer"),
+               "plugins/darkroom/spektrafilm/expand_halation_layers");
+  {
+    static const char *hal_f[3] = { "halation_strength_r", "halation_strength_g", "halation_strength_b" };
+    static const char *tw_f[3] = { "scatter_tail_weight_r", "scatter_tail_weight_g",
+                                   "scatter_tail_weight_b" };
+    for(int c = 0; c < 3; c++)
+    {
+      g->halation_ch[c] = dt_bauhaus_slider_from_params(self, hal_f[c]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->halation_ch[c], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->halation_ch[c], 3);
+      dt_bauhaus_slider_set_curve(g->halation_ch[c], _sf_square_curve);
+      gtk_widget_set_tooltip_text(
+          g->halation_ch[c],
+          _("how much light this layer gets back from the film base: the color\n"
+            "of the halo. most stocks are red-heavy with no blue. halation\n"
+            "strength above multiplies all three. monochrome stocks use red."));
+    }
+    for(int c = 0; c < 3; c++)
+    {
+      g->scatter_tw[c] = dt_bauhaus_slider_from_params(self, tw_f[c]);
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set_hard_min(g->scatter_tw[c], 0.0f);
+      DT_LEAVE_GUI_UPDATE();
+      dt_bauhaus_slider_set_digits(g->scatter_tw[c], 2);
+      gtk_widget_set_tooltip_text(
+          g->scatter_tw[c],
+          _("share of this layer's in-emulsion scatter that goes into the wide\n"
+            "tail rather than the tight core. higher gives a softer, wider glow\n"
+            "around detail in this channel. monochrome stocks use red."));
+    }
+  }
 
   GtkWidget *boost_section
       = _section_add(self, C_("section", "highlight boost"),
@@ -6832,6 +8021,18 @@ void gui_init(dt_iop_module_t *self)
                                 "film normally gets; leave at 0 if you prefer to sharpen "
                                 "downstream."));
 
+  _section_add(self, C_("section", "noise"), NULL);
+  g->scan_noise = dt_bauhaus_slider_from_params(self, "scan_noise");
+  dt_bauhaus_slider_set_digits(g->scan_noise, 2);
+  dt_bauhaus_slider_set_curve(g->scan_noise, _sf_square_curve);
+  gtk_widget_set_tooltip_text(
+      g->scan_noise,
+      _("the scanner sensor's own noise, separate from film grain (0 = off,\n"
+        "1 = a typical scan). it grows where the scanned material passes little\n"
+        "light: a negative's dense areas, the highlights once it is inverted,\n"
+        "or a print's dark areas. independent per color, as a scanner's three\n"
+        "sensors are."));
+
   _section_add(self, C_("section", "glare"), NULL);
 
   g->glare_percent = dt_bauhaus_slider_from_params(self, "glare_percent");
@@ -6850,7 +8051,7 @@ void gui_init(dt_iop_module_t *self)
       _("set the darkest tone with black level below. off, the shadows\n"
         "stay where the film puts them, often short of black."));
   g->scan_black_level = dt_bauhaus_slider_from_params(self, "scan_black_level");
-  dt_bauhaus_slider_set_soft_range(g->scan_black_level, -0.10f, 0.10f);
+  dt_bauhaus_slider_set_curve(g->scan_black_level, _sf_square_curve);
   dt_bauhaus_slider_set_digits(g->scan_black_level, 3);
   gtk_widget_set_tooltip_text(
       g->scan_black_level,
@@ -6863,7 +8064,7 @@ void gui_init(dt_iop_module_t *self)
       _("set the lightest tone of the image with white level below.\n"
         "off, the highlights stay where the film puts them."));
   g->scan_white_level = dt_bauhaus_slider_from_params(self, "scan_white_level");
-  dt_bauhaus_slider_set_soft_range(g->scan_white_level, 0.80f, 1.0f);
+  dt_bauhaus_slider_set_curve(g->scan_white_level, _sf_uniformity_curve);
   dt_bauhaus_slider_set_digits(g->scan_white_level, 3);
   gtk_widget_set_tooltip_text(
       g->scan_white_level,

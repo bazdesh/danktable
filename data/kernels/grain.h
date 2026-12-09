@@ -339,6 +339,114 @@ GRAIN_INLINE float grain_poisson(float lam,
   return fmaf(GRAIN_SQRT(lam), grain_normal(seed), lam);
 }
 
+/* grain_coupled_channel: the seed channel for one pixel's draw of channel
+   `chan` in sub-layer `sl`. With probability `coupling` (decided per pixel and
+   sub-layer by a hash of its own) the three color channels share seed channel
+   3 instead of their own, so their draws use the same random numbers. Each
+   channel's draw keeps its exact distribution either way, so the grain's
+   strength per channel is unchanged; only the correlation between channels
+   rises, which turns color grain into brightness grain. 3 and 5 (+ sl*10) are
+   seed channels no other draw uses: color draws take 0-2, the achromatic one
+   0. Integer hashing and one exact compare, so host and device agree. */
+GRAIN_INLINE uint32_t grain_coupled_channel(uint32_t xi,
+                                            uint32_t yi,
+                                            uint32_t chan,
+                                            uint32_t sl,
+                                            uint32_t salt,
+                                            float coupling)
+{
+  if(!(coupling > 0.0f)) return chan;
+  return grain_uniform(grain_pixel_seed(xi, yi, 5u + sl * 10u, salt)) < coupling ? 3u : chan;
+}
+
+/* grain_layer_variance: the variance of grain_layer_particle()'s draw for
+   the same layer and density, p * dmax * od * sat (see the comment there). */
+GRAIN_INLINE float grain_layer_variance(float density,
+                                       float dmax,
+                                       float npart,
+                                       float unif)
+{
+  const float p = grain_clampf(GRAIN_DIV(density, dmax), 1e-6f, 1.0f - 1e-6f);
+  const float od = GRAIN_DIV(dmax, fmaxf(npart, 1e-9f));
+  const float sat = fmaf(-(p * unif), 1.0f - 1e-6f, 1.0f);
+  return p * dmax * od * sat;
+}
+
+/* grain_sparkle: one pixel's draw of the sparkle field, zero mean and unit
+   variance, shared by the three color layers: (K - lam) / sqrt(lam) with K
+   Poisson. At a small lam it is mostly a slight dip with rare strong spikes,
+   skewness 1/sqrt(lam). lam is constant over the image, so the draw is
+   exact on host and device. Seed channel 7 is used by no other draw. */
+GRAIN_INLINE float grain_sparkle(uint32_t xi,
+                                uint32_t yi,
+                                uint32_t salt,
+                                float lam)
+{
+  const float k = grain_poisson(lam, grain_pixel_seed(xi, yi, 7u, salt));
+  return GRAIN_DIV(k - lam, GRAIN_SQRT(lam));
+}
+
+/* 1 / the rms of grain_mottle()'s octave sum (0.202), measured over 300k random
+   points, so the field comes out at about unit rms */
+#define GRAIN_MOTTLE_NORM 4.951f
+
+/* grain_gradnoise: 2D gradient noise at (x, y), in lattice cells, about -1 to
+   1. Each corner's gradient has a hashed direction and length (two 16-bit
+   halves of the hash, each -1 to 1), not one of a few fixed diagonals, which
+   would print the lattice as axis-aligned streaks. Quintic fade. Seed
+   channel `chan` keeps independent fields apart. Not bit-exact between host
+   and device (it feeds a smooth density nudge, not a draw). */
+GRAIN_INLINE float grain_gradnoise(float x,
+                                  float y,
+                                  uint32_t chan,
+                                  uint32_t salt)
+{
+  const float x0 = floorf(x), y0 = floorf(y);
+  const int ix = (int)x0, iy = (int)y0;
+  const float fx = x - x0, fy = y - y0;
+  float c[4];
+  for(int k = 0; k < 4; k++)
+  {
+    const int dx = k & 1, dy = k >> 1;
+    const uint32_t h = grain_pixel_seed((uint32_t)(ix + dx), (uint32_t)(iy + dy), chan, salt);
+    const float gx = (float)(h & 0xffffu) * (2.0f / 65535.0f) - 1.0f;
+    const float gy = (float)(h >> 16) * (2.0f / 65535.0f) - 1.0f;
+    c[k] = gx * (fx - (float)dx) + gy * (fy - (float)dy);
+  }
+  const float u = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+  const float v = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+  const float a = c[0] + u * (c[1] - c[0]);
+  const float b = c[2] + u * (c[3] - c[2]);
+  return a + v * (b - a);
+}
+
+/* grain_mottle: the development-unevenness field at a point on the film, in
+   millimetres: three octaves of gradient noise with cells of 3, 1.5 and 0.75
+   mm, halving in strength, scaled to about unit rms. Each octave's lattice is
+   turned (by 0, 0.62 and 1.27 rad) and offset, so no two line up and no grid
+   shows through. Fixed in film coordinates, so the same at any frame size,
+   zoom or crop. Seed channels 2000-2031 (chan 0-3), used by no other draw. */
+GRAIN_INLINE float grain_mottle(float x_mm,
+                               float y_mm,
+                               uint32_t chan,
+                               uint32_t salt)
+{
+  const float cr[3] = { 1.0f, 0.81388f, 0.29628f };  /* cos of the turns */
+  const float sr[3] = { 0.0f, 0.58104f, 0.95510f };  /* sin of the turns */
+  const float off[3] = { 0.0f, 17.31f, 41.77f };
+  float sum = 0.0f, amp = 1.0f, cell = 3.0f;
+  for(int o = 0; o < 3; o++)
+  {
+    const float xs = x_mm / cell, ys = y_mm / cell;
+    const float xr = cr[o] * xs - sr[o] * ys + off[o];
+    const float yr = sr[o] * xs + cr[o] * ys + off[o];
+    sum += amp * grain_gradnoise(xr, yr, 2000u + chan * 8u + (uint32_t)o, salt);
+    amp *= 0.5f;
+    cell *= 0.5f;
+  }
+  return sum * GRAIN_MOTTLE_NORM;
+}
+
 /* grain_layer_particle: draw the developed density of one emulsion layer.
 
    The reference model (layer_particle_model, grain.py) draws N_s ~ Poisson(lam)
@@ -376,3 +484,4 @@ GRAIN_INLINE float grain_layer_particle(float density,
 #endif
 #undef GRAIN_DIV
 #undef GRAIN_SQRT
+#undef GRAIN_MOTTLE_NORM
