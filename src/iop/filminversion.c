@@ -28,6 +28,7 @@
 #include "develop/openmp_maths.h"
 #include "develop/pixelpipe_cache.h"
 #include "develop/pixelpipe_hb.h"
+#include "dtgtk/paint.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
@@ -292,7 +293,7 @@ typedef struct dt_iop_filminversion_params_t
   float timing_highlights[4]; // $MIN: -0.5 $MAX: 0.5 $DEFAULT: 0.0 $DESCRIPTION: "highlights timing"
   // prints as if saturation, damping and all color timing were at their
   // defaults, keeping their values, for comparing
-  gboolean bypass_dyes;       // $DEFAULT: FALSE $DESCRIPTION: "bypass saturation and timing"
+  gboolean bypass_timing;       // $DEFAULT: FALSE $DESCRIPTION: "bypass color timing"
   // less subtractive saturation on skin-colored pixels: the hue of the
   // print in Oklab, and how far from it still counts as skin
   float skin_protect;         // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "skin protection"
@@ -383,6 +384,7 @@ typedef struct dt_iop_filminversion_data_t
   dt_aligned_pixel_t neutral;
   gboolean measured;
   dt_iop_filminversion_measurement_t m;
+  gboolean skin_mask; // this pipe shows the skin mask instead of the print
 } dt_iop_filminversion_data_t;
 
 // Per-frame quantities, recomputed once per process() call from the
@@ -436,7 +438,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *layer_heading[3], *layer_contrast[3], *layer_toe[3], *layer_shoulder[3];
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
-  GtkWidget *bypass_dyes, *dye_box; // dye_box: everything the bypass turns off
+  GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
   GtkWidget *skin_protect, *skin_hue, *skin_range, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
@@ -452,6 +454,11 @@ typedef struct dt_iop_filminversion_gui_data_t
   dt_imgid_t auto_imgid;
   dt_iop_filminversion_measurement_t auto_m;
   gboolean picked_valid;
+  // what the skin picker found in its area, for color_picker_apply()
+  gboolean skin_pick_valid;
+  dt_imgid_t skin_pick_imgid;
+  float skin_pick_hue, skin_pick_range; // degrees
+  gboolean skin_mask; // the skin mask is shown in the center view
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
 } dt_iop_filminversion_gui_data_t;
@@ -537,7 +544,7 @@ int legacy_params(dt_iop_module_t *self,
   else if(old_version == 14)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, separation_damping));
   else if(old_version == 15)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_dyes));
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_timing));
   else if(old_version == 16)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_protect));
   else if(old_version == 17)
@@ -713,14 +720,9 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
     t->xt[r][3] = 0.0f;
   }
 
-  if(p->bypass_dyes)
-  {
-    t->dye_separation = 1.0f;
-    t->separation_damping = 0.0f;
-    t->skin_protect = 0.0f;
+  if(p->bypass_timing)
     for(int c = 0; c < 4; c++)
       t->layer_density[c] = t->timing_shadows[c] = t->timing_midtones[c] = t->timing_highlights[c] = 0.0f;
-  }
 
   // the overall midtone contrast is part of the print curve and stays
   if(p->bypass_layer_curves)
@@ -740,6 +742,18 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->mode = p->mode;
   _tuning_from_params(p, &d->tune);
   for(int c = 0; c < 4; c++) d->neutral[c] = p->mode == DT_FILMINVERSION_BW ? 0.0f : p->neutral[c];
+
+  // the skin mask is drawn by the CPU path only, as color zones does
+  gboolean mask = FALSE;
+  if(self->dev->gui_attached && self->gui_data && dt_pipe_is_full(pipe))
+  {
+    dt_iop_filminversion_gui_data_t *const g = self->gui_data;
+    dt_iop_gui_enter_critical_section(self);
+    mask = g->skin_mask;
+    dt_iop_gui_leave_critical_section(self);
+  }
+  d->skin_mask = mask && p->mode == DT_FILMINVERSION_C41;
+  piece->process_cl_ready = !d->skin_mask;
 
   d->measured = p->measured;
   if(p->measured) _measurement_from_params(p, &d->m);
@@ -1749,16 +1763,22 @@ static inline float _smoothstep01(const float t)
   return x * x * (3.0f - 2.0f * x);
 }
 
-// How much a print color (linear, print primaries) is skin, 0 to 1: a
-// gaussian around the skin hue, times windows on chroma and lightness.
-static inline float _skin_weight(const float print[3], const float hue, const float range)
+static inline void _print_to_oklab(const float print[3], float lab[3])
 {
-  float lms[3], lab[3];
+  float lms[3];
   for(int r = 0; r < 3; r++)
     lms[r] = cbrtf(fmaxf(_print_to_lms[r][0] * print[0] + _print_to_lms[r][1] * print[1]
                          + _print_to_lms[r][2] * print[2], 0.0f));
   for(int r = 0; r < 3; r++)
     lab[r] = _lms_to_oklab[r][0] * lms[0] + _lms_to_oklab[r][1] * lms[1] + _lms_to_oklab[r][2] * lms[2];
+}
+
+// How much a print color (linear, print primaries) is skin, 0 to 1: a
+// gaussian around the skin hue, times windows on chroma and lightness.
+static inline float _skin_weight(const float print[3], const float hue, const float range)
+{
+  float lab[3];
+  _print_to_oklab(print, lab);
   const float chroma = hypotf(lab[1], lab[2]);
   float dh = atan2f(lab[2], lab[1]) - hue;
   dh -= 2.0f * (float)M_PI * rintf(dh / (2.0f * (float)M_PI));
@@ -1773,12 +1793,8 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
 // Oklab hue of a print color, in degrees 0 to 360, for the skin picker
 static float _print_hue_degrees(const float print[3])
 {
-  float lms[3], lab[3];
-  for(int r = 0; r < 3; r++)
-    lms[r] = cbrtf(fmaxf(_print_to_lms[r][0] * print[0] + _print_to_lms[r][1] * print[1]
-                         + _print_to_lms[r][2] * print[2], 0.0f));
-  for(int r = 1; r < 3; r++)
-    lab[r] = _lms_to_oklab[r][0] * lms[0] + _lms_to_oklab[r][1] * lms[1] + _lms_to_oklab[r][2] * lms[2];
+  float lab[3];
+  _print_to_oklab(print, lab);
   const float deg = atan2f(lab[2], lab[1]) * (float)(180.0 / M_PI);
   return deg < 0.0f ? deg + 360.0f : deg;
 }
@@ -2015,7 +2031,8 @@ static gboolean _cropping_filtered_out(const dt_dev_pixelpipe_iop_t *const piece
 // picker from: the conditions of _request_color_pick() in pixelpipe_hb.c.
 // The neutral-point picker needs no pixels of its own, only darktable's
 // mean of the box.
-static gboolean _picker_active(const dt_iop_module_t *const self, const dt_dev_pixelpipe_iop_t *const piece)
+static gboolean _picker_is_active(const dt_iop_module_t *const self, const dt_dev_pixelpipe_iop_t *const piece,
+                                  const GtkWidget *const picker)
 {
   const dt_develop_t *const dev = self->dev;
   return dev->gui_attached
@@ -2026,8 +2043,21 @@ static gboolean _picker_active(const dt_iop_module_t *const self, const dt_dev_p
       && self == dev->gui_module
       && self->enabled
       && self->request_color_pick != DT_REQUEST_COLORPICK_OFF
-      && darktable.lib->proxy.colorpicker.picker_proxy->colorpick
-         == ((const dt_iop_filminversion_gui_data_t *)self->gui_data)->picker;
+      && darktable.lib->proxy.colorpicker.picker_proxy->colorpick == picker;
+}
+
+// the measure area picker, which measures its area in _resolve_measurement()
+static gboolean _picker_active(const dt_iop_module_t *const self, const dt_dev_pixelpipe_iop_t *const piece)
+{
+  return self->gui_data
+      && _picker_is_active(self, piece, ((const dt_iop_filminversion_gui_data_t *)self->gui_data)->picker);
+}
+
+// the skin hue picker, which reads its area in _sample_skin()
+static gboolean _skin_picker_active(const dt_iop_module_t *const self, const dt_dev_pixelpipe_iop_t *const piece)
+{
+  return self->gui_data
+      && _picker_is_active(self, piece, ((const dt_iop_filminversion_gui_data_t *)self->gui_data)->skin_picker);
 }
 
 #ifdef HAVE_OPENCL
@@ -2036,7 +2066,7 @@ static gboolean _picker_active(const dt_iop_module_t *const self, const dt_dev_p
 static gboolean _needs_pixels(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece)
 {
   const dt_iop_filminversion_data_t *const d = piece->data;
-  if(_picker_active(self, piece)) return TRUE;
+  if(_picker_active(self, piece) || _skin_picker_active(self, piece)) return TRUE;
   if(d->measured) return FALSE;
 
   dt_iop_filminversion_gui_data_t *const g = self->dev->gui_attached ? self->gui_data : NULL;
@@ -2227,6 +2257,65 @@ static void _output_matrix(const dt_iop_module_t *const self, const dt_dev_pixel
               + in->matrix_out[r][2] * _print_to_xyz[2][c];
 }
 
+// The skin picker's area: the hue its colors print with and how widely
+// they spread, so the range covers the whole face and not one patch of
+// it. Read from the print before the dye adjustment, as _skin_weight()
+// sees it. Grays and the darkest and brightest tones carry no hue worth
+// counting and get less say, with the same windows as the skin weight.
+static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
+                         const float *const restrict in, const dt_iop_roi_t *const roi_in,
+                         const dt_iop_filminversion_frame_t *const frame)
+{
+  const dt_iop_filminversion_data_t *const d = piece->data;
+  dt_iop_filminversion_gui_data_t *const g = self->gui_data;
+  if(d->mode == DT_FILMINVERSION_BW) return;
+
+  int box[4];
+  if(dt_color_picker_box(self, roi_in, darktable.lib->proxy.colorpicker.primary_sample,
+                         PIXELPIPE_PICKER_INPUT, box))
+    return;
+  const int x0 = MAX(box[0], 0), y0 = MAX(box[1], 0);
+  const int x1 = MIN(box[2], roi_in->width), y1 = MIN(box[3], roi_in->height);
+  if(x1 <= x0 || y1 <= y0) return;
+  // about 40000 samples are plenty for a mean and a spread
+  const int step = MAX(1, (int)sqrtf((float)(x1 - x0) * (y1 - y0) / 40000.0f));
+
+  double sx = 0.0, sy = 0.0, sw = 0.0;
+  for(int y = y0; y < y1; y += step)
+    for(int x = x0; x < x1; x += step)
+    {
+      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+      _print_densities(in + 4 * ((size_t)y * roi_in->width + x), D, d, frame);
+      float print[3], lab[3];
+      for(int c = 0; c < 3; c++)
+        print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
+      _print_to_oklab(print, lab);
+      const float chroma = hypotf(lab[1], lab[2]);
+      if(chroma <= 0.0f) continue;
+      const float w = _smoothstep01((chroma - HD_SKIN_CHROMA_NOISE_LO) / (HD_SKIN_CHROMA_NOISE_HI - HD_SKIN_CHROMA_NOISE_LO))
+                    * _smoothstep01(lab[0] / HD_SKIN_L_LO)
+                    * (1.0f - _smoothstep01((lab[0] - HD_SKIN_L_HI) / (1.0f - HD_SKIN_L_HI)));
+      sx += w * lab[1] / chroma;
+      sy += w * lab[2] / chroma;
+      sw += w;
+    }
+  if(sw < 1.0) return; // nothing with a hue in the area
+
+  // circular mean and spread of the hues; the gaussian of _skin_weight()
+  // still gives 0.6 at its range, so twice the spread takes in the face
+  const double r = fmin(hypot(sx, sy) / sw, 1.0);
+  const double spread = sqrt(-2.0 * log(fmax(r, 1e-9))) * 180.0 / M_PI;
+  double hue = atan2(sy, sx) * 180.0 / M_PI;
+  if(hue < 0.0) hue += 360.0;
+
+  dt_iop_gui_enter_critical_section(self);
+  g->skin_pick_hue = (float)hue;
+  g->skin_pick_range = CLAMP((float)(2.0 * spread), 10.0f, 60.0f);
+  g->skin_pick_imgid = self->dev->image_storage.id;
+  g->skin_pick_valid = TRUE;
+  dt_iop_gui_leave_critical_section(self);
+}
+
 void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
              const void *const restrict ivoid, void *const restrict ovoid,
              const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
@@ -2240,6 +2329,7 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   dt_iop_filminversion_measurement_t m;
   _resolve_measurement(self, piece, in, roi_in, &m);
   const dt_iop_filminversion_frame_t frame = _frame_from_measurement(&m, d);
+  if(_skin_picker_active(self, piece)) _sample_skin(self, piece, in, roi_in, &frame);
   dt_colormatrix_t out_matrix;
   _output_matrix(self, piece, out_matrix);
 
@@ -2249,6 +2339,24 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
     const float *const restrict pix_in = in + k;
     float *const restrict pix_out = out + k;
     _process_pixel(pix_in, pix_out, d, &frame, out_matrix);
+  }
+
+  // the print, with how much each pixel counts as skin in the mask channel,
+  // which darktable draws over it as its usual yellow mask
+  if(d->skin_mask)
+  {
+    DT_OMP_FOR()
+    for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
+    {
+      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+      _print_densities(in + k, D, d, &frame);
+      float print[3];
+      for(int c = 0; c < 3; c++)
+        print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
+      out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range);
+    }
+    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+    piece->pipe->bypass_blendif = TRUE;
   }
 }
 
@@ -2267,9 +2375,10 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   // A stored measurement needs no host pixels, which keeps the usual path
   // free of device->host transfers. Measuring reads the frame back once.
   dt_iop_filminversion_measurement_t m;
+  float *buf = NULL;
   if(_needs_pixels(self, piece) || !_resolve_measurement(self, piece, NULL, roi_in, &m))
   {
-    float *const buf = dt_alloc_align_float((size_t)width * height * 4);
+    buf = dt_alloc_align_float((size_t)width * height * 4);
     if(!buf) return DT_OPENCL_SYSMEM_ALLOCATION;
 
     const cl_int err
@@ -2281,10 +2390,11 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     }
 
     _resolve_measurement(self, piece, buf, roi_in, &m);
-    dt_free_align(buf);
   }
 
   const dt_iop_filminversion_frame_t frame = _frame_from_measurement(&m, d);
+  if(buf && _skin_picker_active(self, piece)) _sample_skin(self, piece, buf, roi_in, &frame);
+  dt_free_align(buf);
 
   const int mode = d->mode;
   const int xt_on = d->tune.crosstalk;
@@ -2489,14 +2599,29 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     _measurement_from_params(p, &d.m);
     for(int c = 0; c < 4; c++) d.neutral[c] = p->neutral[c];
     const dt_iop_filminversion_frame_t frame = _frame_from_measurement(&d.m, &d);
-    dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
-    _print_densities(self->picked_color, D, &d, &frame);
-    float print[3];
-    for(int c = 0; c < 3; c++)
-      print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
-    p->skin_hue = _print_hue_degrees(print);
+    dt_iop_gui_enter_critical_section(self);
+    const gboolean have = g->skin_pick_valid && g->skin_pick_imgid == self->dev->image_storage.id;
+    const float hue = g->skin_pick_hue, range = g->skin_pick_range;
+    g->skin_pick_valid = FALSE;
+    dt_iop_gui_leave_critical_section(self);
+    if(have)
+    {
+      p->skin_hue = hue;
+      p->skin_range = range;
+    }
+    else
+    {
+      // no sample of the area (yet): the hue of its mean color
+      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+      _print_densities(self->picked_color, D, &d, &frame);
+      float print[3];
+      for(int c = 0; c < 3; c++)
+        print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
+      p->skin_hue = _print_hue_degrees(print);
+    }
     ++darktable.gui->reset;
     dt_bauhaus_slider_set(g->skin_hue, p->skin_hue);
+    dt_bauhaus_slider_set(g->skin_range, p->skin_range);
     --darktable.gui->reset;
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     return;
@@ -2736,6 +2861,46 @@ static float _sharpness_curve(const float in, const dt_bauhaus_curve_t dir)
     return (powf(FI_SHARPNESS_RATIO, in) - 1.0f) / (FI_SHARPNESS_RATIO - 1.0f);
 }
 
+static void _skin_mask_callback(GtkWidget *quad, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  const gboolean on = dt_bauhaus_widget_get_quad_active(quad);
+
+  // one mask at a time: the blending's own mask display would draw over it
+  if(on && self->request_mask_display)
+  {
+    dt_control_log(_("cannot display masks when the blending mask is displayed"));
+    DT_ENTER_GUI_UPDATE();
+    dt_bauhaus_widget_set_quad_active(quad, FALSE);
+    DT_LEAVE_GUI_UPDATE();
+    return;
+  }
+  dt_iop_gui_enter_critical_section(self);
+  g->skin_mask = on;
+  dt_iop_gui_leave_critical_section(self);
+
+  if(on && self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+  if(on) dt_iop_request_focus(self);
+  dt_iop_refresh_center(self);
+}
+
+// leaving the module stops the mask, as in darktable's other modules
+void gui_focus(dt_iop_module_t *self, gboolean in)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  if(in || !g) return;
+  dt_iop_gui_enter_critical_section(self);
+  const gboolean was = g->skin_mask;
+  g->skin_mask = FALSE;
+  dt_iop_gui_leave_critical_section(self);
+  if(!was) return;
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_widget_set_quad_active(g->skin_range, FALSE);
+  DT_LEAVE_GUI_UPDATE();
+  dt_iop_refresh_center(self);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filminversion_gui_data_t *g = IOP_GUI_ALLOC(filminversion);
@@ -2963,13 +3128,6 @@ void gui_init(dt_iop_module_t *self)
 
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "saturation")));
-  g->bypass_dyes = dt_bauhaus_toggle_from_params(self, "bypass_dyes");
-  gtk_widget_set_tooltip_text(g->bypass_dyes, _("print without the subtractive saturation, saturation damping and\n"
-                                                "color timing below, keeping their settings, to compare.\n"
-                                                "cast removal, neutral correction and layer curves stay on"));
-  GtkWidget *color_page = self->widget;
-  g->dye_box = self->widget = dt_gui_vbox();
-  dt_gui_box_add(color_page, g->dye_box);
   g->dye_separation = _new_slider(self, "dye_separation", N_("subtractive saturation"),
                                   _("saturation in print density: how far each dye layer's density is\n"
                                     "from the mean density of the pixel. grays stay gray.\n"
@@ -2987,15 +3145,20 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->skin_protect, "%");
   dt_bauhaus_slider_set_digits(g->skin_protect, 0);
   g->skin_hue = _new_slider(self, "skin_hue", N_("skin hue"),
-                            _("the hue that counts as skin, as the print shows it. use the\n"
-                              "picker on a face to take its hue"), 0);
+                            _("the hue that counts as skin, as the print shows it. the\n"
+                              "picker takes it from a face, along with the skin range"), 0);
   dt_bauhaus_slider_set_format(g->skin_hue, "°");
   g->skin_picker = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, g->skin_hue);
   g->skin_range = _new_slider(self, "skin_range", N_("skin range"),
                               _("how far from the skin hue a color still counts as skin. the\n"
                                 "protection fades out softly; narrow it if orange or amber light\n"
-                                "close to the skin hue should still get the full saturation"), 0);
+                                "close to the skin hue should still get the full saturation.\n"
+                                "the skin hue picker sets it to cover the colors it was drawn over"), 0);
   dt_bauhaus_slider_set_format(g->skin_range, "°");
+  // in the slider's own button, as color equalizer shows its masks
+  dt_bauhaus_widget_set_quad(g->skin_range, self, dtgtk_cairo_paint_showmask, TRUE, _skin_mask_callback,
+                             _("show what counts as skin: the skin hue and range, before the\n"
+                               "protection amount, as a mask over the image"));
 
   // grouped by layer like the layer curves; the overall density is applied
   // after the print curve, the three tone zones before it. Folded away by
@@ -3004,7 +3167,13 @@ void gui_init(dt_iop_module_t *self)
                                  C_("section", "color timing"), GTK_BOX(self->widget), DT_ACTION(self));
   _section_in_order(&g->timing_section);
   self->widget = GTK_WIDGET(g->timing_section.container);
+  g->bypass_timing = dt_bauhaus_toggle_from_params(self, "bypass_timing");
+  gtk_widget_set_tooltip_text(g->bypass_timing, _("print without the color timing below, keeping its settings,\n"
+                                                  "to compare"));
   g->layer_view = _new_layer_view(self);
+  GtkWidget *timing_container = self->widget;
+  g->timing_box = self->widget = dt_gui_vbox();
+  dt_gui_box_add(timing_container, g->timing_box);
   static const char *const timing_section[3] = { N_("cyan layer"), N_("magenta layer"), N_("yellow layer") };
   for(int c = 0; c < 3; c++)
   {
@@ -3157,8 +3326,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(!w || w == g->dye_separation)
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
   // grayed out rather than hidden, so the panel doesn't jump while comparing
-  if(!w || w == g->bypass_dyes)
-    gtk_widget_set_sensitive(g->dye_box, !p->bypass_dyes);
+  if(!w || w == g->bypass_timing)
+    gtk_widget_set_sensitive(g->timing_box, !p->bypass_timing);
   if(!w || w == g->bypass_layer_curves)
     gtk_widget_set_sensitive(g->curves_box, !p->bypass_layer_curves);
   if(!w || w == g->bypass_crosstalk)
