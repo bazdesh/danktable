@@ -42,7 +42,7 @@ highlight reconstruction works per channel and assumes a neutral scene, so a lig
 
 ### finalize
 
-resizes to a set long side (frame included), sharpens at that size (amount, radius, threshold, halo limit) and adds a white frame (constant border or square), placed after the output color profile - export with no size set (0×0). *full resolution preview* toggle for pixel-exact 100% zoom, slower because it processes the image as hqp would
+resizes to a set long side (frame included), sharpens at that size (amount, radius, threshold, halo limit) and adds a white frame (constant border or square), placed after the output color profile - export with no size set (0×0). *full resolution preview* toggle for pixel-exact 100% zoom, slower because it processes the image as hqp would. this one should really only be used as a finalizer, it behaves buggy when you have it running and edit other modules (crop works, but tone eq with its interactive cursor is borked. doesnt bother me at this moment)
 
 <img width="348" height="274" alt="image" src="https://github.com/user-attachments/assets/79e4e013-9b28-441f-bd6f-07620c76756e" />
 
