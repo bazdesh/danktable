@@ -126,7 +126,7 @@ typedef struct _finalize_geometry_t
   int bx, by;       // frame on the left and on the top
 } _finalize_geometry_t;
 
-static _finalize_geometry_t _geometry(const dt_iop_finalize_data_t *d, const int w, const int h)
+static _finalize_geometry_t _geometry_full(const dt_iop_finalize_data_t *d, const int w, const int h)
 {
   _finalize_geometry_t g;
   const int in_long = MAX(MAX(w, h), 1);
@@ -158,6 +158,31 @@ static _finalize_geometry_t _geometry(const dt_iop_finalize_data_t *d, const int
     g.ow = g.iw + frame;
     g.oh = g.ih + frame;
   }
+  g.bx = (g.ow - g.iw) / 2;
+  g.by = (g.oh - g.ih) / 2;
+  return g;
+}
+
+// the darkroom's small preview works on a shrunken copy of the image and
+// expects every module to give a picture shrunk by the same amount
+// (develop.c:3111). the long side is meant for the full image, so the
+// sizes are worked out there and shrunk back for such a pipe; without it
+// the crop and the zoom in the darkroom land on the wrong place
+static _finalize_geometry_t _geometry(const dt_iop_finalize_data_t *d,
+                                      const dt_dev_pixelpipe_iop_t *piece,
+                                      const int w,
+                                      const int h)
+{
+  const float shrink = piece->pipe->iscale;
+  if(fabsf(shrink - 1.f) < 1e-6f || shrink <= 0.f) return _geometry_full(d, w, h);
+
+  const _finalize_geometry_t f = _geometry_full(d, (int)roundf(w * shrink), (int)roundf(h * shrink));
+  _finalize_geometry_t g;
+  g.scale = f.scale;
+  g.iw = MAX((int)roundf(f.iw / shrink), 1);
+  g.ih = MAX((int)roundf(f.ih / shrink), 1);
+  g.ow = MAX((int)roundf(f.ow / shrink), g.iw);
+  g.oh = MAX((int)roundf(f.oh / shrink), g.ih);
   g.bx = (g.ow - g.iw) / 2;
   g.by = (g.oh - g.ih) / 2;
   return g;
@@ -224,13 +249,25 @@ static float _input_scale(const dt_dev_pixelpipe_iop_t *piece,
   return fminf(1.f, out_scale * g->scale);
 }
 
+// while a module before this one is being edited (crop, for one), darktable
+// leaves this module out and passes the image through unchanged
+// (pixelpipe_hb.c:4089). crop saves its box when it loses focus, when the
+// sizes are still those of the image without this module; moving the points
+// then would put the crop in the wrong place
+static gboolean _sizes_from_here(const dt_dev_pixelpipe_iop_t *piece,
+                                 const _finalize_geometry_t *g)
+{
+  return piece->buf_out.width == g->ow && piece->buf_out.height == g->oh;
+}
+
 gboolean distort_transform(dt_iop_module_t *self,
                            dt_dev_pixelpipe_iop_t *piece,
                            float *const restrict points,
                            size_t points_count)
 {
   const dt_iop_finalize_data_t *d = piece->data;
-  const _finalize_geometry_t g = _geometry(d, piece->buf_in.width, piece->buf_in.height);
+  const _finalize_geometry_t g = _geometry(d, piece, piece->buf_in.width, piece->buf_in.height);
+  if(!_sizes_from_here(piece, &g)) return TRUE;
   const float sx = (float)g.iw / MAX(piece->buf_in.width, 1);
   const float sy = (float)g.ih / MAX(piece->buf_in.height, 1);
 
@@ -248,7 +285,8 @@ gboolean distort_backtransform(dt_iop_module_t *self,
                                size_t points_count)
 {
   const dt_iop_finalize_data_t *d = piece->data;
-  const _finalize_geometry_t g = _geometry(d, piece->buf_in.width, piece->buf_in.height);
+  const _finalize_geometry_t g = _geometry(d, piece, piece->buf_in.width, piece->buf_in.height);
+  if(!_sizes_from_here(piece, &g)) return TRUE;
   const float sx = (float)g.iw / MAX(piece->buf_in.width, 1);
   const float sy = (float)g.ih / MAX(piece->buf_in.height, 1);
 
@@ -268,7 +306,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_out)
 {
   const dt_iop_finalize_data_t *d = piece->data;
-  const _finalize_geometry_t g = _geometry(d, piece->buf_in.width, piece->buf_in.height);
+  const _finalize_geometry_t g = _geometry(d, piece, piece->buf_in.width, piece->buf_in.height);
   const _finalize_place_t p = _place(&g, roi_out->scale, roi_in->scale);
   const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
 
@@ -296,7 +334,7 @@ void modify_roi_out(dt_iop_module_t *self,
                     const dt_iop_roi_t *const roi_in)
 {
   const dt_iop_finalize_data_t *d = piece->data;
-  const _finalize_geometry_t g = _geometry(d, roi_in->width, roi_in->height);
+  const _finalize_geometry_t g = _geometry(d, piece, roi_in->width, roi_in->height);
   *roi_out = *roi_in;
   roi_out->x = 0;
   roi_out->y = 0;
@@ -325,7 +363,7 @@ void modify_roi_in(dt_iop_module_t *self,
                    dt_iop_roi_t *roi_in)
 {
   const dt_iop_finalize_data_t *d = piece->data;
-  const _finalize_geometry_t g = _geometry(d, piece->buf_in.width, piece->buf_in.height);
+  const _finalize_geometry_t g = _geometry(d, piece, piece->buf_in.width, piece->buf_in.height);
   const float in_scale = _input_scale(piece, &g, roi_out->scale);
   const _finalize_place_t p = _place(&g, roi_out->scale, in_scale);
 
@@ -416,7 +454,7 @@ void process(dt_iop_module_t *self,
   const dt_iop_finalize_data_t *d = piece->data;
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
-  const _finalize_geometry_t g = _geometry(d, piece->buf_in.width, piece->buf_in.height);
+  const _finalize_geometry_t g = _geometry(d, piece, piece->buf_in.width, piece->buf_in.height);
   const _finalize_place_t p = _place(&g, roi_out->scale, roi_in->scale);
   const size_t out_px = (size_t)roi_out->width * roi_out->height;
 
