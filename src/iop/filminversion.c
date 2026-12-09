@@ -224,8 +224,18 @@
 #define HD_SKIN_L_LO 0.15f
 #define HD_SKIN_L_HI 0.95f
 
+// Blue protection: the band of Oklab hues it acts on, full from blue to
+// violet and fading out towards cyan and magenta, in degrees. Saturation
+// pushes these hues out of gamut first, and the blue layer is the noisiest.
+#define HD_BLUE_HUE_ZERO_LO 220.0f
+#define HD_BLUE_HUE_FULL_LO 250.0f
+#define HD_BLUE_HUE_FULL_HI 310.0f
+#define HD_BLUE_HUE_ZERO_HI 340.0f
+// what's left of the original saturation of blues at 200% blue protection
+#define HD_BLUE_FLOOR 0.5f
 
-DT_MODULE_INTROSPECTION(22, dt_iop_filminversion_params_t)
+
+DT_MODULE_INTROSPECTION(23, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -325,6 +335,9 @@ typedef struct dt_iop_filminversion_params_t
   // Oklab chroma of the print above which a color no longer counts as skin;
   // the protection is full up to HD_SKIN_CHROMA_FULL_SHARE of it
   float skin_chroma;          // $MIN: 0.05 $MAX: 0.4 $DEFAULT: 0.149 $DESCRIPTION: "skin saturation limit"
+  // less subtractive saturation on blues and violets: at 1 they keep their
+  // original saturation, above 1 they get less of it than they had
+  float blue_protect;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "blue protection"
 } dt_iop_filminversion_params_t;
 
 
@@ -376,6 +389,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float skin_hue;   // radians
   float skin_range; // radians
   float skin_chroma; // Oklab chroma where the protection reaches 0
+  float blue_protect;
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
   float xt[3][4];       // rows: red, green, blue density; columns: cyan, magenta, yellow dye
@@ -444,7 +458,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
+  GtkWidget *blue_protect, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
   GtkWidget *timing_heading[3], *timing_shadows[3], *timing_midtones[3], *timing_highlights[3];
@@ -533,7 +547,8 @@ int legacy_params(dt_iop_module_t *self,
   // without the skin protection, v17 without the paper white normalization,
   // v18 without the dye crosstalk, v19 without the midtone gamma, v20
   // without the layer curves bypass, v21 without the skin saturation limit
-  // (its default is the limit those versions had built in); all of those
+  // (its default is the limit those versions had built in), v22 without
+  // the blue protection; all of those
   // load doing nothing, so older
   // edits keep their look. Nothing older is carried
   // over: such an edit keeps the module on with default params, which
@@ -565,11 +580,13 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_layer_curves));
   else if(old_version == 21)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_chroma));
+  else if(old_version == 22)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_protect));
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 22;
+  *new_version = 23;
   return 0;
 }
 
@@ -704,6 +721,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->skin_hue = p->skin_hue * (float)(M_PI / 180.0);
   t->skin_range = p->skin_range * (float)(M_PI / 180.0);
   t->skin_chroma = p->skin_chroma;
+  t->blue_protect = p->blue_protect;
   t->paper_white_at_one = p->paper_white_at_one;
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
@@ -1803,6 +1821,21 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
   return w_hue * w_chroma * w_light;
 }
 
+// How much a print color is blue or violet, 0 to 1, by its hue only: the
+// vivid ones are the ones that need it most. Near-grays, whose hue is noise,
+// get nothing.
+static inline float _blue_weight(const float print[3])
+{
+  float lab[3];
+  _print_to_oklab(print, lab);
+  const float chroma = hypotf(lab[1], lab[2]);
+  float deg = atan2f(lab[2], lab[1]) * (float)(180.0 / M_PI);
+  if(deg < 0.0f) deg += 360.0f;
+  const float w_hue = _smoothstep01((deg - HD_BLUE_HUE_ZERO_LO) / (HD_BLUE_HUE_FULL_LO - HD_BLUE_HUE_ZERO_LO))
+                    * (1.0f - _smoothstep01((deg - HD_BLUE_HUE_FULL_HI) / (HD_BLUE_HUE_ZERO_HI - HD_BLUE_HUE_FULL_HI)));
+  return w_hue * _smoothstep01((chroma - HD_SKIN_CHROMA_NOISE_LO) / (HD_SKIN_CHROMA_NOISE_HI - HD_SKIN_CHROMA_NOISE_LO));
+}
+
 // Oklab hue of a print color, in degrees 0 to 360, for the skin picker
 static float _print_hue_degrees(const float print[3])
 {
@@ -1856,9 +1889,12 @@ static inline void _apply_timing(float v[3], const dt_iop_filminversion_frame_t 
 // muted color gets k, the reference spread 1 and a vivid one 1/k.
 //
 // protect (0 to 1) scales the change of separation down on skin, see
-// _skin_weight().
+// _skin_weight(). blue (0 to 2) does the same on blues and violets up to 1,
+// and above it takes them below their original saturation, see
+// _blue_weight().
 static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, const float damping,
-                                const float protect, const float layer[4], const float paper_black)
+                                const float protect, const float blue, const float layer[4],
+                                const float paper_black)
 {
   const float lightest = fminf(D[0], fminf(D[1], D[2]));
   float k = separation;
@@ -1872,6 +1908,8 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
       : 0.0f;
   }
   if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
+  if(blue > 0.0f)
+    k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - HD_BLUE_FLOOR) * (blue - 1.0f);
   for(int c = 0; c < 3; c++)
   {
     const float adjusted = D[c] + (k - 1.0f) * (D[c] - lightest) + layer[c];
@@ -1942,16 +1980,19 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     // the measured per-channel normalization IS the mask neutralization
     dt_aligned_pixel_t D_print = { 0.0f, 0.0f, 0.0f, 0.0f };
     _print_densities(pix_in, D_print, d, frame);
-    float protect = 0.0f;
-    if(d->tune.skin_protect > 0.0f)
+    float protect = 0.0f, blue = 0.0f;
+    if(d->tune.skin_protect > 0.0f || d->tune.blue_protect > 0.0f)
     {
       float pre[3];
       for(int c = 0; c < 3; c++)
         pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
-      protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
+      if(d->tune.skin_protect > 0.0f)
+        protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
+      if(d->tune.blue_protect > 0.0f)
+        blue = d->tune.blue_protect * _blue_weight(pre);
     }
-    _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, d->tune.layer_density,
-                 d->tune.paper_black);
+    _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
+                 d->tune.layer_density, d->tune.paper_black);
     for(int c = 0; c < 3; c++)
       print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
     print[3] = 0.0f;
@@ -2446,6 +2487,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
       CLFLARRAY(4, d->tune.timing_shadows), CLFLARRAY(4, d->tune.timing_midtones),
       CLFLARRAY(4, d->tune.timing_highlights),
       CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
+      CLARG(d->tune.blue_protect),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
       CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma));
 }
@@ -3166,6 +3208,14 @@ void gui_init(dt_iop_module_t *self)
                                         "strong: muted colors get the full change, vivid ones less, and at\n"
                                         "1 the most vivid ones go the other way. does nothing while\n"
                                         "subtractive saturation is 1"), 2);
+  g->blue_protect = _new_slider(self, "blue_protect", N_("blue protection"),
+                                _("how much less subtractive saturation blues and violets get.\n"
+                                  "they go electric and out of gamut first, and grain or noise in\n"
+                                  "them turns into violet blotches. at 100% they keep their\n"
+                                  "original saturation, above it they get less than they had,\n"
+                                  "while other colors still get the full amount. 0 is off"), 0);
+  dt_bauhaus_slider_set_format(g->blue_protect, "%");
+  dt_bauhaus_slider_set_digits(g->blue_protect, 0);
   g->skin_protect = _new_slider(self, "skin_protect", N_("skin protection"),
                                 _("how much less subtractive saturation skin gets, so faces don't\n"
                                   "turn red or yellow before other colors pop. it acts on colors\n"
