@@ -105,6 +105,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {19.0f }, "scalepixels", 0},
   { {20.0f }, "flip", 0},
   { {20.5f }, "enlargecanvas", 0},
+  { {20.6f }, "upscale", 0},        // fixed-factor enlarging
   { {21.0f }, "clipping", 0},
   { {21.5f }, "toneequal", 0},
   { {21.7f }, "crop", 0},
@@ -208,6 +209,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {15.0f }, "ashift", 0},
   { {16.0f }, "flip", 0},
   { {16.5f }, "enlargecanvas", 0},
+  { {16.6f }, "upscale", 0},        // fixed-factor enlarging
   { {16.7f }, "overlay", 0},
   { {17.0f }, "clipping", 0},
   { {18.0f }, "liquify", 0},
@@ -335,6 +337,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {15.0f }, "ashift", 0},
   { {16.0f }, "flip", 0},
   { {16.5f }, "enlargecanvas", 0},
+  { {16.6f }, "upscale", 0},        // fixed-factor enlarging
   { {16.7f }, "overlay", 0},
   { {17.0f }, "clipping", 0},
   { {18.0f }, "liquify", 0},
@@ -464,6 +467,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "ashift", 0},
   { { 28.0f }, "flip", 0},
   { { 28.0f }, "enlargecanvas", 0},
+  { { 28.0f }, "upscale", 0},       // fixed-factor enlarging
   { { 28.0f }, "overlay", 0},
   { { 28.0f }, "clipping", 0},
   { { 28.0f }, "liquify", 0},
@@ -594,6 +598,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "ashift", 0},
   { { 28.0f }, "flip", 0},
   { { 28.0f }, "enlargecanvas", 0},
+  { { 28.0f }, "upscale", 0},       // fixed-factor enlarging
   { { 28.0f }, "overlay", 0},
   { { 28.0f }, "clipping", 0},
   { { 28.0f }, "liquify", 0},
@@ -790,6 +795,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
   _insert_before_after(iop_order_list, "blurs", "glow", FALSE);
   _insert_before_after(iop_order_list, "dither", "finalize", TRUE);
+  _insert_before_after(iop_order_list, "enlargecanvas", "upscale", FALSE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)
