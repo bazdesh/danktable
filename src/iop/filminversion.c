@@ -342,7 +342,7 @@ typedef struct dt_iop_filminversion_params_t
   float blue_protect;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "blue protection"
   // softens the skin and blue protection masks, in percent of the image's
   // shorter side, so grain and noise don't break them into speckles
-  float protect_smooth;       // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.2 $DESCRIPTION: "protection smoothing"
+  float protect_smooth;       // $MIN: 0.0 $MAX: 0.25 $DEFAULT: 0.2 $DESCRIPTION: "protection smoothing"
 } dt_iop_filminversion_params_t;
 
 
@@ -3374,7 +3374,7 @@ void gui_init(dt_iop_module_t *self)
                                   _("softens the skin and blue protection, so grain and noise don't\n"
                                     "break them into speckles that get the full saturation. the\n"
                                     "picture itself isn't blurred. too much lets the protection\n"
-                                    "spill onto colors next to a face or a sky. 0 is off"), 2);
+                                    "spill onto colors next to a face or a sky. 0 is off"), 3);
   dt_bauhaus_slider_set_format(g->protect_smooth, "%");
 
   // grouped by layer like the layer curves; the overall density is applied
