@@ -30,6 +30,10 @@
 
 #define FI_MODE_C41 0
 #define FI_MODE_BW 1
+#define FI_MODE_POSITIVE 2
+#define FI_MODE_BW_POSITIVE 3
+// HD_POSITIVE_OFFSET in src/iop/filminversion.c
+#define FI_POSITIVE_OFFSET 4.0f
 
 // HD_ZONE_* and HD_SEP_DAMPING_* in src/iop/filminversion.c
 #define FI_ZONE_SHARPNESS 4.0f
@@ -183,12 +187,17 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
   const float4 pix = readpixel(in, x, y);
 
   float4 res;
+  // a positive is read the other way round, the brighter the denser, see
+  // _input_density()
+  const int positive = mode == FI_MODE_POSITIVE || mode == FI_MODE_BW_POSITIVE;
+  const float sign = positive ? 1.0f : -1.0f;
+  const float offset = positive ? FI_POSITIVE_OFFSET : 0.0f;
 
-  if(mode == FI_MODE_BW)
+  if(mode == FI_MODE_BW || mode == FI_MODE_BW_POSITIVE)
   {
     // B&W: one luminance density, no mask neutralization
     const float luma = fmax(0.2126f * pix.x + 0.7152f * pix.y + 0.0722f * pix.z, FI_DENSITY_EPS);
-    const float density = -log10(luma);
+    const float density = sign * log10(luma) + offset;
     const float range = fmax(frame_bw.y - frame_bw.x, 1e-3f);
     const float normalized = (density - frame_bw.x) / range;
     // invert sign for the log-exposure axis; v_star is already baked into
@@ -203,10 +212,10 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
   }
   else
   {
-    const float4 density = -(float4)(log10(fmax(pix.x, FI_DENSITY_EPS)),
+    const float4 density = sign * (float4)(log10(fmax(pix.x, FI_DENSITY_EPS)),
                                      log10(fmax(pix.y, FI_DENSITY_EPS)),
                                      log10(fmax(pix.z, FI_DENSITY_EPS)),
-                                     0.0f);
+                                     0.0f) + (float4)(offset, offset, offset, 0.0f);
 
     // the measured per-channel normalization IS the mask neutralization
     const float4 range = fmax(frame_ceil - frame_floor, (float4)1e-3f);

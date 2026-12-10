@@ -60,6 +60,12 @@
  * color timing and crosstalk controls all work on the densities of the
  * negative and the print, the way film and paper behave.
  *
+ * It can also print a positive, a slide or a digital picture, onto the same
+ * paper: then it reads the picture's light the way it would read a
+ * negative's density, the brighter the denser, so everything after that
+ * works as it does for a negative. There is no film base to remove, and
+ * the measurement sets the exposure and the contrast.
+ *
  * Its default place is before exposure, for scanned negatives; it also works
  * later in the pipe, after the input color profile.
  *
@@ -244,7 +250,19 @@ typedef enum dt_iop_filminversion_mode_t
 {
   DT_FILMINVERSION_C41 = 0, // $DESCRIPTION: "color negative (C-41)"
   DT_FILMINVERSION_BW = 1,  // $DESCRIPTION: "black & white negative"
+  DT_FILMINVERSION_POSITIVE = 2,    // $DESCRIPTION: "color positive (slide or digital)"
+  DT_FILMINVERSION_BW_POSITIVE = 3, // $DESCRIPTION: "black & white positive"
 } dt_iop_filminversion_mode_t;
+
+static inline gboolean _is_bw(const dt_iop_filminversion_mode_t mode)
+{
+  return mode == DT_FILMINVERSION_BW || mode == DT_FILMINVERSION_BW_POSITIVE;
+}
+
+static inline gboolean _is_positive(const dt_iop_filminversion_mode_t mode)
+{
+  return mode == DT_FILMINVERSION_POSITIVE || mode == DT_FILMINVERSION_BW_POSITIVE;
+}
 
 
 typedef struct dt_iop_filminversion_params_t
@@ -451,6 +469,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *neutral_picker;  // neutral point
   GtkWidget *neutral_row;
   GtkWidget *balance_box;     // color balance on the base tab, hidden in B&W
+  GtkWidget *range_box;       // film base and maximum density, hidden for positives
   GtkWidget *floor[3], *ceil[3], *anchor, *neutral[3];
   GtkWidget *grade, *density, *cast_removal, *paper_white, *paper_black, *paper_white_at_one;
   GtkWidget *toe_sharpness, *shoulder_sharpness;
@@ -505,8 +524,9 @@ const char **description(dt_iop_module_t *self)
 {
   // the output is the light a print reflects: middle gray at 0.18 as in
   // scene-referred data, but bounded by paper white, so display-referred
-  return dt_iop_set_description(self, _("invert a film negative into a print: the paper's curve\n"
-                                        "maps it to the range between paper black and paper white"),
+  return dt_iop_set_description(self, _("turn a film negative, or a positive, into a print: the\n"
+                                        "paper's curve maps it to the range between paper black\n"
+                                        "and paper white"),
                                       _("corrective and creative"),
                                       _("linear, RGB, scene-referred"),
                                       _("linear, RGB"),
@@ -623,6 +643,20 @@ static inline float _softplus(float x)
 }
 
 // 10^-D, as expf (markedly cheaper than powf in the per-pixel loop).
+// The density the module reads a channel's value as. A negative's is its
+// density as such. A positive is read the other way round, the brighter the
+// denser, since a bright part of the scene is a dense part of a negative:
+// from there on the two are printed alike. It is lifted by
+// HD_POSITIVE_OFFSET so that it lands where a negative's densities do: the
+// measurement only counts densities from 0 to HD_BOUNDS_MAX_DENSITY, which
+// then covers 1/10000 to 100 times the white of the picture.
+#define HD_POSITIVE_OFFSET 4.0f
+static inline float _input_density(const float value, const gboolean positive)
+{
+  const float l = log10f(fmaxf(value, DENSITY_EPS));
+  return positive ? l + HD_POSITIVE_OFFSET : -l;
+}
+
 static inline float _density_to_linear(float density)
 {
   return expf(-density * (float)M_LN10);
@@ -795,7 +829,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   d->mode = p->mode;
   _tuning_from_params(p, &d->tune);
-  for(int c = 0; c < 4; c++) d->neutral[c] = p->mode == DT_FILMINVERSION_BW ? 0.0f : p->neutral[c];
+  for(int c = 0; c < 4; c++) d->neutral[c] = _is_bw(p->mode) ? 0.0f : p->neutral[c];
 
   // the skin mask is drawn by the CPU path only, as color zones does
   gboolean mask = FALSE;
@@ -806,7 +840,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     mask = g->skin_mask;
     dt_iop_gui_leave_critical_section(self);
   }
-  d->skin_mask = mask && p->mode == DT_FILMINVERSION_C41;
+  d->skin_mask = mask && !_is_bw(p->mode);
   piece->process_cl_ready = !d->skin_mask;
 
   d->measured = p->measured;
@@ -1056,7 +1090,8 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
 // dt_free_align().
 static size_t _build_density_grid(const float *const restrict in, const int width,
                                   const int ax0, const int ay0, const int ax1, const int ay1,
-                                  const gboolean reject_border, float *grid_out[3])
+                                  const gboolean reject_border, const gboolean positive,
+                                  float *grid_out[3])
 {
   const int aw = ax1 - ax0;
   const int ah = ay1 - ay0;
@@ -1091,7 +1126,7 @@ static size_t _build_density_grid(const float *const restrict in, const int widt
           const int px = x0 + (sx * (x1 - x0)) / 5;
           const float *const pix = in + ((size_t)py * width + (size_t)px) * 4;
           for(int c = 0; c < 3; c++)
-            sample[c][nsamp] = -log10f(fmaxf(pix[c], DENSITY_EPS));
+            sample[c][nsamp] = _input_density(pix[c], positive);
           nsamp++;
         }
       }
@@ -1953,7 +1988,7 @@ static inline void _print_densities(const dt_aligned_pixel_t pix_in,
   float v[3];
   for(int c = 0; c < 3; c++)
   {
-    const float density = -log10f(fmaxf(pix_in[c], DENSITY_EPS));
+    const float density = _input_density(pix_in[c], _is_positive(d->mode));
     const float range = fmaxf(frame->ceil[c] - frame->floor[c], 1e-3f);
     const float normalized = (density - frame->floor[c]) / range + d->neutral[c];
     // negative: invert the log-exposure axis. frame->pivot[c] already
@@ -1989,11 +2024,11 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
                                   const dt_iop_filminversion_frame_t *const frame,
                                   const float *const weights)
 {
-  if(d->mode == DT_FILMINVERSION_BW)
+  if(_is_bw(d->mode))
   {
     // B&W: one luminance density, no mask neutralization.
-    const float luma = fmaxf(0.2126f * pix_in[0] + 0.7152f * pix_in[1] + 0.0722f * pix_in[2], DENSITY_EPS);
-    const float density = -log10f(luma);
+    const float luma = 0.2126f * pix_in[0] + 0.7152f * pix_in[1] + 0.0722f * pix_in[2];
+    const float density = _input_density(luma, _is_positive(d->mode));
     const float range = fmaxf(frame->ceil_bw - frame->floor_bw, 1e-3f);
     const float normalized = (density - frame->floor_bw) / range;
     // invert sign for the log-exposure axis; v_star is already baked into
@@ -2052,7 +2087,8 @@ static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
 // the whole frame minus HD_ANALYSIS_EDGE_MARGIN, with the unexposed
 // surround rejected, when box is NULL. Requires a host-readable buffer.
 static void _measure(const float *const restrict in, const int width, const int height,
-                     const int *const box, dt_iop_filminversion_measurement_t *const m)
+                     const int *const box, const gboolean positive,
+                     dt_iop_filminversion_measurement_t *const m)
 {
   int ax0, ay0, ax1, ay1;
   if(box)
@@ -2076,8 +2112,21 @@ static void _measure(const float *const restrict in, const int width, const int 
   const int mx = (int)(width * HD_ANALYSIS_EDGE_MARGIN);
   const int my = (int)(height * HD_ANALYSIS_EDGE_MARGIN);
   const gboolean reject = !box || ax0 < mx || ay0 < my || ax1 > width - mx || ay1 > height - my;
-  const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, grid);
+  const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, positive, grid);
   _measure_bounds(grid, ncells, m->floor, m->ceil);
+  // a positive has no mask to take out, and stretching each channel over
+  // its own range would balance its colors away, a sunset's included: all
+  // three share one range, weighted as the eye weights them
+  if(positive)
+  {
+    const float lo = 0.2126f * m->floor[0] + 0.7152f * m->floor[1] + 0.0722f * m->floor[2];
+    const float hi = 0.2126f * m->ceil[0] + 0.7152f * m->ceil[1] + 0.0722f * m->ceil[2];
+    for(int c = 0; c < 3; c++)
+    {
+      m->floor[c] = lo;
+      m->ceil[c] = hi;
+    }
+  }
 
   // floor_ceil_range and textural_range are two different measurements of
   // this frame's density spread; damping their ratio is what sets the
@@ -2201,7 +2250,7 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
                             PIXELPIPE_PICKER_INPUT, box))
     {
       dt_iop_filminversion_measurement_t pm;
-      _measure(in, width, height, box, &pm);
+      _measure(in, width, height, box, _is_positive(d->mode), &pm);
       dt_iop_gui_enter_critical_section(self);
       g->picked_m = pm;
       g->picked_imgid = imgid;
@@ -2230,7 +2279,7 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
   // _needs_pixels() and here: without pixels there is nothing to measure
   if(!in) return FALSE;
 
-  _measure(in, width, height, NULL, m);
+  _measure(in, width, height, NULL, _is_positive(d->mode), m);
 
   // with the crop filtered out of the pipe, the frame we were handed
   // includes the rebate: render with it, but don't store it
@@ -2297,13 +2346,17 @@ static dt_iop_filminversion_frame_t _frame_from_measurement(
   frame.pivot_bw = m->anchor
                  - invert_sign * (frame.v_star / frame.slope_bw + d->tune.density * HD_DENSITY_MULTIPLIER);
 
-  // C41 only: the neutral-axis concept doesn't apply to B&W's single channel
-  if(d->mode == DT_FILMINVERSION_C41)
+  // color only: the neutral-axis concept doesn't apply to B&W's single
+  // channel, and a positive has no mask whose casts it would correct
+  if(!_is_bw(d->mode))
   {
-    if(m->na.valid)
-      _solve_cast_removal(&m->na, m->na.confidence, invert_sign, m->floor, m->ceil, &frame);
-    else
-      _solve_cast_removal_fallback(m->shadow_tie, invert_sign, m->anchor, m->floor, m->ceil, &frame);
+    if(d->mode == DT_FILMINVERSION_C41)
+    {
+      if(m->na.valid)
+        _solve_cast_removal(&m->na, m->na.confidence, invert_sign, m->floor, m->ceil, &frame);
+      else
+        _solve_cast_removal_fallback(m->shadow_tie, invert_sign, m->anchor, m->floor, m->ceil, &frame);
+    }
     _apply_layer_trims(&frame);
     // a layer with its own toe or shoulder prints middle gray at its own v
     for(int c = 0; c < 3; c++)
@@ -2360,7 +2413,7 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
 {
   const dt_iop_filminversion_data_t *const d = piece->data;
   dt_iop_filminversion_gui_data_t *const g = self->gui_data;
-  if(d->mode == DT_FILMINVERSION_BW) return;
+  if(_is_bw(d->mode)) return;
 
   int box[4];
   if(dt_color_picker_box(self, roi_in, darktable.lib->proxy.colorpicker.primary_sample,
@@ -2426,7 +2479,7 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
 static float _protect_sigma(const dt_dev_pixelpipe_iop_t *const piece, const dt_iop_roi_t *const roi)
 {
   const dt_iop_filminversion_data_t *const d = piece->data;
-  if(d->mode == DT_FILMINVERSION_BW || d->tune.protect_smooth <= 0.0f
+  if(_is_bw(d->mode) || d->tune.protect_smooth <= 0.0f
      || (d->tune.skin_protect <= 0.0f && d->tune.blue_protect <= 0.0f))
     return 0.0f;
   const float side = fminf(piece->buf_in.width, piece->buf_in.height);
@@ -2730,7 +2783,7 @@ static float _print_channel(const float density, const int c, const float o,
 static gboolean _solve_neutral(const dt_iop_filminversion_params_t *const p, const dt_aligned_pixel_t patch,
                                float neutral[4])
 {
-  if(!p->measured || p->mode == DT_FILMINVERSION_BW) return FALSE;
+  if(!p->measured || _is_bw(p->mode)) return FALSE;
   if(!(patch[0] > 0.0f && patch[1] > 0.0f && patch[2] > 0.0f)) return FALSE;
 
   dt_iop_filminversion_data_t d = { .mode = p->mode, .measured = TRUE };
@@ -2741,7 +2794,7 @@ static gboolean _solve_neutral(const dt_iop_filminversion_params_t *const p, con
   float density[3], current[3];
   for(int c = 0; c < 3; c++)
   {
-    density[c] = -log10f(fmaxf(patch[c], DENSITY_EPS));
+    density[c] = _input_density(patch[c], _is_positive(p->mode));
     current[c] = _print_channel(density[c], c, p->neutral[c], &frame);
   }
   const float target = HD_BOUNDS_LUMA_R * current[0] + HD_BOUNDS_LUMA_G * current[1] + HD_BOUNDS_LUMA_B * current[2];
@@ -2797,7 +2850,7 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   if(picker == g->skin_picker)
   {
     // the hue the picked area prints with, before the dye adjustment
-    if(!p->measured || p->mode == DT_FILMINVERSION_BW)
+    if(!p->measured || _is_bw(p->mode))
     {
       if(!p->measured) dt_control_log(_("film inversion: the frame is not measured yet"));
       return;
@@ -3131,10 +3184,12 @@ void gui_init(dt_iop_module_t *self)
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "measurement")));
   g->mode = dt_bauhaus_combobox_from_params(self, "mode");
-  gtk_widget_set_tooltip_text(g->mode, _("select the film type: color negative (C-41)\n"
-                                         "or black & white negative. black & white hides\n"
-                                         "the color balance, the layer curves and the\n"
-                                         "color and crosstalk tabs"));
+  gtk_widget_set_tooltip_text(g->mode, _("select the film type. a positive, a slide or a digital\n"
+                                         "picture, is printed onto the same paper as a negative,\n"
+                                         "with its exposure and contrast set by the measurement.\n"
+                                         "black & white hides the color balance, the layer curves\n"
+                                         "and the color and crosstalk tabs. switching between a\n"
+                                         "negative and a positive measures the frame again"));
 
   GtkWidget *area_label = dt_ui_label_new(_("measure area"));
   gtk_widget_set_hexpand(area_label, TRUE);
@@ -3145,6 +3200,8 @@ void gui_init(dt_iop_module_t *self)
                                            "the module is first applied; after that nothing is\n"
                                            "re-measured unless you use this picker. draw it over the\n"
                                            "picture only, leaving out the rebate and film holder.\n"
+                                           "for a positive it sets the exposure and the contrast\n"
+                                           "from the area's brightness range.\n"
                                            "a new measurement clears the neutral point."));
   dt_action_define_iop(self, N_("pickers"), N_("mask neutralize"), g->picker, &dt_action_def_toggle);
   dt_gui_box_add(self->widget, dt_gui_hbox(area_label, g->picker));
@@ -3167,6 +3224,10 @@ void gui_init(dt_iop_module_t *self)
   static const char *const ceil_label[3] = { N_("maximum density red"), N_("maximum density green"),
                                              N_("maximum density blue") };
 
+  // a positive has no film base, and its range is one for all channels
+  GtkWidget *const measure_page = self->widget;
+  g->range_box = self->widget = dt_gui_vbox();
+  dt_gui_box_add(measure_page, g->range_box);
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "film base (mask)")));
   for(int c = 0; c < 3; c++)
   {
@@ -3190,6 +3251,7 @@ void gui_init(dt_iop_module_t *self)
                                "stretched over. a bright light or the holder in the measured area\n"
                                "pushes it too high"), 3);
   }
+  self->widget = measure_page;
 
   // the anchor and print density both move the print's brightness; the
   // anchor is part of the measurement, so it stays here with the others
@@ -3538,15 +3600,30 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   const dt_iop_filminversion_params_t *const p = self->params;
 
   // B&W has a single density: nothing to balance and no dye layers, so the
-  // color and crosstalk tabs and the layer curves go
+  // color and crosstalk tabs and the layer curves go. A positive has no
+  // film base and no mask casts, and its range is one for all channels.
   if(!w || w == g->mode)
   {
-    const gboolean c41 = p->mode != DT_FILMINVERSION_BW;
-    gtk_widget_set_visible(g->neutral_row, c41);
-    gtk_widget_set_visible(g->balance_box, c41);
-    gtk_widget_set_visible(g->layer_curves, c41);
-    gtk_widget_set_visible(g->color_page, c41);
-    gtk_widget_set_visible(g->xt_page, c41);
+    const gboolean color = !_is_bw(p->mode);
+    const gboolean positive = _is_positive(p->mode);
+    gtk_widget_set_visible(g->neutral_row, color);
+    gtk_widget_set_visible(g->balance_box, color);
+    gtk_widget_set_visible(g->layer_curves, color);
+    gtk_widget_set_visible(g->color_page, color);
+    gtk_widget_set_visible(g->xt_page, color);
+    gtk_widget_set_visible(g->range_box, !positive);
+    gtk_widget_set_visible(g->cast_removal, !positive);
+  }
+  // the stored measurement was read the other way round: take a new one
+  if(w == g->mode && previous && _is_positive(p->mode) != _is_positive(*(const int *)previous))
+  {
+    dt_iop_filminversion_params_t *const pw = self->params;
+    pw->measured = FALSE;
+    for(int c = 0; c < 4; c++) pw->neutral[c] = 0.0f;
+    dt_iop_gui_enter_critical_section(self);
+    g->auto_valid = FALSE;
+    g->picked_valid = FALSE;
+    dt_iop_gui_leave_critical_section(self);
   }
   if(!w || w == g->dye_separation)
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
