@@ -180,33 +180,37 @@ int _entry_select(GtkWidget *w,
 
   if(delta > 0)
   {
-    if(val < 50)
-      ret = 3; // 50
+    if(val < 25)
+      ret = 3; // 25
+    else if(val < 50)
+      ret = 4; // 50
     else if(val < 100)
-      ret = 4; // 100
+      ret = 5; // 100
     else if(val < 200)
-      ret = 5; // 200
+      ret = 6; // 200
     else if(val < 400)
-      ret = 6; // 400
+      ret = 7; // 400
     else if(val < 800)
-      ret = 7; // 800
+      ret = 8; // 800
     else if(val < 1600)
-      ret = 8; // 1600
+      ret = 9; // 1600
   }
   else
   {
-    if(val < 50)
+    if(val < 25)
       ret = 2; //  fit
+    else if(val < 50)
+      ret = 3; //  25
     else if(val < 100)
-      ret = 3; //  50
+      ret = 4; //  50
     else if(val < 200)
-      ret = 4; // 100
+      ret = 5; // 100
     else if(val < 400)
-      ret = 5; // 200
+      ret = 6; // 200
     else if(val < 800)
-      ret = 6; // 400
+      ret = 7; // 400
     else if(val < 1600)
-      ret = 7; // 800
+      ret = 8; // 800
   }
 
   return ret;
@@ -263,6 +267,7 @@ void gui_init(dt_lib_module_t *self)
                                N_("small"),
                                N_("fit"),
                                NC_("navigationbox", "fill"),
+                               N_("25%"),
                                N_("50%"),
                                N_("100%"),
                                N_("200%"),
@@ -517,19 +522,21 @@ static void _zoom_changed(GtkWidget *widget, gpointer user_data)
     zoom = DT_ZOOM_FIT;
   else if(val == 2u) // fill screen
     zoom = DT_ZOOM_FILL;
-  else if(val == 3u) // 50%
+  else if(val == 3u) // 25%
+    scale = 0.25f / ppd;
+  else if(val == 4u) // 50%
     scale = 0.5f / ppd;
-  else if(val == 4u && ppd != 1.0f) // 100%
+  else if(val == 5u && ppd != 1.0f) // 100%
     scale = 1.0f / ppd;
-  else if(val >= 4u && val <= 8u) // 100%, 200%, 400%, 800%, 1600%
+  else if(val >= 5u && val <= 9u) // 100%, 200%, 400%, 800%, 1600%
   {
     zoom = DT_ZOOM_1;
-    closeup = val - 5 + (ppd == 1.0f);
+    closeup = val - 6 + (ppd == 1.0f);
   }
   else
     scale = val / 100.0f * ppd;
 
-  // Preset zoom picks (small / 50% / custom %) take DT_ZOOM_FREE with an
+  // Preset zoom picks (small / 25% / 50% / custom %) take DT_ZOOM_FREE with an
   // explicit scale — don't run them through the constrain soft caps.
   dt_dev_zoom_move(port, zoom, scale, closeup, -1.0f, -1.0f,
                    zoom != DT_ZOOM_FREE);
