@@ -237,7 +237,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(24, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(25, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -281,10 +281,6 @@ typedef struct dt_iop_filminversion_params_t
   float paper_black;        // $MIN: 1.0 $MAX: 4.0 $DEFAULT: 2.3 $DESCRIPTION: "paper black density"
   float toe_sharpness;      // $MIN: 0.2 $MAX: 10.0 $DEFAULT: 4.0 $DESCRIPTION: "toe sharpness"
   float shoulder_sharpness; // $MIN: 0.2 $MAX: 10.0 $DEFAULT: 3.0 $DESCRIPTION: "shoulder sharpness"
-  // no slider any more: they moved too little to see. new edits keep the
-  // defaults, older ones keep what they were saved with
-  float toe_height;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.9 $DESCRIPTION: "toe lift"
-  float shoulder_height;    // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.35 $DESCRIPTION: "shoulder lift"
   // the print's three dye layers, cyan, magenta and yellow (they absorb red,
   // green and blue). Both default to doing nothing.
   float dye_separation;     // $MIN: 1.0 $MAX: 3.0 $DEFAULT: 1.0 $DESCRIPTION: "subtractive saturation"
@@ -381,8 +377,6 @@ typedef struct dt_iop_filminversion_tuning_t
   float paper_black;
   float toe_sharpness;
   float shoulder_sharpness;
-  float toe_height;
-  float shoulder_height;
   float dye_separation;
   float layer_density[4];
   float layer_contrast[4];
@@ -541,6 +535,22 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
+// Copies the first `size` bytes of this layout from an older one (v24 and
+// before), which had the two toe and shoulder lift floats just before
+// dye_separation.
+static void _copy_without_lifts(dt_iop_filminversion_params_t *const n, const void *const old,
+                                const size_t size)
+{
+  const size_t cut = offsetof(dt_iop_filminversion_params_t, dye_separation);
+  if(size <= cut)
+    memcpy(n, old, size);
+  else
+  {
+    memcpy(n, old, cut);
+    memcpy((char *)n + cut, (const char *)old + cut + 2 * sizeof(float), size - cut);
+  }
+}
+
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
                   const int old_version,
@@ -558,47 +568,51 @@ int legacy_params(dt_iop_module_t *self,
   // (its default is the limit those versions had built in), v22 without
   // the blue protection, v23 without the protection smoothing; all of those
   // load doing nothing, so older
-  // edits keep their look. Nothing older is carried
+  // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
+  // since fixed at their defaults, which are dropped: an edit that had
+  // moved them prints a little differently. Nothing older is carried
   // over: such an edit keeps the module on with default params, which
   // re-measures the frame.
   dt_iop_filminversion_params_t *n = calloc(1, sizeof(dt_iop_filminversion_params_t));
   if(!n) return 1;
   memcpy(n, self->default_params, sizeof(dt_iop_filminversion_params_t));
   if(old_version == 10)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, neutral));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, neutral));
   else if(old_version == 11)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, grade));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, grade));
   else if(old_version == 12)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, dye_separation));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, dye_separation));
   else if(old_version == 13)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, layer_contrast));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, layer_contrast));
   else if(old_version == 14)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, separation_damping));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, separation_damping));
   else if(old_version == 15)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_timing));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_timing));
   else if(old_version == 16)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_protect));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_protect));
   else if(old_version == 17)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, paper_white_at_one));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, paper_white_at_one));
   else if(old_version == 18)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, xt_cyan_green));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, xt_cyan_green));
   else if(old_version == 19)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, midtone_gamma));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, midtone_gamma));
   else if(old_version == 20)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_layer_curves));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_layer_curves));
   else if(old_version == 21)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_chroma));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, skin_chroma));
   else if(old_version == 22)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_protect));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_protect));
   else if(old_version == 23)
-    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, protect_smooth));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, protect_smooth));
+  else if(old_version == 24)
+    _copy_without_lifts(n, old_params, sizeof(dt_iop_filminversion_params_t));
   // on by default for new edits only, so older ones keep their look
-  n->protect_smooth = 0.0f;
+  if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 24;
+  *new_version = 25;
   return 0;
 }
 
@@ -715,8 +729,6 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->paper_black = p->paper_black;
   t->toe_sharpness = p->toe_sharpness;
   t->shoulder_sharpness = p->shoulder_sharpness;
-  t->toe_height = p->toe_height;
-  t->shoulder_height = p->shoulder_height;
   t->dye_separation = p->dye_separation;
   for(int c = 0; c < 4; c++)
   {
@@ -824,9 +836,9 @@ static void _compute_curve_shape(const float base_slope, dt_iop_filminversion_fr
 
   // toe lifts the paper-black ceiling, shoulder the paper-white floor
   const dt_iop_filminversion_tuning_t *const t = &frame->tune;
-  frame->d_max_eff = t->paper_black - toe * t->toe_height;
+  frame->d_max_eff = t->paper_black - toe * HD_TOE_HEIGHT;
   frame->a_sh = t->toe_sharpness * HD_TOESHOULDER_WIDTH_REF;
-  frame->d_min_eff = t->paper_white + shoulder * t->shoulder_height;
+  frame->d_min_eff = t->paper_white + shoulder * HD_SHOULDER_HEIGHT;
   frame->a_hl = t->shoulder_sharpness * HD_TOESHOULDER_WIDTH_REF;
   if(frame->d_max_eff < frame->d_min_eff + 0.1f) frame->d_max_eff = frame->d_min_eff + 0.1f;
   for(int c = 0; c < 4; c++)
