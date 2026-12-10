@@ -633,13 +633,13 @@ typedef struct dt_iop_spektrafilm_gui_data_t
   sf_fetch_state_t data_last_state; /* to spot the moment a fetch finishes */
 } dt_iop_spektrafilm_gui_data_t;
 
+/* smallest to largest, still and cine together */
 static const struct { const char *label; float mm; } _format_presets[] = {
-  { "half-frame",  24.0f }, { "35mm",  36.0f }, { "6x6",   56.0f },
-  { "6x7",         69.0f }, { "6x9",   84.0f }, { "4x5",  120.0f },
-  { "8x10",       244.0f },
-  { "Super 8",      5.79f }, { "16mm", 10.26f }, { "Super 16", 12.52f },
-  { "Super 35",    24.89f }, { "VistaVision", 37.72f },
-  { "65mm 5-perf", 52.63f }, { "IMAX 15-perf", 69.6f },
+  { "Super 8",      5.79f }, { "16mm",        10.26f }, { "Super 16",     12.52f },
+  { "half-frame",  24.0f  }, { "Super 35",    24.89f }, { "35mm",         36.0f  },
+  { "VistaVision", 37.72f }, { "65mm 5-perf", 52.63f }, { "6x6",          56.0f  },
+  { "6x7",         69.0f  }, { "IMAX 15-perf", 69.6f }, { "6x9",          84.0f  },
+  { "4x5",        120.0f  }, { "8x10",       244.0f  },
 };
 #define FORMAT_PRESETS_N ((int)(sizeof(_format_presets) / sizeof(_format_presets[0])))
 #define FORMAT_PRESET_CUSTOM FORMAT_PRESETS_N
@@ -678,15 +678,9 @@ static void _populate_format_combo(dt_iop_module_t *self)
 {
   dt_iop_spektrafilm_gui_data_t *g = (dt_iop_spektrafilm_gui_data_t *)self->gui_data;
   dt_bauhaus_combobox_clear(g->film_format_combo);
-  dt_bauhaus_combobox_add_section(g->film_format_combo, C_("section", "still"));
-  for(int i = 0; i < 7; i++)
+  for(int i = 0; i < FORMAT_PRESETS_N; i++)
     dt_bauhaus_combobox_add_full(g->film_format_combo, _( _format_presets[i].label ),
                                  DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(i), NULL, TRUE);
-  dt_bauhaus_combobox_add_section(g->film_format_combo, C_("section", "cine"));
-  for(int i = 7; i < FORMAT_PRESETS_N; i++)
-    dt_bauhaus_combobox_add_full(g->film_format_combo, _( _format_presets[i].label ),
-                                 DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(i), NULL, TRUE);
-  dt_bauhaus_combobox_add_section(g->film_format_combo, C_("section", "custom"));
   dt_bauhaus_combobox_add_full(g->film_format_combo, _("custom"),
                                DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(FORMAT_PRESETS_N), NULL, TRUE);
 }
