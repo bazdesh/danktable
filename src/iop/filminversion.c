@@ -281,6 +281,8 @@ typedef struct dt_iop_filminversion_params_t
   float paper_black;        // $MIN: 1.0 $MAX: 4.0 $DEFAULT: 2.3 $DESCRIPTION: "paper black density"
   float toe_sharpness;      // $MIN: 0.2 $MAX: 10.0 $DEFAULT: 4.0 $DESCRIPTION: "toe sharpness"
   float shoulder_sharpness; // $MIN: 0.2 $MAX: 10.0 $DEFAULT: 3.0 $DESCRIPTION: "shoulder sharpness"
+  // no slider any more: they moved too little to see. new edits keep the
+  // defaults, older ones keep what they were saved with
   float toe_height;         // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.9 $DESCRIPTION: "toe lift"
   float shoulder_height;    // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.35 $DESCRIPTION: "shoulder lift"
   // the print's three dye layers, cyan, magenta and yellow (they absorb red,
@@ -457,7 +459,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *balance_box;     // color balance on the base tab, hidden in B&W
   GtkWidget *floor[3], *ceil[3], *anchor, *neutral[3];
   GtkWidget *grade, *density, *cast_removal, *paper_white, *paper_black, *paper_white_at_one;
-  GtkWidget *toe_sharpness, *shoulder_sharpness, *toe_height, *shoulder_height;
+  GtkWidget *toe_sharpness, *shoulder_sharpness;
   GtkWidget *dye_separation, *layer_view, *layer_density[3];
   GtkWidget *curve_view;      // same setting as layer_view, shown on the tone tab
   GtkWidget *layer_heading[3], *layer_contrast[3], *layer_toe[3], *layer_shoulder[3];
@@ -3252,12 +3254,6 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_curve(g->shoulder_sharpness, _sharpness_curve);
   dt_bauhaus_slider_set_step(g->toe_sharpness, 0.05f);
   dt_bauhaus_slider_set_step(g->shoulder_sharpness, 0.05f);
-  g->toe_height = _new_slider(self, "toe_height", N_("toe lift"),
-                              _("how much the shadows lift away from paper black on hard contrast.\n"
-                                "the lift grows with the contrast"), 2);
-  g->shoulder_height = _new_slider(self, "shoulder_height", N_("shoulder lift"),
-                                   _("how much the highlights are held back from paper white on hard contrast.\n"
-                                     "the lift grows with the contrast"), 2);
 
   // per-layer trims, folded away by default to keep the tab short; the
   // section is one widget, so B&W can hide it in one go
