@@ -4,7 +4,7 @@
 - style list: interactive search off (upstream PR #23160)
 - spektrafilm: major additions, see below
 #### new modules
-- **film inversion** - original idea/module from [dtrtusers fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), heavily modified - started with me wanting all the internal settings to have a slider, ended up adding many features on top - print/paper contrast/densities, midtone gamma, individual layer curves, subtractive saturation with skin protection, color timing per channel, channel crosstalk with some faux presets (frontier, some paper stocks, etc.), 
+- **film inversion** - original idea/module from [dtrtusers fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), heavily modified - started with me wanting all the internal settings to have a slider, ended up adding many features on top - print/paper contrast/densities, midtone gamma, individual layer curves, subtractive saturation with skin protection, color timing per channel, channel crosstalk with some faux presets (frontier, some paper stocks, etc.); newly supports positive films too, which means that this can be used as a full-fledged tone mapper (output is display-ref)
 - **glow** - taken from [the same fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), modified with a "star" style with a rays count (sun stars galore) and a highlight colour setting (allows for faux anamorphic blue flares)
 - **film highlights** - blown lights keep the colour of their surroundings; with feathering, saturation and highlight compression, should be placed right after exposure
 - **upscale** - rudimentary upscaler, 1.5/2/3/4x - I use it before spektrafilm, but you do you
