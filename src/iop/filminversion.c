@@ -3464,8 +3464,8 @@ void gui_init(dt_iop_module_t *self)
                               _("how many hues around blue the blue protection takes in.\n"
                                 "0 is blue to violet. lower keeps it to pure blues,\n"
                                 "higher widens it into cyan skies and towards magenta"), 0);
-  dt_bauhaus_slider_set_factor(g->blue_range, 100.0f);
   dt_bauhaus_slider_set_format(g->blue_range, "%");
+  dt_bauhaus_slider_set_digits(g->blue_range, 0);
   g->skin_protect = _new_slider(self, "skin_protect", N_("skin protection"),
                                 _("how much less subtractive saturation skin gets, so faces don't\n"
                                   "turn red or yellow before other colors pop. it acts on colors\n"
