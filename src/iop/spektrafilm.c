@@ -596,6 +596,7 @@ typedef struct dt_iop_spektrafilm_gui_data_t
      e->printing separates them. Owns its sf_prof_entry_t nodes. */
   GList *entries;
   GtkNotebook *notebook;
+  GtkWidget *print_page; /* hidden while scanning the film */
 
   /* data-pack row in the header: a button and a status line, both hidden while
      the installed pack already satisfies the edit. Shown only when there is
@@ -5453,6 +5454,9 @@ static void _update_print_sensitivity(dt_iop_module_t *self)
     const sf_prof_entry_t *fe = _current_film_entry(g, p);
     gtk_widget_set_sensitive(g->paper, !(fe && fe->positive));
   }
+  /* with no print stage nothing on the print tab does anything, so the tab
+     goes; the paper menu that brings it back sits above the tabs */
+  gtk_widget_set_visible(g->print_page, printing);
   gtk_widget_set_sensitive(g->print_exposure_ev, printing);
   gtk_widget_set_sensitive(g->print_auto_exposure, printing);
   gtk_widget_set_sensitive(g->print_contrast, printing);
@@ -7564,7 +7568,7 @@ void gui_init(dt_iop_module_t *self)
   /* ---- tab 2: print ---- */
   self->widget = dt_ui_notebook_page(g->notebook, N_("print"), NULL);
 
-  GtkWidget *print_page = self->widget;
+  GtkWidget *print_page = g->print_page = self->widget;
 
   _section_add(self, C_("section", "exposure"), NULL);
 
