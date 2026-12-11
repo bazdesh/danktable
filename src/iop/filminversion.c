@@ -525,12 +525,12 @@ typedef struct dt_iop_filminversion_global_data_t
 
 const char *name()
 {
-  return _("film inversion");
+  return _("film lab");
 }
 
 const char *aliases()
 {
-  return _("film|invert|negative|scan|scene-referred");
+  return _("film inversion|film|invert|negative|positive|slide|scan|print|paper|scene-referred");
 }
 
 const char **description(dt_iop_module_t *self)
@@ -874,7 +874,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // with its own viewport measurement. Only a module that is switched on
   // needs this: when darktable reloads the whole edit it first gives every
   // module its defaults, and doing it then made the whole image render
-  // again after every such reload, even with film inversion off.
+  // again after every such reload, even with the module off.
   else if(piece->enabled)
     dt_dev_pixelpipe_cache_invalidate_later(pipe, self->iop_order, "filminversion measures: ");
 }
@@ -2903,7 +2903,7 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     // the hue the picked area prints with, before the dye adjustment
     if(!p->measured || _is_bw(p->mode))
     {
-      if(!p->measured) dt_control_log(_("film inversion: the frame is not measured yet"));
+      if(!p->measured) dt_control_log(_("film lab: the frame is not measured yet"));
       return;
     }
     dt_iop_filminversion_data_t d = { .mode = p->mode, .measured = TRUE };
@@ -2946,7 +2946,7 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     float neutral[4];
     if(!_solve_neutral(p, self->picked_color, neutral))
     {
-      if(!p->measured) dt_control_log(_("film inversion: the frame is not measured yet"));
+      if(!p->measured) dt_control_log(_("film lab: the frame is not measured yet"));
       return;
     }
     for(int c = 0; c < 4; c++) p->neutral[c] = neutral[c];
