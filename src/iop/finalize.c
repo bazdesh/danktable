@@ -39,12 +39,12 @@ typedef enum dt_iop_finalize_shape_t
 typedef struct dt_iop_finalize_params_t
 {
   int long_side;     // $MIN: 0 $MAX: 12000 $DEFAULT: 2048 $DESCRIPTION: "long side"
-  float amount;      // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.5 $DESCRIPTION: "amount"
-  float radius;      // $MIN: 0.2 $MAX: 3.0 $DEFAULT: 0.6 $DESCRIPTION: "radius"
+  float amount;      // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 1.0 $DESCRIPTION: "amount"
+  float radius;      // $MIN: 0.2 $MAX: 3.0 $DEFAULT: 0.8 $DESCRIPTION: "radius"
   float threshold;   // $MIN: 0.0 $MAX: 0.1 $DEFAULT: 0.0 $DESCRIPTION: "threshold"
   float halo_limit;  // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "halo limit"
   dt_iop_finalize_shape_t shape; // $DEFAULT: DT_FINALIZE_CONSTANT $DESCRIPTION: "shape"
-  float border;      // $MIN: 0.0 $MAX: 0.5 $DEFAULT: 0.1 $DESCRIPTION: "border size"
+  float border;      // $MIN: 0.0 $MAX: 0.5 $DEFAULT: 0.05 $DESCRIPTION: "border size"
   gboolean full_preview; // $DEFAULT: FALSE $DESCRIPTION: "full resolution preview"
 } dt_iop_finalize_params_t;
 
