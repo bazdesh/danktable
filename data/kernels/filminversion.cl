@@ -49,10 +49,9 @@
 #define FI_SKIN_L_LO 0.15f
 #define FI_SKIN_L_HI 0.95f
 // HD_BLUE_* in src/iop/filminversion.c
-#define FI_BLUE_HUE_ZERO_LO 220.0f
-#define FI_BLUE_HUE_FULL_LO 250.0f
-#define FI_BLUE_HUE_FULL_HI 310.0f
-#define FI_BLUE_HUE_ZERO_HI 340.0f
+#define FI_BLUE_HUE_CENTER 280.0f
+#define FI_BLUE_HUE_FULL 30.0f
+#define FI_BLUE_HUE_FADE 30.0f
 #define FI_BLUE_FLOOR 0.5f
 // what to do with the protection weights, as in process_cl()
 #define FI_WEIGHTS_OWN 0
@@ -86,7 +85,7 @@ static inline float fi_skin_weight(const float4 print, const float hue, const fl
 }
 
 // mirror of _blue_weight()
-static inline float fi_blue_weight(const float4 print)
+static inline float fi_blue_weight(const float4 print, const float scale)
 {
   const float l = cbrt(fmax(0.576470467f * print.x + 0.369889566f * print.y + 0.053639967f * print.z, 0.0f));
   const float m = cbrt(fmax(0.296350558f * print.x + 0.591667029f * print.y + 0.111982413f * print.z, 0.0f));
@@ -96,8 +95,9 @@ static inline float fi_blue_weight(const float4 print)
   const float chroma = hypot(a, b);
   float deg = atan2(b, a) * (180.0f / M_PI_F);
   if(deg < 0.0f) deg += 360.0f;
-  const float w_hue = fi_smoothstep01((deg - FI_BLUE_HUE_ZERO_LO) / (FI_BLUE_HUE_FULL_LO - FI_BLUE_HUE_ZERO_LO))
-                    * (1.0f - fi_smoothstep01((deg - FI_BLUE_HUE_FULL_HI) / (FI_BLUE_HUE_ZERO_HI - FI_BLUE_HUE_FULL_HI)));
+  float dist = fabs(deg - FI_BLUE_HUE_CENTER);
+  if(dist > 180.0f) dist = 360.0f - dist;
+  const float w_hue = 1.0f - fi_smoothstep01((dist - scale * FI_BLUE_HUE_FULL) / (scale * FI_BLUE_HUE_FADE));
   return w_hue * fi_smoothstep01((chroma - FI_SKIN_CHROMA_NOISE_LO) / (FI_SKIN_CHROMA_NOISE_HI - FI_SKIN_CHROMA_NOISE_LO));
 }
 
@@ -151,7 +151,8 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
    sep_damping, v_mid and timing_* are the saturation damping and color
      timing, see _adjust_dyes() and _apply_timing()
    skin_protect, skin_hue, skin_range (radians) and skin_chroma are the skin
-     protection, blue_protect the blue protection
+     protection, blue_protect and blue_scale (the band's width, 1 by
+     default) the blue protection
    wmode is one of FI_WEIGHTS_*, weights the buffer of each pixel's skin
      and blue weights it writes or reads, two floats a pixel
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
@@ -173,7 +174,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float4 timing_shadows, const float4 timing_midtones,
               const float4 timing_highlights,
               const float skin_protect, const float skin_hue, const float skin_range, const float skin_chroma,
-              const float blue_protect,
+              const float blue_protect, const float blue_scale,
               const int crosstalk, const float4 xt_r, const float4 xt_g, const float4 xt_b,
               const float paper_white, const float4 midtone_gamma, const float4 mid_c,
               const int wmode, global float2 *weights)
@@ -252,14 +253,14 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     else if(wmode == FI_WEIGHTS_WRITE)
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
-      weights[pos] = (float2)(fi_skin_weight(pre, skin_hue, skin_range, skin_chroma), fi_blue_weight(pre));
+      weights[pos] = (float2)(fi_skin_weight(pre, skin_hue, skin_range, skin_chroma), fi_blue_weight(pre, blue_scale));
       return;
     }
     else if(skin_protect > 0.0f || blue_protect > 0.0f)
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
       if(skin_protect > 0.0f) protect = skin_protect * fi_skin_weight(pre, skin_hue, skin_range, skin_chroma);
-      if(blue_protect > 0.0f) blue = blue_protect * fi_blue_weight(pre);
+      if(blue_protect > 0.0f) blue = blue_protect * fi_blue_weight(pre, blue_scale);
     }
 
     // mirror of _adjust_dyes()

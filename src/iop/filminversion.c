@@ -235,15 +235,20 @@
 // Blue protection: the band of Oklab hues it acts on, full from blue to
 // violet and fading out towards cyan and magenta, in degrees. Saturation
 // pushes these hues out of gamut first, and the blue layer is the noisiest.
-#define HD_BLUE_HUE_ZERO_LO 220.0f
-#define HD_BLUE_HUE_FULL_LO 250.0f
-#define HD_BLUE_HUE_FULL_HI 310.0f
-#define HD_BLUE_HUE_ZERO_HI 340.0f
+// Centered on 280 degrees, full for 30 degrees each side and fading out
+// over 30 more: 220 to 340 at the default blue range. The range slider
+// scales both widths by 1 + HD_BLUE_RANGE_STEP x its value, from 0.4 to 1.6
+// times, so at its widest the band takes in cyan skies and reaches into
+// magenta.
+#define HD_BLUE_HUE_CENTER 280.0f
+#define HD_BLUE_HUE_FULL 30.0f
+#define HD_BLUE_HUE_FADE 30.0f
+#define HD_BLUE_RANGE_STEP 0.6f
 // what's left of the original saturation of blues at 200% blue protection
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(25, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(26, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -359,6 +364,9 @@ typedef struct dt_iop_filminversion_params_t
   // softens the skin and blue protection masks, in percent of the image's
   // shorter side, so grain and noise don't break them into speckles
   float protect_smooth;       // $MIN: 0.0 $MAX: 0.25 $DEFAULT: 0.2 $DESCRIPTION: "protection smoothing"
+  // how wide the blue protection's band of hues is: 0 is blue to violet,
+  // -1 tighter, 1 wider
+  float blue_range;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "blue range"
 } dt_iop_filminversion_params_t;
 
 
@@ -409,6 +417,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float skin_range; // radians
   float skin_chroma; // Oklab chroma where the protection reaches 0
   float blue_protect;
+  float blue_scale; // band width, 1 at the default blue range
   float protect_smooth; // percent of the image's shorter side
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
@@ -479,7 +488,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *blue_protect, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
+  GtkWidget *blue_protect, *blue_range, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
   GtkWidget *timing_heading[3], *timing_shadows[3], *timing_midtones[3], *timing_highlights[3];
@@ -586,7 +595,8 @@ int legacy_params(dt_iop_module_t *self,
   // v18 without the dye crosstalk, v19 without the midtone gamma, v20
   // without the layer curves bypass, v21 without the skin saturation limit
   // (its default is the limit those versions had built in), v22 without
-  // the blue protection, v23 without the protection smoothing; all of those
+  // the blue protection, v23 without the protection smoothing, v24 and v25
+  // without the blue range (its default is the band they had); all of those
   // load doing nothing, so older
   // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
   // since fixed at their defaults, which are dropped: an edit that had
@@ -625,14 +635,16 @@ int legacy_params(dt_iop_module_t *self,
   else if(old_version == 23)
     _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, protect_smooth));
   else if(old_version == 24)
-    _copy_without_lifts(n, old_params, sizeof(dt_iop_filminversion_params_t));
+    _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_range));
+  else if(old_version == 25)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_range));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 25;
+  *new_version = 26;
   return 0;
 }
 
@@ -780,6 +792,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->skin_range = p->skin_range * (float)(M_PI / 180.0);
   t->skin_chroma = p->skin_chroma;
   t->blue_protect = p->blue_protect;
+  t->blue_scale = 1.0f + HD_BLUE_RANGE_STEP * p->blue_range;
   t->protect_smooth = p->protect_smooth;
   t->paper_white_at_one = p->paper_white_at_one;
   // below 1 the curve keeps rising everywhere (its slope is at least
@@ -1907,15 +1920,16 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
 // How much a print color is blue or violet, 0 to 1, by its hue only: the
 // vivid ones are the ones that need it most. Near-grays, whose hue is noise,
 // get nothing.
-static inline float _blue_weight(const float print[3])
+static inline float _blue_weight(const float print[3], const float scale)
 {
   float lab[3];
   _print_to_oklab(print, lab);
   const float chroma = hypotf(lab[1], lab[2]);
   float deg = atan2f(lab[2], lab[1]) * (float)(180.0 / M_PI);
   if(deg < 0.0f) deg += 360.0f;
-  const float w_hue = _smoothstep01((deg - HD_BLUE_HUE_ZERO_LO) / (HD_BLUE_HUE_FULL_LO - HD_BLUE_HUE_ZERO_LO))
-                    * (1.0f - _smoothstep01((deg - HD_BLUE_HUE_FULL_HI) / (HD_BLUE_HUE_ZERO_HI - HD_BLUE_HUE_FULL_HI)));
+  float dist = fabsf(deg - HD_BLUE_HUE_CENTER);
+  if(dist > 180.0f) dist = 360.0f - dist;
+  const float w_hue = 1.0f - _smoothstep01((dist - scale * HD_BLUE_HUE_FULL) / (scale * HD_BLUE_HUE_FADE));
   return w_hue * _smoothstep01((chroma - HD_SKIN_CHROMA_NOISE_LO) / (HD_SKIN_CHROMA_NOISE_HI - HD_SKIN_CHROMA_NOISE_LO));
 }
 
@@ -2081,7 +2095,7 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
       if(d->tune.skin_protect > 0.0f)
         protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
       if(d->tune.blue_protect > 0.0f)
-        blue = d->tune.blue_protect * _blue_weight(pre);
+        blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_scale);
     }
     _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
                  d->tune.layer_density, d->tune.paper_black);
@@ -2529,7 +2543,7 @@ static inline void _protection_weights(const dt_aligned_pixel_t pix_in, float w[
   for(int c = 0; c < 3; c++)
     pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
   w[0] = _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
-  w[1] = _blue_weight(pre);
+  w[1] = _blue_weight(pre, d->tune.blue_scale);
 }
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -2707,7 +2721,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLFLARRAY(4, d->tune.timing_shadows), CLFLARRAY(4, d->tune.timing_midtones),
       CLFLARRAY(4, d->tune.timing_highlights),
       CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
-      CLARG(d->tune.blue_protect),
+      CLARG(d->tune.blue_protect), CLARG(d->tune.blue_scale),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
       CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
       CLARG(wmode), CLARG(dev_w));
@@ -3446,6 +3460,12 @@ void gui_init(dt_iop_module_t *self)
                                   "while other colors still get the full amount. 0 is off"), 0);
   dt_bauhaus_slider_set_format(g->blue_protect, "%");
   dt_bauhaus_slider_set_digits(g->blue_protect, 0);
+  g->blue_range = _new_slider(self, "blue_range", N_("blue range"),
+                              _("how many hues around blue the blue protection takes in.\n"
+                                "0 is blue to violet. lower keeps it to pure blues,\n"
+                                "higher widens it into cyan skies and towards magenta"), 0);
+  dt_bauhaus_slider_set_factor(g->blue_range, 100.0f);
+  dt_bauhaus_slider_set_format(g->blue_range, "%");
   g->skin_protect = _new_slider(self, "skin_protect", N_("skin protection"),
                                 _("how much less subtractive saturation skin gets, so faces don't\n"
                                   "turn red or yellow before other colors pop. it acts on colors\n"
@@ -3664,6 +3684,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
   if(!w || w == g->skin_protect || w == g->blue_protect)
     gtk_widget_set_sensitive(g->protect_smooth, p->skin_protect > 0.0f || p->blue_protect > 0.0f);
+  if(!w || w == g->blue_protect)
+    gtk_widget_set_sensitive(g->blue_range, p->blue_protect > 0.0f);
   // grayed out rather than hidden, so the panel doesn't jump while comparing
   if(!w || w == g->bypass_timing)
     gtk_widget_set_sensitive(g->timing_box, !p->bypass_timing);
