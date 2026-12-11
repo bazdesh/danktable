@@ -235,12 +235,12 @@
 // Blue protection: the band of Oklab hues it acts on, full from blue to
 // violet and fading out towards cyan and magenta, in degrees. Saturation
 // pushes these hues out of gamut first, and the blue layer is the noisiest.
-// Centered on 280 degrees, full for 30 degrees each side and fading out
-// over 30 more: 220 to 340 at the default blue range. The range slider
+// Centered on the blue hue, 280 degrees by default, full for 30 degrees
+// each side and fading out over 30 more: 220 to 340 at the default blue
+// hue and range. The range slider
 // scales both widths by 1 + HD_BLUE_RANGE_STEP x its value, from 0.4 to 1.6
 // times, so at its widest the band takes in cyan skies and reaches into
 // magenta.
-#define HD_BLUE_HUE_CENTER 280.0f
 #define HD_BLUE_HUE_FULL 30.0f
 #define HD_BLUE_HUE_FADE 30.0f
 #define HD_BLUE_RANGE_STEP 0.6f
@@ -248,7 +248,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(26, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(27, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -367,6 +367,9 @@ typedef struct dt_iop_filminversion_params_t
   // how wide the blue protection's band of hues is: 0 is blue to violet,
   // -1 tighter, 1 wider
   float blue_range;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "blue range"
+  // the Oklab hue the blue protection's band is centered on, from the cyan
+  // side of blue to the purple side
+  float blue_hue;             // $MIN: 230.0 $MAX: 330.0 $DEFAULT: 280.0 $DESCRIPTION: "blue hue"
 } dt_iop_filminversion_params_t;
 
 
@@ -418,6 +421,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float skin_chroma; // Oklab chroma where the protection reaches 0
   float blue_protect;
   float blue_scale; // band width, 1 at the default blue range
+  float blue_hue;   // band center, Oklab degrees
   float protect_smooth; // percent of the image's shorter side
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
@@ -472,7 +476,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkNotebook *notebook;
   GtkWidget *color_page;      // the color tab, hidden in B&W
   GtkWidget *layer_curves;    // the per-layer trims on the tone tab, hidden in B&W
-  dt_gui_collapsible_section_t curves_section, timing_section;
+  dt_gui_collapsible_section_t curves_section, timing_section, protect_section;
   GtkWidget *bypass_layer_curves, *curves_box; // curves_box: what that bypass turns off
   GtkWidget *picker;          // measure area
   GtkWidget *neutral_picker;  // neutral point
@@ -488,7 +492,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *blue_protect, *blue_range, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
+  GtkWidget *blue_protect, *blue_hue, *blue_range, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
   GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
   GtkWidget *xt_heading[3], *xt[6];
   GtkWidget *timing_heading[3], *timing_shadows[3], *timing_midtones[3], *timing_highlights[3];
@@ -596,7 +600,8 @@ int legacy_params(dt_iop_module_t *self,
   // without the layer curves bypass, v21 without the skin saturation limit
   // (its default is the limit those versions had built in), v22 without
   // the blue protection, v23 without the protection smoothing, v24 and v25
-  // without the blue range (its default is the band they had); all of those
+  // without the blue range, v26 without the blue hue (their defaults are
+  // the band those had); all of those
   // load doing nothing, so older
   // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
   // since fixed at their defaults, which are dropped: an edit that had
@@ -638,13 +643,15 @@ int legacy_params(dt_iop_module_t *self,
     _copy_without_lifts(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_range));
   else if(old_version == 25)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_range));
+  else if(old_version == 26)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_hue));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 26;
+  *new_version = 27;
   return 0;
 }
 
@@ -793,6 +800,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->skin_chroma = p->skin_chroma;
   t->blue_protect = p->blue_protect;
   t->blue_scale = 1.0f + HD_BLUE_RANGE_STEP * p->blue_range;
+  t->blue_hue = p->blue_hue;
   t->protect_smooth = p->protect_smooth;
   t->paper_white_at_one = p->paper_white_at_one;
   // below 1 the curve keeps rising everywhere (its slope is at least
@@ -1920,14 +1928,14 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
 // How much a print color is blue or violet, 0 to 1, by its hue only: the
 // vivid ones are the ones that need it most. Near-grays, whose hue is noise,
 // get nothing.
-static inline float _blue_weight(const float print[3], const float scale)
+static inline float _blue_weight(const float print[3], const float center, const float scale)
 {
   float lab[3];
   _print_to_oklab(print, lab);
   const float chroma = hypotf(lab[1], lab[2]);
   float deg = atan2f(lab[2], lab[1]) * (float)(180.0 / M_PI);
   if(deg < 0.0f) deg += 360.0f;
-  float dist = fabsf(deg - HD_BLUE_HUE_CENTER);
+  float dist = fabsf(deg - center);
   if(dist > 180.0f) dist = 360.0f - dist;
   const float w_hue = 1.0f - _smoothstep01((dist - scale * HD_BLUE_HUE_FULL) / (scale * HD_BLUE_HUE_FADE));
   return w_hue * _smoothstep01((chroma - HD_SKIN_CHROMA_NOISE_LO) / (HD_SKIN_CHROMA_NOISE_HI - HD_SKIN_CHROMA_NOISE_LO));
@@ -2095,7 +2103,7 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
       if(d->tune.skin_protect > 0.0f)
         protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
       if(d->tune.blue_protect > 0.0f)
-        blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_scale);
+        blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
     }
     _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
                  d->tune.layer_density, d->tune.paper_black);
@@ -2543,7 +2551,7 @@ static inline void _protection_weights(const dt_aligned_pixel_t pix_in, float w[
   for(int c = 0; c < 3; c++)
     pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
   w[0] = _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
-  w[1] = _blue_weight(pre, d->tune.blue_scale);
+  w[1] = _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
 }
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -2721,7 +2729,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLFLARRAY(4, d->tune.timing_shadows), CLFLARRAY(4, d->tune.timing_midtones),
       CLFLARRAY(4, d->tune.timing_highlights),
       CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
-      CLARG(d->tune.blue_protect), CLARG(d->tune.blue_scale),
+      CLARG(d->tune.blue_protect), CLARG(d->tune.blue_hue), CLARG(d->tune.blue_scale),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
       CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
       CLARG(wmode), CLARG(dev_w));
@@ -3452,6 +3460,13 @@ void gui_init(dt_iop_module_t *self)
                                         "strong: muted colors get the full change, vivid ones less, and at\n"
                                         "1 the most vivid ones go the other way. does nothing while\n"
                                         "subtractive saturation is 1"), 2);
+  // what holds the saturation back on skin and blues, folded away by
+  // default like the other per-color groups
+  GtkWidget *const color_box = self->widget;
+  dt_gui_new_collapsible_section(&g->protect_section, "plugins/darkroom/filminversion/expand_saturation_protection",
+                                 C_("section", "saturation protection"), GTK_BOX(color_box), DT_ACTION(self));
+  _section_in_order(&g->protect_section);
+  self->widget = GTK_WIDGET(g->protect_section.container);
   g->blue_protect = _new_slider(self, "blue_protect", N_("blue protection"),
                                 _("how much less subtractive saturation blues and violets get.\n"
                                   "they go electric and out of gamut first, and grain or noise in\n"
@@ -3460,6 +3475,10 @@ void gui_init(dt_iop_module_t *self)
                                   "while other colors still get the full amount. 0 is off"), 0);
   dt_bauhaus_slider_set_format(g->blue_protect, "%");
   dt_bauhaus_slider_set_digits(g->blue_protect, 0);
+  g->blue_hue = _new_slider(self, "blue_hue", N_("blue hue"),
+                            _("where the blue protection is centered: lower moves it towards\n"
+                              "cyan and sky blues, higher towards violet and purple"), 0);
+  dt_bauhaus_slider_set_format(g->blue_hue, "°");
   g->blue_range = _new_slider(self, "blue_range", N_("blue range"),
                               _("how many hues around blue the blue protection takes in.\n"
                                 "0 is blue to violet. lower keeps it to pure blues,\n"
@@ -3501,6 +3520,7 @@ void gui_init(dt_iop_module_t *self)
                                     "picture itself isn't blurred. too much lets the protection\n"
                                     "spill onto colors next to a face or a sky. 0 is off"), 3);
   dt_bauhaus_slider_set_format(g->protect_smooth, "%");
+  self->widget = color_box;
 
   // grouped by layer like the layer curves; the overall density is applied
   // after the print curve, the three tone zones before it. Folded away by
@@ -3685,7 +3705,10 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(!w || w == g->skin_protect || w == g->blue_protect)
     gtk_widget_set_sensitive(g->protect_smooth, p->skin_protect > 0.0f || p->blue_protect > 0.0f);
   if(!w || w == g->blue_protect)
+  {
+    gtk_widget_set_sensitive(g->blue_hue, p->blue_protect > 0.0f);
     gtk_widget_set_sensitive(g->blue_range, p->blue_protect > 0.0f);
+  }
   // grayed out rather than hidden, so the panel doesn't jump while comparing
   if(!w || w == g->bypass_timing)
     gtk_widget_set_sensitive(g->timing_box, !p->bypass_timing);
@@ -3703,6 +3726,7 @@ void gui_update(dt_iop_module_t *const self)
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
   dt_gui_update_collapsible_section(&g->curves_section);
   dt_gui_update_collapsible_section(&g->timing_section);
+  dt_gui_update_collapsible_section(&g->protect_section);
   dt_iop_color_picker_reset(self, TRUE);
   gui_changed(self, NULL, NULL);
 }
