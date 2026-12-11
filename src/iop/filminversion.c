@@ -1449,6 +1449,29 @@ static float _measure_anchor(float *const grid[3], size_t ncells,
   return fmaxf(HD_ASSUMED_ANCHOR - HD_ANCHOR_METER_BAND, fminf(HD_ASSUMED_ANCHOR + HD_ANCHOR_METER_BAND, anchor));
 }
 
+// For a positive's picker: the drawn area's median tone within the frame's
+// stored range, taken as the exposure anchor as it is, so that the area
+// prints as middle gray. The range itself is left alone, so only the
+// exposure moves.
+static float _meter_positive(const float *const restrict in, const int width, const int *const box,
+                             const dt_aligned_pixel_t floor, const dt_aligned_pixel_t ceil)
+{
+  float *grid[3];
+  const size_t ncells = _build_density_grid(in, width, box[0], box[1], box[2], box[3], FALSE, TRUE, grid);
+  float *const lum = malloc(sizeof(float) * MAX(ncells, 1));
+  for(size_t i = 0; i < ncells; i++)
+  {
+    float norm[3];
+    for(int c = 0; c < 3; c++)
+      norm[c] = (grid[c][i] - floor[c]) / fmaxf(ceil[c] - floor[c], 1e-3f);
+    lum[i] = 0.2126f * norm[0] + 0.7152f * norm[1] + 0.0722f * norm[2];
+  }
+  const float anchor = ncells ? _quickselect_float(lum, ncells, (ncells - 1) / 2) : HD_ASSUMED_ANCHOR;
+  free(lum);
+  for(int c = 0; c < 3; c++) dt_free_align(grid[c]);
+  return anchor;
+}
+
 // Normalizes a raw log-density reference into the curve's [0,1]-ish domain.
 static inline void _normalize_ref(const dt_aligned_pixel_t ref, const dt_aligned_pixel_t floor,
                                   const dt_aligned_pixel_t ceil, dt_aligned_pixel_t out)
@@ -2250,7 +2273,13 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
                             PIXELPIPE_PICKER_INPUT, box))
     {
       dt_iop_filminversion_measurement_t pm;
-      _measure(in, width, height, box, _is_positive(d->mode), &pm);
+      if(_is_positive(d->mode) && d->measured)
+      {
+        pm = d->m;
+        pm.anchor = _meter_positive(in, width, box, d->m.floor, d->m.ceil);
+      }
+      else
+        _measure(in, width, height, box, _is_positive(d->mode), &pm);
       dt_iop_gui_enter_critical_section(self);
       g->picked_m = pm;
       g->picked_imgid = imgid;
@@ -2912,7 +2941,12 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   dt_iop_gui_leave_critical_section(self);
   if(!have) return;
 
-  _store_measurement(p, &m);
+  // a measured positive's picker only sets the exposure, see
+  // _meter_positive(), and keeps the neutral correction
+  if(_is_positive(p->mode) && p->measured)
+    p->anchor = m.anchor;
+  else
+    _store_measurement(p, &m);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
   _sync_sliders(self);
 }
@@ -3200,8 +3234,9 @@ void gui_init(dt_iop_module_t *self)
                                            "the module is first applied; after that nothing is\n"
                                            "re-measured unless you use this picker. draw it over the\n"
                                            "picture only, leaving out the rebate and film holder.\n"
-                                           "for a positive it sets the exposure and the contrast\n"
-                                           "from the area's brightness range.\n"
+                                           "for a positive it only sets the exposure, so that the\n"
+                                           "area prints as middle gray; a reset measures the whole\n"
+                                           "frame's exposure and contrast again.\n"
                                            "a new measurement clears the neutral point."));
   dt_action_define_iop(self, N_("pickers"), N_("mask neutralize"), g->picker, &dt_action_def_toggle);
   dt_gui_box_add(self->widget, dt_gui_hbox(area_label, g->picker));
