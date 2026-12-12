@@ -28,7 +28,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(5, dt_iop_glow_params_t)
+DT_MODULE_INTROSPECTION(6, dt_iop_glow_params_t)
 
 typedef enum dt_iop_glow_style_t
 {
@@ -52,6 +52,8 @@ typedef struct dt_iop_glow_params_t
   float color;     // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.7 $DESCRIPTION: "highlight color"
   gboolean replace_color; // $DEFAULT: FALSE $DESCRIPTION: "warmth replaces light color"
   float center;    // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "center glow"
+  float falloff;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "falloff"
+  float tip_spread; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "tip spread"
 } dt_iop_glow_params_t;
 
 typedef dt_iop_glow_params_t dt_iop_glow_data_t;
@@ -59,7 +61,7 @@ typedef dt_iop_glow_params_t dt_iop_glow_data_t;
 typedef struct dt_iop_glow_gui_data_t
 {
   GtkWidget *style, *amount, *threshold, *spread, *warmth, *direction, *softness, *rays, *color;
-  GtkWidget *replace_color, *center;
+  GtkWidget *replace_color, *center, *falloff, *tip_spread;
 } dt_iop_glow_gui_data_t;
 
 typedef struct dt_iop_glow_global_data_t
@@ -80,6 +82,16 @@ typedef struct dt_iop_glow_global_data_t
 
 // how strong the star's center glow is at 100%, against its rays
 #define GLOW_CENTER_WEIGHT 12.f
+
+// how far a ray reaches, in e-folding lengths of the plain exponential ray:
+// the exponential ray of a bright light still shows that far out. The faded
+// ray ends there, and the tip spread widens the ray up to there.
+#define GLOW_RAY_REACH 5.f
+// how much a ray widens with distance at 100% tip spread: its width at the
+// tip is this share of its reach
+#define GLOW_TIP_WIDEN 0.06f
+// number of pieces a widening ray is built of, each wider than the last
+#define GLOW_TIP_PIECES 6
 
 const char *name()
 {
@@ -138,7 +150,7 @@ int legacy_params(dt_iop_module_t *self,
   } dt_iop_glow_params_v1_t;
 
   // v2 added the rays, v3 the highlight color, v4 the color replacement,
-  // v5 the star's center glow.
+  // v5 the star's center glow, v6 the shape of the star's rays.
   // Edits made before v3 keep the look they had: the glow takes its color
   // from the lights themselves.
   dt_iop_glow_params_t *n = calloc(1, sizeof(dt_iop_glow_params_t));
@@ -169,16 +181,22 @@ int legacy_params(dt_iop_module_t *self,
   {
     memcpy(n, old_params, offsetof(dt_iop_glow_params_t, center));
   }
+  else if(old_version == 5)
+  {
+    memcpy(n, old_params, offsetof(dt_iop_glow_params_t, falloff));
+  }
   else
   {
     free(n);
     return 1;
   }
   if(old_version < 4) n->replace_color = FALSE;
-  n->center = 0.0f;
+  if(old_version < 5) n->center = 0.0f;
+  n->falloff = 0.0f;
+  n->tip_spread = 0.0f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_glow_params_t);
-  *new_version = 5;
+  *new_version = 6;
   return 0;
 }
 
@@ -238,7 +256,9 @@ static int _glow_extent(const dt_iop_glow_data_t *d, const _glow_geometry_t *g)
     extent = 3.f * g->length + 3.f * g->sigma_perp;
   else if(d->style == DT_GLOW_STAR)
     // the center glow's widest gaussian has a sigma of one ray length
-    extent = (d->center > 0.f ? 4.25f : 3.f) * g->length + 3.f * g->sigma_perp;
+    extent = fmaxf(d->center > 0.f ? 4.25f : 3.f, d->falloff > 0.f ? GLOW_RAY_REACH : 0.f)
+             * g->length
+             + 3.f * (g->sigma_perp + d->tip_spread * GLOW_TIP_WIDEN * GLOW_RAY_REACH * g->length);
   else
     // the widest of the three gaussians, for halation the one of its red
     extent = 4.25f * 2.f * g->sigma_iso;
@@ -430,6 +450,196 @@ static void _blur_axis(float *const restrict buf,
   }
 }
 
+typedef struct _glow_ray_t
+{
+  float a, b;      // the exponential: weight b * a^j at distance j
+  float fade;      // share of the faded profile, the rest is exponential
+  float fade_len;  // length of the faded profile, where it reaches 0
+  float fade_norm; // 1 / sum of the faded profile's weights
+} _glow_ray_t;
+
+// weight of the ray at distance j from its light
+static inline float _glow_ray_weight(const _glow_ray_t *r, const int j)
+{
+  const float t = j / r->fade_len;
+  const float q = t < 1.f ? 1.f - t * t : 0.f;
+  return (1.f - r->fade) * r->b * powf(r->a, j) + r->fade * r->fade_norm * q;
+}
+
+// one trail towards +u along a row, but only the part of it between the
+// distances j0 (included) and j1 (excluded; j1 < 0 for no end). Both
+// profiles are summed in a fixed number of steps per pixel, however long
+// the ray: the exponential through its running sum e, the faded profile
+// (1 - (j / length)^2) through running sums of x, i x and i^2 x.
+static void _glow_ray_piece(const float *const restrict x,
+                            float *const restrict y,
+                            const int n,
+                            const _glow_ray_t *r,
+                            const int j0,
+                            const int j1,
+                            float *const restrict e,
+                            double *const restrict p)
+{
+  // e[u] = b x[u] + a e[u-1]
+  float acc[3] = { 0.f, 0.f, 0.f };
+  for(int u = 0; u < n; u++)
+    for(int k = 0; k < 3; k++)
+    {
+      acc[k] = r->b * x[4 * u + k] + r->a * acc[k];
+      e[3 * u + k] = acc[k];
+    }
+  // p[m][i][k]: sum over i' < i of i'^m x[i']
+  double *const p0 = p;
+  double *const p1 = p + (size_t)3 * (n + 1);
+  double *const p2 = p + (size_t)6 * (n + 1);
+  for(int k = 0; k < 3; k++) p0[k] = p1[k] = p2[k] = 0.0;
+  for(int i = 0; i < n; i++)
+    for(int k = 0; k < 3; k++)
+    {
+      const double v = x[4 * i + k];
+      p0[3 * (i + 1) + k] = p0[3 * i + k] + v;
+      p1[3 * (i + 1) + k] = p1[3 * i + k] + v * i;
+      p2[3 * (i + 1) + k] = p2[3 * i + k] + v * i * (double)i;
+    }
+
+  const float exp_w = 1.f - r->fade;
+  const float a_j0 = powf(r->a, j0);
+  const int m = j1 < 0 ? -1 : j1 - j0;
+  const float a_m = m < 0 ? 0.f : powf(r->a, m);
+  // the faded profile has nothing past its length
+  const int fade_end = (int)ceilf(r->fade_len);
+  const int f1 = j1 < 0 ? fade_end : MIN(j1, fade_end);
+  const double inv_len2 = 1.0 / ((double)r->fade_len * r->fade_len);
+
+  for(int u = 0; u < n; u++)
+  {
+    float out[3] = { 0.f, 0.f, 0.f };
+    // exponential part: e[u - j0] holds distances j0 and up, take away what
+    // lies at j1 and beyond
+    if(exp_w > 0.f && u - j0 >= 0)
+      for(int k = 0; k < 3; k++)
+      {
+        float v = e[3 * (u - j0) + k];
+        if(m >= 0 && u - j1 >= 0) v -= a_m * e[3 * (u - j1) + k];
+        out[k] += exp_w * a_j0 * v;
+      }
+    // faded part over the sources i = u - j for j in [j0, f1)
+    if(r->fade > 0.f && f1 > j0)
+    {
+      const int hi = u - j0;
+      const int lo = MAX(u - f1 + 1, 0);
+      if(hi >= lo)
+        for(int k = 0; k < 3; k++)
+        {
+          const double s0 = p0[3 * (hi + 1) + k] - p0[3 * lo + k];
+          const double s1 = p1[3 * (hi + 1) + k] - p1[3 * lo + k];
+          const double s2 = p2[3 * (hi + 1) + k] - p2[3 * lo + k];
+          // sum of (1 - ((u - i) / length)^2) x[i]
+          const double v = s0 - ((double)u * u * s0 - 2.0 * u * s1 + s2) * inv_len2;
+          out[k] += r->fade * r->fade_norm * (float)v;
+        }
+    }
+    for(int k = 0; k < 3; k++) y[4 * u + k] = out[k];
+  }
+}
+
+// the rays of a star with a chosen falloff and tip spread, in the rotated
+// buffer: rot holds the lights and gets the rays. A widening ray is the sum
+// of pieces along it, each blurred across a little wider than the last.
+static void _glow_shaped_rays(float *const restrict rot,
+                              const int rw,
+                              const int rh,
+                              const float length,
+                              const float sigma_perp,
+                              const gboolean two_sided,
+                              const float falloff,
+                              const float tip_spread)
+{
+  const size_t npix = (size_t)rw * rh;
+  float *const restrict piece = dt_alloc_align_float(4 * npix);
+  float *const restrict sum = dt_alloc_align_float(4 * npix);
+  if(!piece || !sum)
+  {
+    dt_free_align(piece);
+    dt_free_align(sum);
+    return;
+  }
+  memset(sum, 0, sizeof(float) * 4 * npix);
+
+  _glow_ray_t r;
+  r.a = expf(-1.f / fmaxf(length, 1e-3f));
+  r.b = 1.f - r.a;
+  r.fade = CLAMP(falloff, 0.f, 1.f);
+  r.fade_len = fmaxf(GLOW_RAY_REACH * length, 1.f);
+  double z = 0.0;
+  for(int j = 0; j < (int)ceilf(r.fade_len); j++)
+  {
+    const double t = j / (double)r.fade_len;
+    z += t < 1.0 ? 1.0 - t * t : 0.0;
+  }
+  r.fade_norm = (float)(1.0 / fmax(z, 1e-6));
+
+  // a streak counts its center twice: once for each side
+  const float center = _glow_ray_weight(&r, 0);
+  const float norm = two_sided ? 1.f / (2.f - center) : 1.f;
+
+  const float reach = GLOW_RAY_REACH * length;
+  const int pieces = tip_spread > 0.f ? GLOW_TIP_PIECES : 1;
+  for(int s = 0; s < pieces; s++)
+  {
+    const int j0 = (int)roundf(reach * s / pieces);
+    const int j1 = s == pieces - 1 ? -1 : (int)roundf(reach * (s + 1) / pieces);
+    if(j1 >= 0 && j1 <= j0) continue;
+    const float mid = reach * (s + 0.5f) / pieces;
+    const float sigma = sigma_perp + tip_spread * GLOW_TIP_WIDEN * mid;
+
+    DT_OMP_FOR()
+    for(int v = 0; v < rh; v++)
+    {
+      float *const restrict e = dt_alloc_align_float((size_t)3 * rw);
+      double *const restrict p = dt_alloc_aligned(sizeof(double) * 9 * (rw + 1));
+      float *const restrict rev = dt_alloc_align_float((size_t)4 * rw * 2);
+      if(!e || !p || !rev)
+      {
+        dt_free_align(e);
+        dt_free_align(p);
+        dt_free_align(rev);
+        continue;
+      }
+      const float *const restrict x = rot + (size_t)4 * v * rw;
+      float *const restrict y = piece + (size_t)4 * v * rw;
+      _glow_ray_piece(x, y, rw, &r, j0, j1, e, p);
+      if(two_sided)
+      {
+        // the other side: the same trail along the reversed row
+        float *const restrict xr = rev;
+        float *const restrict yr = rev + (size_t)4 * rw;
+        for(int u = 0; u < rw; u++)
+          for(int k = 0; k < 4; k++) xr[4 * u + k] = x[4 * (rw - 1 - u) + k];
+        _glow_ray_piece(xr, yr, rw, &r, j0, j1, e, p);
+        for(int u = 0; u < rw; u++)
+          for(int k = 0; k < 3; k++)
+          {
+            float val = y[4 * u + k] + yr[4 * (rw - 1 - u) + k];
+            if(j0 == 0) val -= center * x[4 * u + k];
+            y[4 * u + k] = val * norm;
+          }
+      }
+      dt_free_align(e);
+      dt_free_align(p);
+      dt_free_align(rev);
+    }
+
+    _blur_axis(piece, rw, rh, sigma, TRUE, FALSE);
+    DT_OMP_FOR_SIMD(aligned(sum, piece : 64))
+    for(size_t i = 0; i < 4 * npix; i++) sum[i] += piece[i];
+  }
+
+  memcpy(rot, sum, sizeof(float) * 4 * npix);
+  dt_free_align(piece);
+  dt_free_align(sum);
+}
+
 // streak and motion: rotate the work buffer so the direction runs along its
 // rows, smear the rows with an exponential (recursive, so the cost does not
 // depend on the length), blur the columns for the width, rotate back
@@ -439,7 +649,9 @@ static void _glow_line(float *const restrict work,
                        const float angle,
                        const float length,
                        const float sigma_perp,
-                       const gboolean two_sided)
+                       const gboolean two_sided,
+                       const float falloff,
+                       const float tip_spread)
 {
   const float c = cosf(angle);
   const float s = sinf(angle);
@@ -466,50 +678,55 @@ static void _glow_line(float *const restrict work,
       o[3] = 0.f;
     }
 
-  // forward pass: y[n] = (1-a) x[n] + a y[n-1], a trail towards +u whose
-  // weights sum to 1. The streak adds the backward pass and removes the
-  // doubly counted center, then renormalizes the 1 + a total.
-  const float a = expf(-1.f / fmaxf(length, 1e-3f));
-  const float b = 1.f - a;
-  DT_OMP_FOR()
-  for(int v = 0; v < rh; v++)
+  if(falloff > 0.f || tip_spread > 0.f)
+    _glow_shaped_rays(rot, rw, rh, length, sigma_perp, two_sided, falloff, tip_spread);
+  else
   {
-    float *const restrict row = rot + (size_t)4 * v * rw;
-    if(two_sided)
+    // forward pass: y[n] = (1-a) x[n] + a y[n-1], a trail towards +u whose
+    // weights sum to 1. The streak adds the backward pass and removes the
+    // doubly counted center, then renormalizes the 1 + a total.
+    const float a = expf(-1.f / fmaxf(length, 1e-3f));
+    const float b = 1.f - a;
+    DT_OMP_FOR()
+    for(int v = 0; v < rh; v++)
     {
-      float *const restrict back = dt_alloc_align_float((size_t)4 * rw);
-      if(!back) continue;
-      float acc[3] = { 0.f, 0.f, 0.f };
-      for(int u = rw - 1; u >= 0; u--)
-        for(int k = 0; k < 3; k++)
-        {
-          acc[k] = b * row[4 * u + k] + a * acc[k];
-          back[4 * u + k] = acc[k];
-        }
-      acc[0] = acc[1] = acc[2] = 0.f;
-      const float norm = 1.f / (1.f + a);
-      for(int u = 0; u < rw; u++)
-        for(int k = 0; k < 3; k++)
-        {
-          const float x = row[4 * u + k];
-          acc[k] = b * x + a * acc[k];
-          row[4 * u + k] = (acc[k] + back[4 * u + k] - b * x) * norm;
-        }
-      dt_free_align(back);
+      float *const restrict row = rot + (size_t)4 * v * rw;
+      if(two_sided)
+      {
+        float *const restrict back = dt_alloc_align_float((size_t)4 * rw);
+        if(!back) continue;
+        float acc[3] = { 0.f, 0.f, 0.f };
+        for(int u = rw - 1; u >= 0; u--)
+          for(int k = 0; k < 3; k++)
+          {
+            acc[k] = b * row[4 * u + k] + a * acc[k];
+            back[4 * u + k] = acc[k];
+          }
+        acc[0] = acc[1] = acc[2] = 0.f;
+        const float norm = 1.f / (1.f + a);
+        for(int u = 0; u < rw; u++)
+          for(int k = 0; k < 3; k++)
+          {
+            const float x = row[4 * u + k];
+            acc[k] = b * x + a * acc[k];
+            row[4 * u + k] = (acc[k] + back[4 * u + k] - b * x) * norm;
+          }
+        dt_free_align(back);
+      }
+      else
+      {
+        float acc[3] = { 0.f, 0.f, 0.f };
+        for(int u = 0; u < rw; u++)
+          for(int k = 0; k < 3; k++)
+          {
+            acc[k] = b * row[4 * u + k] + a * acc[k];
+            row[4 * u + k] = acc[k];
+          }
+      }
     }
-    else
-    {
-      float acc[3] = { 0.f, 0.f, 0.f };
-      for(int u = 0; u < rw; u++)
-        for(int k = 0; k < 3; k++)
-        {
-          acc[k] = b * row[4 * u + k] + a * acc[k];
-          row[4 * u + k] = acc[k];
-        }
-    }
-  }
 
-  _blur_axis(rot, rw, rh, sigma_perp, TRUE, FALSE);
+    _blur_axis(rot, rw, rh, sigma_perp, TRUE, FALSE);
+  }
 
   DT_OMP_FOR(collapse(2))
   for(int y = 0; y < wh; y++)
@@ -774,7 +991,8 @@ static void _glow_star(float *const restrict work,
   {
     memcpy(work, src, sizeof(float) * n);
     const float angle = (d->direction + 360.f * k / rays) * (M_PI_F / 180.f);
-    _glow_line(work, ww, wh, angle, g->length / f, g->sigma_perp / f, paired);
+    _glow_line(work, ww, wh, angle, g->length / f, g->sigma_perp / f, paired,
+               d->falloff, d->tip_spread);
     DT_OMP_FOR_SIMD(aligned(acc, work : 64))
     for(size_t i = 0; i < n; i++) acc[i] += ray_weight * work[i];
   }
@@ -806,7 +1024,7 @@ static void _glow_spread(float *const restrict work,
   const float f = (float)g->factor;
   if(d->style == DT_GLOW_STREAK || d->style == DT_GLOW_MOTION)
     _glow_line(work, ww, wh, d->direction * (M_PI_F / 180.f), g->length / f,
-               g->sigma_perp / f, d->style == DT_GLOW_STREAK);
+               g->sigma_perp / f, d->style == DT_GLOW_STREAK, 0.f, 0.f);
   else if(d->style == DT_GLOW_STAR)
     _glow_star(work, ww, wh, d, g);
   else
@@ -1043,6 +1261,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     gtk_widget_set_visible(g->direction, line);
     gtk_widget_set_visible(g->rays, p->style == DT_GLOW_STAR);
     gtk_widget_set_visible(g->center, p->style == DT_GLOW_STAR);
+    gtk_widget_set_visible(g->falloff, p->style == DT_GLOW_STAR);
+    gtk_widget_set_visible(g->tip_spread, p->style == DT_GLOW_STAR);
   }
 
   // the highlight color has nothing to act on once the color is replaced
@@ -1101,6 +1321,16 @@ void gui_init(dt_iop_module_t *self)
 
   g->rays = dt_bauhaus_slider_from_params(self, "rays");
 
+  g->falloff = dt_bauhaus_slider_from_params(self, "falloff");
+  dt_bauhaus_slider_set_factor(g->falloff, 100.f);
+  dt_bauhaus_slider_set_format(g->falloff, "%");
+  dt_bauhaus_slider_set_digits(g->falloff, 0);
+
+  g->tip_spread = dt_bauhaus_slider_from_params(self, "tip_spread");
+  dt_bauhaus_slider_set_factor(g->tip_spread, 100.f);
+  dt_bauhaus_slider_set_format(g->tip_spread, "%");
+  dt_bauhaus_slider_set_digits(g->tip_spread, 0);
+
   g->center = dt_bauhaus_slider_from_params(self, "center");
   dt_bauhaus_slider_set_factor(g->center, 100.f);
   dt_bauhaus_slider_set_format(g->center, "%");
@@ -1130,6 +1360,10 @@ void gui_init(dt_iop_module_t *self)
                                              "halation and bloom: how much light goes to the soft outer glow\n"
                                              "rather than the bright core; at 0% it all stays in the core"));
   gtk_widget_set_tooltip_text(g->rays, _("number of rays of the star"));
+  gtk_widget_set_tooltip_text(g->falloff, _("how the rays fade along their length.\n"
+                                            "0% fades fast from a bright base, 100% keeps the rays\n"
+                                            "even for most of their length, then fades them out"));
+  gtk_widget_set_tooltip_text(g->tip_spread, _("how much the rays widen and soften towards their tips"));
   gtk_widget_set_tooltip_text(g->center, _("soft glow around each light at the center of the star,\n"
                                            "growing with the size of the star. the rays stay crisp"));
 }
