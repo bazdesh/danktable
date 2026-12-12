@@ -191,6 +191,15 @@ typedef struct _glow_geometry_t
   int factor;       // downscale factor of the work buffer
 } _glow_geometry_t;
 
+// a sunstar is a small sparkle around each light, so its rays look right far
+// shorter than a streak. For the star the slider is squared and scaled down:
+// small stars get most of its travel, and 100% gives rays as long as a streak
+// at 25%, which already cross the whole frame.
+static float _glow_spread_of(const dt_iop_glow_data_t *d)
+{
+  return d->style == DT_GLOW_STAR ? 0.25f * d->spread * d->spread : d->spread;
+}
+
 static _glow_geometry_t _glow_geometry(const dt_iop_glow_data_t *d,
                                        const dt_dev_pixelpipe_iop_t *piece,
                                        const float scale)
@@ -201,9 +210,10 @@ static _glow_geometry_t _glow_geometry(const dt_iop_glow_data_t *d,
   const float full_h = fmaxf((float)piece->buf_in.height * scale, 1.f);
   _glow_geometry_t g;
   g.diag = sqrtf(full_w * full_w + full_h * full_h);
-  g.length = 0.5f * d->spread * g.diag;
+  const float spread = _glow_spread_of(d);
+  g.length = 0.5f * spread * g.diag;
   g.sigma_perp = (0.001f + 0.02f * d->softness) * g.diag;
-  g.sigma_iso = (d->style == DT_GLOW_HALATION ? 0.05f : 0.15f) * d->spread * g.diag;
+  g.sigma_iso = (d->style == DT_GLOW_HALATION ? 0.05f : 0.15f) * spread * g.diag;
   g.factor = MAX(1, (int)ceilf(fmaxf(full_w, full_h) / GLOW_WORK_SIZE));
   return g;
 }
@@ -757,7 +767,7 @@ static void _glow_spread(float *const restrict work,
 // bright areas explode. The constants put the default look at amount 100%.
 static float _glow_gain(const dt_iop_glow_data_t *d)
 {
-  const float spread = sqrtf(d->spread / GLOW_SPREAD_REF);
+  const float spread = sqrtf(_glow_spread_of(d) / GLOW_SPREAD_REF);
   switch(d->style)
   {
     case DT_GLOW_STREAK:
