@@ -320,3 +320,35 @@
 {
     background-image: url('../pixmaps/plugins/darkroom/zonesystem.svg');
 }
+
+/* modules added in this fork, and spektrafilm */
+
+#iop-panel-icon-filmhighlights
+{
+    background-image: url('../pixmaps/plugins/darkroom/filmhighlights.svg');
+}
+
+#iop-panel-icon-filminversion
+{
+    background-image: url('../pixmaps/plugins/darkroom/filminversion.svg');
+}
+
+#iop-panel-icon-finalize
+{
+    background-image: url('../pixmaps/plugins/darkroom/finalize.svg');
+}
+
+#iop-panel-icon-glow
+{
+    background-image: url('../pixmaps/plugins/darkroom/glow.svg');
+}
+
+#iop-panel-icon-spektrafilm
+{
+    background-image: url('../pixmaps/plugins/darkroom/spektrafilm.svg');
+}
+
+#iop-panel-icon-upscale
+{
+    background-image: url('../pixmaps/plugins/darkroom/upscale.svg');
+}
