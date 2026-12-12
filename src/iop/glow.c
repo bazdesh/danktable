@@ -538,15 +538,31 @@ static void _gaussian(const float *const restrict in,
   _blur_axis(out, w, h, sigma, TRUE, smooth);
 }
 
+// how much of a round glow's light goes to its soft outer parts rather than
+// its bright core: each of the three gaussians, from tight to wide, gets this
+// much of the one before it. At softness 30% about half the light stays in
+// the core; at 0% all of it does.
+static float _glow_tail_of(const float softness)
+{
+  return 2.1f * softness;
+}
+
 // halation: light scattered back through the film base reaches the red
-// layer most, so red spreads widest and strongest. Bloom: a mix of three
-// gaussians, a tight core with a long tail.
+// layer most, so red spreads widest and strongest. Bloom: three gaussians,
+// a tight core, a middle and a long tail; halation mixes its red, green and
+// blue spreads the same way.
 static void _glow_iso(float *const restrict work,
                       const int ww,
                       const int wh,
                       const float sigma,
-                      const dt_iop_glow_style_t style)
+                      const dt_iop_glow_style_t style,
+                      const float tail)
 {
+  static const float spread[3] = { 0.25f, 0.75f, 2.f };
+  const float t = fmaxf(tail, 0.f);
+  const float sum = 1.f + t + t * t;
+  const float mix[3] = { 1.f / sum, t / sum, t * t / sum };
+
   const size_t npix = (size_t)ww * wh;
   float *const restrict src = dt_alloc_align_float(4 * npix);
   float *const restrict tmp = dt_alloc_align_float(4 * npix);
@@ -564,21 +580,23 @@ static void _glow_iso(float *const restrict work,
     static const float scale[3] = { 1.f, 0.6f, 0.35f };
     static const float weight[3] = { 1.f, 0.45f, 0.1f };
     for(int ch = 0; ch < 3; ch++)
-    {
-      _gaussian(src, tmp, ww, wh, sigma * scale[ch], TRUE);
-      DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
-      for(size_t k = 0; k < npix; k++) work[4 * k + ch] = weight[ch] * tmp[4 * k + ch];
-    }
+      for(int n = 0; n < 3; n++)
+      {
+        if(mix[n] <= 0.f) continue;
+        _gaussian(src, tmp, ww, wh, sigma * scale[ch] * spread[n], TRUE);
+        const float w = weight[ch] * mix[n];
+        DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
+        for(size_t k = 0; k < npix; k++) work[4 * k + ch] += w * tmp[4 * k + ch];
+      }
   }
   else
   {
-    static const float scale[3] = { 0.25f, 0.75f, 2.f };
-    static const float weight[3] = { 0.5f, 0.3f, 0.2f };
     for(int n = 0; n < 3; n++)
     {
-      _gaussian(src, tmp, ww, wh, sigma * scale[n], TRUE);
+      if(mix[n] <= 0.f) continue;
+      _gaussian(src, tmp, ww, wh, sigma * spread[n], TRUE);
       DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
-      for(size_t k = 0; k < 4 * npix; k++) work[k] += weight[n] * tmp[k];
+      for(size_t k = 0; k < 4 * npix; k++) work[k] += mix[n] * tmp[k];
     }
   }
 
@@ -766,7 +784,10 @@ static void _glow_star(float *const restrict work,
   {
     memcpy(work, src, sizeof(float) * n);
     // sized by the rays, its soft tail reaching about one ray length
-    _glow_iso(work, ww, wh, 0.5f * g->length / f, DT_GLOW_BLOOM);
+    // softness sets the width of the rays here, so the center glow keeps the
+    // mix bloom has at its default softness
+    _glow_iso(work, ww, wh, 0.5f * g->length / f, DT_GLOW_BLOOM,
+              _glow_tail_of(GLOW_SOFTNESS_REF));
     const float center = GLOW_CENTER_WEIGHT * d->center;
     DT_OMP_FOR_SIMD(aligned(acc, work : 64))
     for(size_t i = 0; i < n; i++) acc[i] += center * work[i];
@@ -790,7 +811,7 @@ static void _glow_spread(float *const restrict work,
   else if(d->style == DT_GLOW_STAR)
     _glow_star(work, ww, wh, d, g);
   else
-    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style);
+    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style, _glow_tail_of(d->softness));
 }
 
 // multiplier applied to the spread light. The kernels conserve energy, so a
@@ -1021,7 +1042,6 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     const gboolean line = p->style == DT_GLOW_STREAK || p->style == DT_GLOW_MOTION
                           || p->style == DT_GLOW_STAR;
     gtk_widget_set_visible(g->direction, line);
-    gtk_widget_set_visible(g->softness, line);
     gtk_widget_set_visible(g->rays, p->style == DT_GLOW_STAR);
     gtk_widget_set_visible(g->center, p->style == DT_GLOW_STAR);
   }
@@ -1107,7 +1127,9 @@ void gui_init(dt_iop_module_t *self)
                                                   "of the light, as the coatings of an anamorphic lens do.\n"
                                                   "at 0% warmth the glow is neutral white"));
   gtk_widget_set_tooltip_text(g->direction, _("angle of the streaks, trails or star, counterclockwise from horizontal"));
-  gtk_widget_set_tooltip_text(g->softness, _("width of the streaks, trails or rays"));
+  gtk_widget_set_tooltip_text(g->softness, _("streaks, trails and star: width of the rays.\n"
+                                             "halation and bloom: how much light goes to the soft outer glow\n"
+                                             "rather than the bright core; at 0% it all stays in the core"));
   gtk_widget_set_tooltip_text(g->rays, _("number of rays of the star"));
   gtk_widget_set_tooltip_text(g->center, _("soft glow around each light at the center of the star,\n"
                                            "growing with the size of the star. the rays stay crisp"));
