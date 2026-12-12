@@ -28,7 +28,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(4, dt_iop_glow_params_t)
+DT_MODULE_INTROSPECTION(5, dt_iop_glow_params_t)
 
 typedef enum dt_iop_glow_style_t
 {
@@ -51,6 +51,7 @@ typedef struct dt_iop_glow_params_t
   int rays;        // $MIN: 2 $MAX: 24 $DEFAULT: 6 $DESCRIPTION: "rays"
   float color;     // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.7 $DESCRIPTION: "highlight color"
   gboolean replace_color; // $DEFAULT: FALSE $DESCRIPTION: "warmth replaces light color"
+  float center;    // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "center glow"
 } dt_iop_glow_params_t;
 
 typedef dt_iop_glow_params_t dt_iop_glow_data_t;
@@ -58,7 +59,7 @@ typedef dt_iop_glow_params_t dt_iop_glow_data_t;
 typedef struct dt_iop_glow_gui_data_t
 {
   GtkWidget *style, *amount, *threshold, *spread, *warmth, *direction, *softness, *rays, *color;
-  GtkWidget *replace_color;
+  GtkWidget *replace_color, *center;
 } dt_iop_glow_gui_data_t;
 
 typedef struct dt_iop_glow_global_data_t
@@ -76,6 +77,9 @@ typedef struct dt_iop_glow_global_data_t
 // independent of its size (see _glow_gain())
 #define GLOW_SPREAD_REF 0.25f
 #define GLOW_SOFTNESS_REF 0.3f
+
+// how strong the star's center glow is at 100%, against its rays
+#define GLOW_CENTER_WEIGHT 12.f
 
 const char *name()
 {
@@ -133,7 +137,8 @@ int legacy_params(dt_iop_module_t *self,
     float softness;
   } dt_iop_glow_params_v1_t;
 
-  // v2 added the rays, v3 the highlight color, v4 the color replacement.
+  // v2 added the rays, v3 the highlight color, v4 the color replacement,
+  // v5 the star's center glow.
   // Edits made before v3 keep the look they had: the glow takes its color
   // from the lights themselves.
   dt_iop_glow_params_t *n = calloc(1, sizeof(dt_iop_glow_params_t));
@@ -160,15 +165,20 @@ int legacy_params(dt_iop_module_t *self,
   {
     memcpy(n, old_params, offsetof(dt_iop_glow_params_t, replace_color));
   }
+  else if(old_version == 4)
+  {
+    memcpy(n, old_params, offsetof(dt_iop_glow_params_t, center));
+  }
   else
   {
     free(n);
     return 1;
   }
-  n->replace_color = FALSE;
+  if(old_version < 4) n->replace_color = FALSE;
+  n->center = 0.0f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_glow_params_t);
-  *new_version = 4;
+  *new_version = 5;
   return 0;
 }
 
@@ -367,14 +377,19 @@ static inline void _bilinear_zero(const float *const restrict buf,
 
 // three box blurs along one axis approximate a gaussian of sigma. Used
 // instead of dt_gaussian, whose recursive filter has tails heavy enough at
-// these radii to give a round light a diamond-shaped halo.
+// these radii to give a round light a diamond-shaped halo. Three boxes end
+// sharply at about 3 sigma, which a strong glow shows as a square edge;
+// "smooth" takes six narrower boxes, reaching past 4 sigma.
 static void _blur_axis(float *const restrict buf,
                        const int w,
                        const int h,
                        const float sigma,
-                       const gboolean vertical)
+                       const gboolean vertical,
+                       const gboolean smooth)
 {
-  const int radius = (int)floorf(0.5f * sqrtf(4.f * sigma * sigma + 1.f) - 0.5f);
+  const int passes = smooth ? 6 : 3;
+  const float k = smooth ? 2.f : 4.f;
+  const int radius = (int)floorf(0.5f * sqrtf(k * sigma * sigma + 1.f) - 0.5f);
   if(radius < 1) return;
   const float norm = 1.f / (2 * radius + 1);
   const int lines = vertical ? w : h;
@@ -387,7 +402,7 @@ static void _blur_axis(float *const restrict buf,
     float *const restrict line = dt_alloc_align_float((size_t)4 * n);
     if(!line) continue;
     float *const restrict base = buf + (vertical ? (size_t)4 * l : (size_t)4 * l * w);
-    for(int pass = 0; pass < 3; pass++)
+    for(int pass = 0; pass < passes; pass++)
     {
       for(int t = 0; t < n; t++)
         for(int c = 0; c < 3; c++) line[4 * t + c] = base[t * step + c];
@@ -491,7 +506,7 @@ static void _glow_line(float *const restrict work,
     }
   }
 
-  _blur_axis(rot, rw, rh, sigma_perp, TRUE);
+  _blur_axis(rot, rw, rh, sigma_perp, TRUE, FALSE);
 
   DT_OMP_FOR(collapse(2))
   for(int y = 0; y < wh; y++)
@@ -511,11 +526,12 @@ static void _gaussian(const float *const restrict in,
                       float *const restrict out,
                       const int w,
                       const int h,
-                      const float sigma)
+                      const float sigma,
+                      const gboolean smooth)
 {
   memcpy(out, in, sizeof(float) * 4 * w * h);
-  _blur_axis(out, w, h, sigma, FALSE);
-  _blur_axis(out, w, h, sigma, TRUE);
+  _blur_axis(out, w, h, sigma, FALSE, smooth);
+  _blur_axis(out, w, h, sigma, TRUE, smooth);
 }
 
 // halation: light scattered back through the film base reaches the red
@@ -525,7 +541,8 @@ static void _glow_iso(float *const restrict work,
                       const int ww,
                       const int wh,
                       const float sigma,
-                      const dt_iop_glow_style_t style)
+                      const dt_iop_glow_style_t style,
+                      const gboolean smooth)
 {
   const size_t npix = (size_t)ww * wh;
   float *const restrict src = dt_alloc_align_float(4 * npix);
@@ -545,7 +562,7 @@ static void _glow_iso(float *const restrict work,
     static const float weight[3] = { 1.f, 0.45f, 0.1f };
     for(int ch = 0; ch < 3; ch++)
     {
-      _gaussian(src, tmp, ww, wh, sigma * scale[ch]);
+      _gaussian(src, tmp, ww, wh, sigma * scale[ch], smooth);
       DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
       for(size_t k = 0; k < npix; k++) work[4 * k + ch] = weight[ch] * tmp[4 * k + ch];
     }
@@ -556,7 +573,7 @@ static void _glow_iso(float *const restrict work,
     static const float weight[3] = { 0.5f, 0.3f, 0.2f };
     for(int n = 0; n < 3; n++)
     {
-      _gaussian(src, tmp, ww, wh, sigma * scale[n]);
+      _gaussian(src, tmp, ww, wh, sigma * scale[n], smooth);
       DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
       for(size_t k = 0; k < 4 * npix; k++) work[k] += weight[n] * tmp[k];
     }
@@ -655,8 +672,8 @@ static void _glow_recolor(float *const restrict work,
     tmp[4 * k + 3] = wgt[4 * k + 3] = 0.f;
   }
   const float sigma = fmaxf(2.f, 0.02f * g->diag / (float)g->factor);
-  _gaussian(tmp, col, ww, wh, sigma);
-  _gaussian(wgt, tmp, ww, wh, sigma);  // tmp now holds the blurred evidence
+  _gaussian(tmp, col, ww, wh, sigma, FALSE);
+  _gaussian(wgt, tmp, ww, wh, sigma, FALSE);  // tmp now holds the blurred evidence
 
   const float amount = d->color;
   DT_OMP_FOR()
@@ -704,7 +721,9 @@ static void _glow_neutralize(float *const restrict work,
 // star: the rays of a sunstar are lines through each light, so the star is
 // the sum of several streaks turned evenly around the full circle. An even
 // number of rays pairs up into two-sided streaks; an odd number takes one
-// one-sided trail per ray.
+// one-sided trail per ray. The center glow is a bloom made from the same
+// lights, added to the rays, so the rays stay crisp: a second module
+// instance would bloom the rays of the first one as well.
 static void _glow_star(float *const restrict work,
                        const int ww,
                        const int wh,
@@ -740,6 +759,16 @@ static void _glow_star(float *const restrict work,
     for(size_t i = 0; i < n; i++) acc[i] += ray_weight * work[i];
   }
 
+  if(d->center > 0.f)
+  {
+    memcpy(work, src, sizeof(float) * n);
+    // sized by the rays, its soft tail reaching about one ray length
+    _glow_iso(work, ww, wh, 0.5f * g->length / f, DT_GLOW_BLOOM, TRUE);
+    const float center = GLOW_CENTER_WEIGHT * d->center;
+    DT_OMP_FOR_SIMD(aligned(acc, work : 64))
+    for(size_t i = 0; i < n; i++) acc[i] += center * work[i];
+  }
+
   memcpy(work, acc, sizeof(float) * n);
   dt_free_align(src);
   dt_free_align(acc);
@@ -758,7 +787,7 @@ static void _glow_spread(float *const restrict work,
   else if(d->style == DT_GLOW_STAR)
     _glow_star(work, ww, wh, d, g);
   else
-    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style);
+    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style, FALSE);
 }
 
 // multiplier applied to the spread light. The kernels conserve energy, so a
@@ -991,6 +1020,7 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     gtk_widget_set_visible(g->direction, line);
     gtk_widget_set_visible(g->softness, line);
     gtk_widget_set_visible(g->rays, p->style == DT_GLOW_STAR);
+    gtk_widget_set_visible(g->center, p->style == DT_GLOW_STAR);
   }
 
   // the highlight color has nothing to act on once the color is replaced
@@ -1049,6 +1079,11 @@ void gui_init(dt_iop_module_t *self)
 
   g->rays = dt_bauhaus_slider_from_params(self, "rays");
 
+  g->center = dt_bauhaus_slider_from_params(self, "center");
+  dt_bauhaus_slider_set_factor(g->center, 100.f);
+  dt_bauhaus_slider_set_format(g->center, "%");
+  dt_bauhaus_slider_set_digits(g->center, 0);
+
   gtk_widget_set_tooltip_text(g->style, _("shape of the glow:\n"
                                           "streak: rays through each light in both directions\n"
                                           "motion: trails leaving each light in one direction\n"
@@ -1071,6 +1106,8 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->direction, _("angle of the streaks, trails or star, counterclockwise from horizontal"));
   gtk_widget_set_tooltip_text(g->softness, _("width of the streaks, trails or rays"));
   gtk_widget_set_tooltip_text(g->rays, _("number of rays of the star"));
+  gtk_widget_set_tooltip_text(g->center, _("soft glow around each light at the center of the star,\n"
+                                           "growing with the size of the star. the rays stay crisp"));
 }
 
 // clang-format off
