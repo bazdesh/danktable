@@ -1702,6 +1702,13 @@ void sf_sim_params_defaults(sf_sim_params_t *p)
   p->grain_uniformity_scale = -1.0;
   p->grain_particle_scale = -1.0;
   p->grain_density_min_scale = -1.0;
+  for(int c = 0; c < 3; c++)
+  {
+    p->grain_rms_abs[c] = p->langmuir_donor_k[c] = p->langmuir_receiver_k[c] = -1.0;
+    for(int r = 0; r < 3; r++) p->coupler_gamma_abs[c][r] = -1.0;
+    p->grain_density_min_abs[c] = p->grain_uniformity_abs[c] = -1.0;
+  }
+  p->grain_particle_abs[0] = p->grain_particle_abs[1] = -1.0;
   p->coupler_diffusion_um = -1.0;
   p->coupler_tail_um = -1.0;
   p->coupler_tail_weight = -1.0;
@@ -4024,11 +4031,26 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        particles get bigger and fewer, and the fluctuation grows accordingly at
        every density. Uniformity is clamped below 1 because at 1 the Selwyn term
        in the variance collapses. */
-    if(p->grain_rms_scale >= 0.0)
-      for(int c = 0; c < 3; c++) s->grain_rms[c] *= p->grain_rms_scale;
-    if(p->grain_uniformity_scale >= 0.0)
-      for(int c = 0; c < 3; c++)
+    /* a B&W stock is one layer: its first value is the one used, and it has to
+       be in every channel here, because the layers are built below, before the
+       single-layer collapse further down, and the achromatic draw reads the
+       middle channel's layers */
+    for(int c = 0; c < 3; c++)
+    {
+      const double rms_abs = p->grain_rms_abs[s->film_bw ? 0 : c];
+      if(rms_abs >= 0.0)
+        s->grain_rms[c] = rms_abs;
+      else if(p->grain_rms_scale >= 0.0)
+        s->grain_rms[c] *= p->grain_rms_scale;
+    }
+    for(int c = 0; c < 3; c++)
+    {
+      const double unif_abs = p->grain_uniformity_abs[s->film_bw ? 0 : c];
+      if(unif_abs >= 0.0)
+        s->grain_uniformity[c] = fmin(unif_abs, 0.999);
+      else if(p->grain_uniformity_scale >= 0.0)
         s->grain_uniformity[c] = fmin(s->grain_uniformity[c] * p->grain_uniformity_scale, 0.999);
+    }
     /* A scale and not an absolute value, for the same reason rms and uniformity
        are: the pack's floors are per channel -- kodak_vision3_500t is
        0.12/0.10/0.35 -- and one number replacing all three would flatten a
@@ -4037,8 +4059,14 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        so it lands on the film's own value; sf_pack_film_grain() leaves
        p->grain_density_min alone for a stock it does not characterise, and the
        scale then multiplies the caller's fallback instead. */
-    if(p->grain_density_min_scale >= 0.0)
-      for(int c = 0; c < 3; c++) p->grain_density_min[c] *= p->grain_density_min_scale;
+    for(int c = 0; c < 3; c++)
+    {
+      const double dmin_abs = p->grain_density_min_abs[s->film_bw ? 0 : c];
+      if(dmin_abs >= 0.0)
+        p->grain_density_min[c] = dmin_abs;
+      else if(p->grain_density_min_scale >= 0.0)
+        p->grain_density_min[c] *= p->grain_density_min_scale;
+    }
     /* Sub-layer 0 is the coarsest and stays the reference at 1.0: this control
        moves the FINER sub-layers relative to it, so it starts at i == 1.
        Scaling the whole array instead is an exact no-op -- _sf_build_grain_layers
@@ -4048,7 +4076,18 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        only value that did anything was exactly 0, where the 1e-9 floors on peak
        and particle_area take over and npart explodes, i.e. grain disappears. */
     if(p->grain_particle_scale >= 0.0)
-      for(int i = 1; i < n_scale; i++) particle_scale[i] *= p->grain_particle_scale;
+      for(int i = 1; i < n_scale; i++)
+        if(i > 2 || p->grain_particle_abs[i - 1] < 0.0) particle_scale[i] *= p->grain_particle_scale;
+    /* absolute entries for sub-layers 1 and 2. A pack listing fewer is
+       extended so the value is not dropped; entries it did not list keep the
+       [1.0, 0.5, 0.25] seed above. Floored above 0, where the particle count
+       explodes and grain vanishes (see above) */
+    for(int i = 1; i <= 2; i++)
+      if(p->grain_particle_abs[i - 1] >= 0.0)
+      {
+        particle_scale[i] = fmax(p->grain_particle_abs[i - 1], 1e-3);
+        n_scale = MAX(n_scale, i + 1);
+      }
     _sf_build_grain_layers(s, film, p->grain_density_min, s->grain_uniformity,
                            s->grain_rms, particle_scale, n_scale);
   }
@@ -4093,22 +4132,23 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
   s->couplers_active = p->couplers_active;
   {
     double M[3][3] = { { 0 } };
+    /* the pack's matrix, then the caller's absolute entries over it */
+    double G[3][3] = { { p->gamma_samelayer[0], p->gamma_inter_r_gb[0], p->gamma_inter_r_gb[1] },
+                       { p->gamma_inter_g_rb[0], p->gamma_samelayer[1], p->gamma_inter_g_rb[1] },
+                       { p->gamma_inter_b_rg[0], p->gamma_inter_b_rg[1], p->gamma_samelayer[2] } };
+    for(int i = 0; i < 3; i++)
+      for(int j = 0; j < 3; j++)
+        if(p->coupler_gamma_abs[i][j] >= 0.0) G[i][j] = p->coupler_gamma_abs[i][j];
     if(s->film_bw)
     {
-      const double self_bw = p->gamma_samelayer[0] * p->inhibition_samelayer;
+      const double self_bw = G[0][0] * p->inhibition_samelayer;
       M[0][0] = M[1][1] = M[2][2] = self_bw;
     }
     else
     {
-    M[0][0] = p->gamma_samelayer[0] * p->inhibition_samelayer;
-    M[1][1] = p->gamma_samelayer[1] * p->inhibition_samelayer;
-    M[2][2] = p->gamma_samelayer[2] * p->inhibition_samelayer;
-    M[0][1] = p->gamma_inter_r_gb[0] * p->inhibition_interlayer;
-    M[0][2] = p->gamma_inter_r_gb[1] * p->inhibition_interlayer;
-    M[1][0] = p->gamma_inter_g_rb[0] * p->inhibition_interlayer;
-    M[1][2] = p->gamma_inter_g_rb[1] * p->inhibition_interlayer;
-    M[2][0] = p->gamma_inter_b_rg[0] * p->inhibition_interlayer;
-    M[2][1] = p->gamma_inter_b_rg[1] * p->inhibition_interlayer;
+      for(int i = 0; i < 3; i++)
+        for(int j = 0; j < 3; j++)
+          M[i][j] = G[i][j] * (i == j ? p->inhibition_samelayer : p->inhibition_interlayer);
     }
     for(int i = 0; i < 3; i++)
       for(int j = 0; j < 3; j++) s->couplers_M[i][j] = M[i][j] * p->couplers_amount;
@@ -4145,7 +4185,18 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       s->coupler_tail_w = 0.0;
     }
     double lm_donor[3] = { NAN, NAN, NAN }, lm_recv[3] = { NAN, NAN, NAN };
-    if(sf_pack_film_langmuir(pack, film->stock, lm_donor, lm_recv))
+    sf_pack_film_langmuir(pack, film->stock, lm_donor, lm_recv);
+    /* caller overrides per channel, on top of (or in place of) the pack's;
+       a B&W stock is one layer and uses the first channel, as the reference's
+       match_channels() does */
+    for(int c = 0; c < 3; c++)
+    {
+      const int cc = s->film_bw ? 0 : c;
+      if(p->langmuir_donor_k[cc] >= 0.0) lm_donor[c] = p->langmuir_donor_k[cc];
+      else if(s->film_bw) lm_donor[c] = lm_donor[0];
+      if(p->langmuir_receiver_k[cc] >= 0.0) lm_recv[c] = p->langmuir_receiver_k[cc];
+      else if(s->film_bw) lm_recv[c] = lm_recv[0];
+    }
     {
       /* a factor that did not parse (absent, null, wrong length) is NaN; the
          side it belongs to then stays on the linear model */
@@ -4161,7 +4212,8 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
           double cref = 0.0;
           for(int k = 0; k < 3; k++) cref += s->couplers_donor_Dref[k] * M[k][m];
           s->couplers_recv_cref[m] = cref;
-          const double Kr = lm_recv[m] * 2.0 * cref;
+          const double Kr = lm_recv[m] >= SF_LANGMUIR_LINEAR_K ? 0.0
+                                                                : lm_recv[m] * 2.0 * cref;
           /* Kr is derived from the coupler matrix, so a layer that receives no
              inhibitor at all -- an all-zero matrix column -- gets Kr == 0 and
              c_ref == 0. The saturation term c*(Kr + c_ref)/(Kr + c) is then
@@ -4178,7 +4230,9 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       {
         s->couplers_donor_lm = 1;
         for(int c = 0; c < 3; c++)
-          s->couplers_donor_K[c] = lm_donor[c] * s->film_dmax[c];
+          s->couplers_donor_K[c] = lm_donor[c] >= SF_LANGMUIR_LINEAR_K
+                                       ? 1.0e30 /* linear: (K+D)/(K+x) -> 1 */
+                                       : fmax(lm_donor[c], 1e-3) * s->film_dmax[c];
       }
     }
   }
@@ -5218,6 +5272,12 @@ void sf_sim_gpu_free(sf_sim_gpu_t *g)
 }
 
 int sf_sim_film_bw(const sf_sim_t *sim) { return sim ? sim->film_bw : 0; }
+int sf_sim_film_positive(const sf_sim_t *sim) { return sim ? sim->film_positive : 0; }
+void sf_sim_le_grid(const sf_sim_t *sim, float *le0, float *le_step)
+{
+  *le0 = sim ? (float)sim->le0 : 0.0f;
+  *le_step = sim ? (float)sim->le_step : 1.0f;
+}
 
 void sf_sim_coupler_diffusion(const sf_sim_t *sim,
                               double *size_um,
@@ -5461,6 +5521,42 @@ float sf_grain_curve_pos(const sf_grain_layers_t *layers,
                          int channel_idx)
 {
   return _sf_grain_curve_inverse(&layers->layer_curve_total[0][channel_idx], SF_NLE, 3, density);
+}
+
+/* the variance of sf_grain_raw_sample_sl()'s draw at the same position,
+   before the dye-cloud blur */
+float sf_grain_var_sl(const sf_grain_layers_t *layers,
+                      float pos,
+                      int channel_idx,
+                      int sl,
+                      float unif_c,
+                      float npart_scale)
+{
+  const int nle = SF_NLE;
+  const int lstride = SF_GRAIN_MAX_SUBLAYERS * 3;
+  const float raw = _sf_grain_curve_sample(&layers->layer_curve[0][sl][channel_idx], nle,
+                                           lstride, pos);
+  const float d_abs = raw + (float)layers->layer_dmin[sl][channel_idx];
+  return grain_layer_variance(d_abs, (float)layers->layer_dmax[sl][channel_idx],
+                              (float)layers->layer_npart[sl][channel_idx] * npart_scale, unif_c);
+}
+
+/* sf_grain_raw_sample_sl() with the color channels' seeds coupled, see
+   grain_coupled_channel(); coupling 0 is sf_grain_raw_sample_sl() exactly */
+float sf_grain_raw_sample_sl_coupled(const sf_grain_layers_t *layers,
+                                     float pos,
+                                     int channel_idx,
+                                     int seed_ch,
+                                     int sl,
+                                     uint32_t xi,
+                                     uint32_t yi,
+                                     float unif_c,
+                                     float npart_scale,
+                                     uint32_t salt,
+                                     float coupling)
+{
+  const int sc = (int)grain_coupled_channel(xi, yi, (uint32_t)seed_ch, (uint32_t)sl, salt, coupling);
+  return sf_grain_raw_sample_sl(layers, pos, channel_idx, sc, sl, xi, yi, unif_c, npart_scale, salt);
 }
 
 float sf_grain_raw_sample_sl(const sf_grain_layers_t *layers,
