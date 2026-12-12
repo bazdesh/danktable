@@ -239,10 +239,9 @@ static int _glow_extent(const dt_iop_glow_data_t *d, const _glow_geometry_t *g)
   else if(d->style == DT_GLOW_STAR)
     // the center glow's widest gaussian has a sigma of one ray length
     extent = (d->center > 0.f ? 4.25f : 3.f) * g->length + 3.f * g->sigma_perp;
-  else if(d->style == DT_GLOW_BLOOM)
-    extent = 4.25f * 2.f * g->sigma_iso; // the widest of the three bloom gaussians
   else
-    extent = 4.25f * g->sigma_iso;
+    // the widest of the three gaussians, for halation the one of its red
+    extent = 4.25f * 2.f * g->sigma_iso;
   return (int)ceilf(extent);
 }
 
