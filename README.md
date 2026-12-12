@@ -4,9 +4,9 @@
 - style list: interactive search off (upstream PR #23160)
 - spektrafilm: major additions, see below
 #### new modules
-- **film inversion** - original idea/module from [dtrtusers fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), heavily modified - started with me wanting all the internal settings to have a slider, ended up adding many features on top - print/paper contrast/densities, midtone gamma, individual layer curves, subtractive saturation with skin protection, color timing per channel, channel crosstalk with some faux presets (frontier, some paper stocks, etc.); newly supports positive films too, which means that this can be used as a full-fledged tone mapper (output is display-ref)
+-  ~film inversion~ **film lab** - original idea/module from [dtrtusers fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), heavily modified - started with me wanting all the internal settings to have adjustable sliders, ended up adding many features on top, mainly inspired by negpy - print/paper contrast/densities, midtone gamma, individual layer curves, subtractive saturation with skin protection, color timing per channel, channel crosstalk with some faux presets (frontier, some paper stocks, etc.); new - supports positive films too, which means that this can be used as a full-fledged tone mapper (output is display-ref)
 - **glow** - taken from [the same fork](https://github.com/dtrtuser/darktable/tree/filminversion-clean), modified with a "star" style with a rays count (sun stars galore) and a highlight colour setting (allows for faux anamorphic blue flares)
-- **film highlights** - blown lights keep the colour of their surroundings; with feathering, saturation and highlight compression, should be placed right after exposure
+- **film highlights** - blown lights keep the colour of their surroundings; with feathering, saturation and highlight compression, allows you to pull blown highlights back and recolor them
 - **upscale** - rudimentary upscaler, 1.5/2/3/4x - I use it before spektrafilm, but you do you
 - **finalize** - a simple way to get wysiwyg output sharpening on a downscaled image, resolution calculated with a simple white frame thats included in the module
 
@@ -21,7 +21,7 @@ now it also comes with new features/sliders - *luma grain and sparkle* (allows y
 
 
 
-### film inversion 
+### film lab 
 
 the basic workflow is similar to the original module: it measures the frame automatically when you enable it or reset it, so on a real negative, with the module in its default place (before the input color profile), the result should look good out of the box, quite comparable to NegPy in my opinion.
 
