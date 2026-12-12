@@ -231,14 +231,18 @@ static _glow_geometry_t _glow_geometry(const dt_iop_glow_data_t *d,
 static int _glow_extent(const dt_iop_glow_data_t *d, const _glow_geometry_t *g)
 {
   // distance from a source beyond which its glow is negligible: 3 e-folding
-  // lengths leave 5% of a streak, 3 sigmas leave 1% of a gaussian
+  // lengths leave 5% of a streak. Round glows use the smooth blur, which
+  // ends at about 4.25 sigmas of its widest gaussian.
   float extent;
-  if(d->style == DT_GLOW_STREAK || d->style == DT_GLOW_MOTION || d->style == DT_GLOW_STAR)
+  if(d->style == DT_GLOW_STREAK || d->style == DT_GLOW_MOTION)
     extent = 3.f * g->length + 3.f * g->sigma_perp;
+  else if(d->style == DT_GLOW_STAR)
+    // the center glow's widest gaussian has a sigma of one ray length
+    extent = (d->center > 0.f ? 4.25f : 3.f) * g->length + 3.f * g->sigma_perp;
   else if(d->style == DT_GLOW_BLOOM)
-    extent = 6.f * g->sigma_iso; // the widest of the three bloom gaussians
+    extent = 4.25f * 2.f * g->sigma_iso; // the widest of the three bloom gaussians
   else
-    extent = 3.f * g->sigma_iso;
+    extent = 4.25f * g->sigma_iso;
   return (int)ceilf(extent);
 }
 
@@ -541,8 +545,7 @@ static void _glow_iso(float *const restrict work,
                       const int ww,
                       const int wh,
                       const float sigma,
-                      const dt_iop_glow_style_t style,
-                      const gboolean smooth)
+                      const dt_iop_glow_style_t style)
 {
   const size_t npix = (size_t)ww * wh;
   float *const restrict src = dt_alloc_align_float(4 * npix);
@@ -562,7 +565,7 @@ static void _glow_iso(float *const restrict work,
     static const float weight[3] = { 1.f, 0.45f, 0.1f };
     for(int ch = 0; ch < 3; ch++)
     {
-      _gaussian(src, tmp, ww, wh, sigma * scale[ch], smooth);
+      _gaussian(src, tmp, ww, wh, sigma * scale[ch], TRUE);
       DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
       for(size_t k = 0; k < npix; k++) work[4 * k + ch] = weight[ch] * tmp[4 * k + ch];
     }
@@ -573,7 +576,7 @@ static void _glow_iso(float *const restrict work,
     static const float weight[3] = { 0.5f, 0.3f, 0.2f };
     for(int n = 0; n < 3; n++)
     {
-      _gaussian(src, tmp, ww, wh, sigma * scale[n], smooth);
+      _gaussian(src, tmp, ww, wh, sigma * scale[n], TRUE);
       DT_OMP_FOR_SIMD(aligned(work, tmp : 64))
       for(size_t k = 0; k < 4 * npix; k++) work[k] += weight[n] * tmp[k];
     }
@@ -763,7 +766,7 @@ static void _glow_star(float *const restrict work,
   {
     memcpy(work, src, sizeof(float) * n);
     // sized by the rays, its soft tail reaching about one ray length
-    _glow_iso(work, ww, wh, 0.5f * g->length / f, DT_GLOW_BLOOM, TRUE);
+    _glow_iso(work, ww, wh, 0.5f * g->length / f, DT_GLOW_BLOOM);
     const float center = GLOW_CENTER_WEIGHT * d->center;
     DT_OMP_FOR_SIMD(aligned(acc, work : 64))
     for(size_t i = 0; i < n; i++) acc[i] += center * work[i];
@@ -787,7 +790,7 @@ static void _glow_spread(float *const restrict work,
   else if(d->style == DT_GLOW_STAR)
     _glow_star(work, ww, wh, d, g);
   else
-    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style, FALSE);
+    _glow_iso(work, ww, wh, g->sigma_iso / f, d->style);
 }
 
 // multiplier applied to the spread light. The kernels conserve energy, so a
