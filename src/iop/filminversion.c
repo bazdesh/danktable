@@ -249,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(28, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(29, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -382,6 +382,7 @@ typedef struct dt_iop_filminversion_params_t
   float tone_softness;        // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "split softness"
   float image_tone;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "image tone"
   float paper_tint;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "paper tint"
+  gboolean bypass_toning;     // $DEFAULT: FALSE $DESCRIPTION: "bypass toning"
 } dt_iop_filminversion_params_t;
 
 
@@ -534,6 +535,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   // ending in [0] are the highlight toner's, [1] the shadow toner's
   GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
   GtkWidget *tone_split, *tone_softness, *image_tone, *paper_tint;
+  GtkWidget *bypass_toning, *tone_box, *tone_look;
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
 } dt_iop_filminversion_gui_data_t;
@@ -622,7 +624,8 @@ int legacy_params(dt_iop_module_t *self,
   // (its default is the limit those versions had built in), v22 without
   // the blue protection, v23 without the protection smoothing, v24 and v25
   // without the blue range, v26 without the blue hue (their defaults are
-  // the band those had), v27 without the toning; all of those
+  // the band those had), v27 without the toning, v28 without its bypass;
+  // all of those
   // load doing nothing, so older
   // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
   // since fixed at their defaults, which are dropped: an edit that had
@@ -668,13 +671,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_hue));
   else if(old_version == 27)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, tone_hl_hue));
+  else if(old_version == 28)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_toning));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 28;
+  *new_version = 29;
   return 0;
 }
 
@@ -840,8 +845,9 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->protect_smooth = p->protect_smooth;
   t->paper_white_at_one = p->paper_white_at_one;
 
-  t->toning = p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f || p->image_tone != 0.0f
-              || p->paper_tint != 0.0f;
+  t->toning = !p->bypass_toning
+              && (p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f || p->image_tone != 0.0f
+                  || p->paper_tint != 0.0f);
   float hl[3], sh[3], img[3], paper[3];
   _tone_vector(p->tone_hl_hue, HD_TONER_CHROMA, hl);
   _tone_vector(p->tone_sh_hue, HD_TONER_CHROMA, sh);
@@ -3400,6 +3406,116 @@ static void _toner_menu_changed(GtkWidget *w, dt_iop_module_t *self)
   dt_bauhaus_slider_set(w == g->toner_menu[0] ? g->toner_hue[0] : g->toner_hue[1], _toners[which].hue);
 }
 
+// Toned looks to start from, in the order of the fields in
+// _tone_fields(): highlight hue and strength, shadow hue and strength,
+// split point and softness, image tone, paper tint. The first four are
+// darkroom toners and their usual pairings; the others follow historical
+// processes: an albumen print gold-toned, a platinum print, a cyanotype,
+// and the sepia then blue split.
+static const struct
+{
+  const char *name;
+  float v[8];
+} _tone_looks[] = {
+  { N_("sepia and selenium"), { 65.0f, 1.0f, 10.0f, 1.0f, 0.5f, 0.5f, 0.0f, 0.0f } },
+  { N_("cream and green"), { 95.0f, 1.0f, 140.0f, 1.2f, 0.45f, 0.5f, 0.0f, 0.6f } },
+  { N_("cream and magenta"), { 95.0f, 0.6f, 350.0f, 1.5f, 0.5f, 0.5f, 0.0f, 0.0f } },
+  { N_("gold"), { 80.0f, 0.0f, 255.0f, 1.0f, 0.5f, 0.5f, -0.5f, 0.0f } },
+  { N_("albumen"), { 85.0f, 1.2f, 345.0f, 1.0f, 0.5f, 0.6f, 0.0f, 0.9f } },
+  { N_("platinum"), { 70.0f, 0.6f, 55.0f, 0.8f, 0.5f, 0.8f, 0.4f, 0.4f } },
+  { N_("cyanotype"), { 235.0f, 1.4f, 235.0f, 1.6f, 0.5f, 0.5f, 0.0f, 0.0f } },
+  { N_("sepia and blue"), { 65.0f, 1.0f, 240.0f, 1.5f, 0.45f, 0.5f, 0.0f, 0.0f } },
+};
+#define TONE_LOOK_CUSTOM (1 + (int)G_N_ELEMENTS(_tone_looks))
+
+static void _tone_fields(dt_iop_filminversion_params_t *p, float *field[8])
+{
+  field[0] = &p->tone_hl_hue;
+  field[1] = &p->tone_hl_amount;
+  field[2] = &p->tone_sh_hue;
+  field[3] = &p->tone_sh_amount;
+  field[4] = &p->tone_split;
+  field[5] = &p->tone_softness;
+  field[6] = &p->image_tone;
+  field[7] = &p->paper_tint;
+}
+
+// the look menu shows "no toning" while nothing tones, a look while the
+// sliders hold it, and "custom values" otherwise, as the crosstalk menu
+static void _tone_look_sync(dt_iop_module_t *self)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  dt_iop_filminversion_params_t *p = self->params;
+  float *field[8];
+  _tone_fields(p, field);
+  int entry = TONE_LOOK_CUSTOM;
+  if(*field[1] == 0.0f && *field[3] == 0.0f && *field[6] == 0.0f && *field[7] == 0.0f)
+    entry = 0;
+  for(int k = 0; k < (int)G_N_ELEMENTS(_tone_looks) && entry == TONE_LOOK_CUSTOM; k++)
+  {
+    gboolean same = TRUE;
+    for(int i = 0; i < 8; i++)
+    {
+      // a hue whose toner is off does not count
+      if((i == 0 && *field[1] == 0.0f && _tone_looks[k].v[1] == 0.0f)
+         || (i == 2 && *field[3] == 0.0f && _tone_looks[k].v[3] == 0.0f))
+        continue;
+      same &= fabsf(*field[i] - _tone_looks[k].v[i]) < 5e-4f * (i == 0 || i == 2 ? 1000.0f : 1.0f);
+    }
+    if(same) entry = k + 1;
+  }
+  ++darktable.gui->reset;
+  dt_bauhaus_combobox_set(g->tone_look, entry);
+  --darktable.gui->reset;
+}
+
+static void _toning_sensitivity(dt_iop_module_t *self)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  const dt_iop_filminversion_params_t *const p = self->params;
+  for(int k = 0; k < 2; k++)
+  {
+    const gboolean on = (k ? p->tone_sh_amount : p->tone_hl_amount) > 0.0f;
+    gtk_widget_set_sensitive(g->toner_menu[k], on);
+    gtk_widget_set_sensitive(g->toner_hue[k], on);
+  }
+  const gboolean any = p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f;
+  gtk_widget_set_sensitive(g->tone_split, any);
+  gtk_widget_set_sensitive(g->tone_softness, any);
+}
+
+// fills the toning sliders with the chosen look, or clears them, as one
+// history item
+static void _tone_look_changed(GtkWidget *w, dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  const int which = dt_bauhaus_combobox_get(w);
+  if(which < 0 || which >= TONE_LOOK_CUSTOM)
+  {
+    // custom values is a state, not something to load
+    _tone_look_sync(self);
+    return;
+  }
+  dt_iop_filminversion_params_t *p = self->params;
+  float *field[8];
+  _tone_fields(p, field);
+  GtkWidget *const slider[8] = { g->toner_hue[0], g->toner_amount[0], g->toner_hue[1], g->toner_amount[1],
+                                 g->tone_split, g->tone_softness, g->image_tone, g->paper_tint };
+  float *def[8];
+  _tone_fields(self->default_params, def);
+  ++darktable.gui->reset;
+  for(int i = 0; i < 8; i++)
+  {
+    *field[i] = which ? _tone_looks[which - 1].v[i] : *def[i];
+    dt_bauhaus_slider_set(slider[i], *field[i]);
+  }
+  --darktable.gui->reset;
+  _toner_menu_sync(self);
+  _toning_sensitivity(self);
+  dt_dev_add_history_item(darktable.develop, self, TRUE);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filminversion_gui_data_t *g = IOP_GUI_ALLOC(filminversion);
@@ -3840,6 +3956,28 @@ void gui_init(dt_iop_module_t *self)
                                                       _("toning of black & white prints: one toner for the light\n"
                                                         "end of the print, one for the dense end, and the tone of\n"
                                                         "the paper and of the untoned silver"));
+  g->bypass_toning = dt_bauhaus_toggle_from_params(self, "bypass_toning");
+  gtk_widget_set_tooltip_text(g->bypass_toning, _("print without the toning, keeping its settings, to compare"));
+  GtkWidget *const toning_page = self->widget;
+  g->tone_box = self->widget = dt_gui_vbox();
+  dt_gui_box_add(toning_page, g->tone_box);
+
+  g->tone_look = dt_bauhaus_combobox_new(self);
+  // the label shows only as the open menu's heading and names the shortcut;
+  // the entries say what the sliders hold, see _tone_look_sync()
+  dt_bauhaus_widget_set_label(g->tone_look, NULL, N_("toned looks"));
+  dt_bauhaus_widget_hide_label(g->tone_look);
+  dt_bauhaus_combobox_set_selected_text_align(g->tone_look, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add(g->tone_look, _("no toning"));
+  for(int i = 0; i < (int)G_N_ELEMENTS(_tone_looks); i++)
+    dt_bauhaus_combobox_add(g->tone_look, _(_tone_looks[i].name));
+  dt_bauhaus_combobox_add(g->tone_look, _("custom values"));
+  gtk_widget_set_tooltip_text(g->tone_look,
+                              _("fill all the toning sliders below with a toned look: darkroom\n"
+                                "toner pairs, or an albumen, platinum or cyanotype print. or clear\n"
+                                "them. the menu shows the look the sliders hold, or custom values"));
+  dt_gui_box_add(self->widget, g->tone_look);
+  g_signal_connect(G_OBJECT(g->tone_look), "value-changed", G_CALLBACK(_tone_look_changed), self);
   static const char *const toner_section[2] = { N_("highlight toner"), N_("shadow toner") };
   static const char *const toner_hue_field[2] = { "tone_hl_hue", "tone_sh_hue" };
   static const char *const toner_amount_field[2] = { "tone_hl_amount", "tone_sh_amount" };
@@ -3970,18 +4108,14 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(xt_slider) _xt_menu_sync(self);
 
   if(!w || w == g->toner_hue[0] || w == g->toner_hue[1]) _toner_menu_sync(self);
-  if(!w || w == g->toner_amount[0] || w == g->toner_amount[1])
-  {
-    for(int k = 0; k < 2; k++)
-    {
-      const gboolean on = (k ? p->tone_sh_amount : p->tone_hl_amount) > 0.0f;
-      gtk_widget_set_sensitive(g->toner_menu[k], on);
-      gtk_widget_set_sensitive(g->toner_hue[k], on);
-    }
-    const gboolean any = p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f;
-    gtk_widget_set_sensitive(g->tone_split, any);
-    gtk_widget_set_sensitive(g->tone_softness, any);
-  }
+  if(!w || w == g->toner_amount[0] || w == g->toner_amount[1]) _toning_sensitivity(self);
+  if(!w || w == g->bypass_toning)
+    gtk_widget_set_sensitive(g->tone_box, !p->bypass_toning);
+  gboolean tone_slider = !w;
+  GtkWidget *const tone_sliders[8] = { g->toner_hue[0], g->toner_amount[0], g->toner_hue[1], g->toner_amount[1],
+                                       g->tone_split, g->tone_softness, g->image_tone, g->paper_tint };
+  for(int i = 0; i < 8; i++) tone_slider |= w == tone_sliders[i];
+  if(tone_slider) _tone_look_sync(self);
 }
 
 void gui_update(dt_iop_module_t *const self)
