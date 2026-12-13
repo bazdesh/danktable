@@ -19,11 +19,16 @@
 #include "common.h"
 
 // same as _glow_weight() in src/iop/glow.c
-static inline float _glow_weight(const float lum, const float threshold, const float knee)
+static inline float _glow_weight(const float lum,
+                                 const float threshold,
+                                 const float knee,
+                                 const float boost)
 {
   const float soft = clamp(lum - threshold + knee, 0.0f, 2.0f * knee);
   const float above = fmax(soft * soft / (4.0f * knee), lum - threshold);
-  return lum > 1e-6f ? fmax(above, 0.0f) / lum : 0.0f;
+  const float t = clamp((lum - threshold) / knee, 0.0f, 1.0f);
+  const float extra = boost * threshold * t * t * (3.0f - 2.0f * t);
+  return lum > 1e-6f ? (fmax(above, 0.0f) + extra) / lum : 0.0f;
 }
 
 // same as _glow_rim_weight() in src/iop/glow.c
@@ -46,6 +51,7 @@ kernel void glow_extract(read_only image2d_t in,
                          const int factor,
                          const float threshold,
                          const float knee,
+                         const float boost,
                          const float lum_r,
                          const float lum_g,
                          const float lum_b)
@@ -60,7 +66,7 @@ kernel void glow_extract(read_only image2d_t in,
     for(int x = i * factor; x < min((i + 1) * factor, width); x++)
     {
       const float4 px = fmax(read_imagef(in, samplerA, (int2)(x, y)), 0.0f);
-      const float w = _glow_weight(lum_r * px.x + lum_g * px.y + lum_b * px.z, threshold, knee);
+      const float w = _glow_weight(lum_r * px.x + lum_g * px.y + lum_b * px.z, threshold, knee, boost);
       acc += w * px;
       count++;
     }

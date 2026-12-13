@@ -28,7 +28,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(6, dt_iop_glow_params_t)
+DT_MODULE_INTROSPECTION(7, dt_iop_glow_params_t)
 
 typedef enum dt_iop_glow_style_t
 {
@@ -54,6 +54,7 @@ typedef struct dt_iop_glow_params_t
   float center;    // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "center glow"
   float falloff;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "falloff"
   float tip_spread; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "tip spread"
+  float boost;     // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "boost"
 } dt_iop_glow_params_t;
 
 typedef dt_iop_glow_params_t dt_iop_glow_data_t;
@@ -61,7 +62,7 @@ typedef dt_iop_glow_params_t dt_iop_glow_data_t;
 typedef struct dt_iop_glow_gui_data_t
 {
   GtkWidget *style, *amount, *threshold, *spread, *warmth, *direction, *softness, *rays, *color;
-  GtkWidget *replace_color, *center, *falloff, *tip_spread;
+  GtkWidget *replace_color, *center, *falloff, *tip_spread, *boost;
 } dt_iop_glow_gui_data_t;
 
 typedef struct dt_iop_glow_global_data_t
@@ -152,7 +153,7 @@ int legacy_params(dt_iop_module_t *self,
   } dt_iop_glow_params_v1_t;
 
   // v2 added the rays, v3 the highlight color, v4 the color replacement,
-  // v5 the star's center glow, v6 the shape of the star's rays.
+  // v5 the star's center glow, v6 the shape of the star's rays, v7 the boost.
   // Edits made before v3 keep the look they had: the glow takes its color
   // from the lights themselves.
   dt_iop_glow_params_t *n = calloc(1, sizeof(dt_iop_glow_params_t));
@@ -187,6 +188,10 @@ int legacy_params(dt_iop_module_t *self,
   {
     memcpy(n, old_params, offsetof(dt_iop_glow_params_t, falloff));
   }
+  else if(old_version == 6)
+  {
+    memcpy(n, old_params, offsetof(dt_iop_glow_params_t, boost));
+  }
   else
   {
     free(n);
@@ -194,11 +199,15 @@ int legacy_params(dt_iop_module_t *self,
   }
   if(old_version < 4) n->replace_color = FALSE;
   if(old_version < 5) n->center = 0.0f;
-  n->falloff = 0.0f;
-  n->tip_spread = 0.0f;
+  if(old_version < 6)
+  {
+    n->falloff = 0.0f;
+    n->tip_spread = 0.0f;
+  }
+  n->boost = 0.0f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_glow_params_t);
-  *new_version = 6;
+  *new_version = 7;
   return 0;
 }
 
@@ -346,12 +355,20 @@ static void _luminance_coeffs(const dt_iop_module_t *self,
 }
 
 // fraction of a pixel's light that feeds the glow: everything above the
-// threshold, with a quadratic knee below it so sources fade in smoothly
-static inline float _glow_weight(const float lum, const float threshold, const float knee)
+// threshold, with a quadratic knee below it so sources fade in smoothly.
+// boost adds up to boost x threshold more, only to pixels above the
+// threshold (faded in over the knee), so dim lights that pass it glow
+// without letting anything darker in
+static inline float _glow_weight(const float lum,
+                                 const float threshold,
+                                 const float knee,
+                                 const float boost)
 {
   const float soft = CLAMPF(lum - threshold + knee, 0.f, 2.f * knee);
   const float above = fmaxf(soft * soft / (4.f * knee), lum - threshold);
-  return lum > 1e-6f ? fmaxf(above, 0.f) / lum : 0.f;
+  const float t = CLAMPF((lum - threshold) / knee, 0.f, 1.f);
+  const float extra = boost * threshold * t * t * (3.f - 2.f * t);
+  return lum > 1e-6f ? (fmaxf(above, 0.f) + extra) / lum : 0.f;
 }
 
 // the brightest part of the image, box-downscaled by factor into work.
@@ -365,6 +382,7 @@ static void _glow_extract(const float *const restrict in,
                           const int wh,
                           const int factor,
                           const float threshold,
+                          const float boost,
                           const dt_aligned_pixel_t lum)
 {
   const float knee = 0.5f * threshold;
@@ -379,7 +397,7 @@ static void _glow_extract(const float *const restrict in,
         {
           const float *const px = in + 4 * ((size_t)y * width + x);
           const float r = fmaxf(px[0], 0.f), g = fmaxf(px[1], 0.f), b = fmaxf(px[2], 0.f);
-          const float w = _glow_weight(lum[0] * r + lum[1] * g + lum[2] * b, threshold, knee);
+          const float w = _glow_weight(lum[0] * r + lum[1] * g + lum[2] * b, threshold, knee, boost);
           acc[0] += w * r;
           acc[1] += w * g;
           acc[2] += w * b;
@@ -1280,7 +1298,7 @@ void process(dt_iop_module_t *self,
   _luminance_coeffs(self, piece, lum);
   _glow_tint(self, piece, d, tint);
   const float threshold = 0.18f * exp2f(d->threshold);
-  _glow_extract(in, work, roi_in->width, roi_in->height, ww, wh, g.factor, threshold, lum);
+  _glow_extract(in, work, roi_in->width, roi_in->height, ww, wh, g.factor, threshold, d->boost, lum);
   if(d->replace_color)
     _glow_neutralize(work, ww, wh, lum);
   else if(d->color > 0.f)
@@ -1358,7 +1376,7 @@ int process_cl(dt_iop_module_t *self,
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glow_extract, ww, wh,
                                          CLARG(dev_in), CLARG(dev_work),
                                          CLARG(width), CLARG(height), CLARG(ww), CLARG(wh),
-                                         CLARG(factor), CLARG(threshold), CLARG(knee),
+                                         CLARG(factor), CLARG(threshold), CLARG(knee), CLARG(d->boost),
                                          CLARG(lum[0]), CLARG(lum[1]), CLARG(lum[2]));
   if(err != CL_SUCCESS) goto cleanup;
 
@@ -1468,6 +1486,11 @@ void gui_init(dt_iop_module_t *self)
   g->threshold = dt_bauhaus_slider_from_params(self, "threshold");
   dt_bauhaus_slider_set_format(g->threshold, _(" EV"));
 
+  g->boost = dt_bauhaus_slider_from_params(self, "boost");
+  dt_bauhaus_slider_set_factor(g->boost, 100.f);
+  dt_bauhaus_slider_set_format(g->boost, "%");
+  dt_bauhaus_slider_set_digits(g->boost, 0);
+
   g->spread = dt_bauhaus_slider_from_params(self, "spread");
   dt_bauhaus_slider_set_factor(g->spread, 100.f);
   dt_bauhaus_slider_set_format(g->spread, "%");
@@ -1523,6 +1546,12 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->amount, _("strength of the glow added to the image"));
   gtk_widget_set_tooltip_text(g->threshold, _("brightness above which light feeds the glow,\n"
                                               "in EV above middle gray"));
+  gtk_widget_set_tooltip_text(g->boost, _("make the lights that pass the threshold glow stronger,\n"
+                                          "without letting in anything darker.\n"
+                                          "0: only the part of a light above the threshold feeds the glow,\n"
+                                          "so a light just above it glows faintly.\n"
+                                          "100%: each such light feeds its whole brightness.\n"
+                                          "higher: stronger still, most for the dimmer lights"));
   gtk_widget_set_tooltip_text(g->spread, _("size of the glow, relative to the image diagonal"));
   gtk_widget_set_tooltip_text(g->color, _("color the glow after the colored pixels around each light,\n"
                                           "instead of the light itself. a blown light is white in its core,\n"
