@@ -198,10 +198,20 @@ static inline float _opening(const _gate_t *const g, const float x, const float 
   return t * t * (3.0f - 2.0f * t);
 }
 
-// the light that reaches the gate: 100% is as much as a middle gray
+// the fog level: 100% is as much light as a middle gray
 static inline float _fog_light(const dt_iop_filmgate_data_t *const d)
 {
   return 0.1845f * d->fog / 100.0f;
+}
+
+// nothing gets darker than the fog: no light at all lands exactly on it,
+// light well above it is left alone, and in between it bends smoothly,
+// so the frame and the picture's deepest blacks meet at the same level
+static inline float _fog_floor(const float x, const float fog)
+{
+  if(fog <= 0.0f) return x;
+  const float v = fmaxf(x, 0.0f);
+  return v + fog * expf(-v / fog);
 }
 
 // width and height are the full size of the picture in this pipe, scale is
@@ -410,9 +420,9 @@ static void _place(dt_dev_pixelpipe_iop_t *piece,
       const float a = gate ? _opening(&g, (px + 0.5f - cx) * to_l, y) : 1.0f;
       if(ch == 4)
       {
-        op[0] = ip[0] * a + fog * (1.0f - a);
-        op[1] = ip[1] * a + fog * (1.0f - a);
-        op[2] = ip[2] * a + fog * (1.0f - a);
+        op[0] = _fog_floor(ip[0] * a, fog);
+        op[1] = _fog_floor(ip[1] * a, fog);
+        op[2] = _fog_floor(ip[2] * a, fog);
         op[3] = ip[3];
       }
       else
@@ -543,10 +553,11 @@ void gui_init(dt_iop_module_t *self)
                          "in percent of the long side. the uneven edge and the\n"
                          "rounded corners come in further from there"));
   g->fog = _slider(self, "fog", "%", 2, TRUE,
-                   _("a little light on the frame, as from a light leak or old\n"
-                     "film, so the frame prints a touch lighter than the deepest\n"
-                     "black. 100% is as much light as a middle gray. 0 is the\n"
-                     "frame of fresh film"));
+                   _("lifts the frame and the darkest blacks of the picture to the\n"
+                     "same level, so the frame never prints lighter than the\n"
+                     "picture's blacks. light well above the level is left alone.\n"
+                     "100% is as much light as a middle gray. 0 is fresh film:\n"
+                     "the frame stays the deepest black"));
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "placement")));
   g->shift_x = _slider(self, "shift_x", "%", 0, FALSE,

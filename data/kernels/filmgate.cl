@@ -18,7 +18,7 @@
 
 #include "common.h"
 
-// same as _hash(), _cell(), _wobble(), _edge() and _opening() in
+// same as _hash(), _cell(), _wobble(), _edge(), _opening() and _fog_floor() in
 // src/iop/filmgate.c, so both paths draw the same edge
 
 #define GATE_WAVE_LENGTH 0.08f
@@ -65,6 +65,13 @@ static inline float _gate_edge(const int e, const float t, const uint seed,
   return overlap
     + wav * _gate_wobble(t / GATE_WAVE_LENGTH, 2, s)
     + rough * _gate_wobble(t / GATE_ROUGH_LENGTH, 3, s ^ 0x5bd1e995U);
+}
+
+static inline float _gate_floor(const float x, const float fog)
+{
+  if(fog <= 0.0f) return x;
+  const float v = fmax(x, 0.0f);
+  return v + fog * exp(-v / fog);
 }
 
 __kernel void
@@ -136,6 +143,6 @@ filmgate(read_only image2d_t in,
     a = t * t * (3.0f - 2.0f * t);
   }
 
-  const float f = fog * (1.0f - a);
-  write_imagef(out, (int2)(i, j), (float4)(pix.x * a + f, pix.y * a + f, pix.z * a + f, pix.w));
+  write_imagef(out, (int2)(i, j), (float4)(_gate_floor(pix.x * a, fog), _gate_floor(pix.y * a, fog),
+                                           _gate_floor(pix.z * a, fog), pix.w));
 }
