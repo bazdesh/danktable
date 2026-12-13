@@ -27,7 +27,7 @@ static inline float _glow_weight(const float lum,
   const float soft = clamp(lum - threshold + knee, 0.0f, 2.0f * knee);
   const float above = fmax(soft * soft / (4.0f * knee), lum - threshold);
   const float t = clamp((lum - threshold) / knee, 0.0f, 1.0f);
-  const float extra = boost * threshold * t * t * (3.0f - 2.0f * t);
+  const float extra = (exp2(boost) - 1.0f) * lum * t * t * (3.0f - 2.0f * t);
   return lum > 1e-6f ? (fmax(above, 0.0f) + extra) / lum : 0.0f;
 }
 

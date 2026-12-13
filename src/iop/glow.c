@@ -54,7 +54,7 @@ typedef struct dt_iop_glow_params_t
   float center;    // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "center glow"
   float falloff;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "falloff"
   float tip_spread; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "tip spread"
-  float boost;     // $MIN: 0.0 $MAX: 4.0 $DEFAULT: 0.0 $DESCRIPTION: "boost"
+  float boost;     // $MIN: 0.0 $MAX: 8.0 $DEFAULT: 0.0 $DESCRIPTION: "boost"
 } dt_iop_glow_params_t;
 
 typedef dt_iop_glow_params_t dt_iop_glow_data_t;
@@ -356,9 +356,9 @@ static void _luminance_coeffs(const dt_iop_module_t *self,
 
 // fraction of a pixel's light that feeds the glow: everything above the
 // threshold, with a quadratic knee below it so sources fade in smoothly.
-// boost adds up to boost x threshold more, only to pixels above the
-// threshold (faded in over the knee), so dim lights that pass it glow
-// without letting anything darker in
+// boost multiplies the whole light of the pixels above the threshold by
+// 2^boost (faded in over the knee), so the lights that pass it glow
+// stronger without letting anything darker in
 static inline float _glow_weight(const float lum,
                                  const float threshold,
                                  const float knee,
@@ -367,7 +367,7 @@ static inline float _glow_weight(const float lum,
   const float soft = CLAMPF(lum - threshold + knee, 0.f, 2.f * knee);
   const float above = fmaxf(soft * soft / (4.f * knee), lum - threshold);
   const float t = CLAMPF((lum - threshold) / knee, 0.f, 1.f);
-  const float extra = boost * threshold * t * t * (3.f - 2.f * t);
+  const float extra = (exp2f(boost) - 1.f) * lum * t * t * (3.f - 2.f * t);
   return lum > 1e-6f ? (fmaxf(above, 0.f) + extra) / lum : 0.f;
 }
 
@@ -1487,9 +1487,7 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->threshold, _(" EV"));
 
   g->boost = dt_bauhaus_slider_from_params(self, "boost");
-  dt_bauhaus_slider_set_factor(g->boost, 100.f);
-  dt_bauhaus_slider_set_format(g->boost, "%");
-  dt_bauhaus_slider_set_digits(g->boost, 0);
+  dt_bauhaus_slider_set_format(g->boost, _(" EV"));
 
   g->spread = dt_bauhaus_slider_from_params(self, "spread");
   dt_bauhaus_slider_set_factor(g->spread, 100.f);
@@ -1548,10 +1546,8 @@ void gui_init(dt_iop_module_t *self)
                                               "in EV above middle gray"));
   gtk_widget_set_tooltip_text(g->boost, _("make the lights that pass the threshold glow stronger,\n"
                                           "without letting in anything darker.\n"
-                                          "0: only the part of a light above the threshold feeds the glow,\n"
-                                          "so a light just above it glows faintly.\n"
-                                          "100%: each such light feeds its whole brightness.\n"
-                                          "higher: stronger still, most for the dimmer lights"));
+                                          "at 0 only the part of a light above the threshold feeds the glow;\n"
+                                          "each EV doubles the light that feeds it"));
   gtk_widget_set_tooltip_text(g->spread, _("size of the glow, relative to the image diagonal"));
   gtk_widget_set_tooltip_text(g->color, _("color the glow after the colored pixels around each light,\n"
                                           "instead of the light itself. a blown light is white in its core,\n"
