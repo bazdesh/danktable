@@ -20,6 +20,7 @@
 #include "common/color_picker.h"
 #include "common/darktable.h"
 #include "common/gaussian.h"
+#include "common/matrices.h"
 #include "common/iop_profile.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -248,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(27, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(28, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -370,6 +371,17 @@ typedef struct dt_iop_filminversion_params_t
   // the Oklab hue the blue protection's band is centered on, from the cyan
   // side of blue to the purple side
   float blue_hue;             // $MIN: 230.0 $MAX: 330.0 $DEFAULT: 280.0 $DESCRIPTION: "blue hue"
+  // toning of black & white prints, see _tone_vector(): two toners, one
+  // taking the light end of the print and one the dense end, handing over
+  // at the split point; hues are Oklab degrees
+  float tone_hl_hue;          // $MIN: 0.0 $MAX: 360.0 $DEFAULT: 80.0 $DESCRIPTION: "highlight toner hue"
+  float tone_hl_amount;       // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "highlight toner strength"
+  float tone_sh_hue;          // $MIN: 0.0 $MAX: 360.0 $DEFAULT: 15.0 $DESCRIPTION: "shadow toner hue"
+  float tone_sh_amount;       // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "shadow toner strength"
+  float tone_split;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "split point"
+  float tone_softness;        // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "split softness"
+  float image_tone;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "image tone"
+  float paper_tint;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "paper tint"
 } dt_iop_filminversion_params_t;
 
 
@@ -427,6 +439,11 @@ typedef struct dt_iop_filminversion_tuning_t
   gboolean crosstalk;   // xt is not the identity
   float xt[3][4];       // rows: red, green, blue density; columns: cyan, magenta, yellow dye
   dt_aligned_pixel_t midtone_gamma; // per layer, global plus trim; [3] is the global one, for B&W
+  // B&W toning: density per unit of silver density each toner adds to each
+  // channel (amount included), and the paper's own density per channel
+  gboolean toning;
+  dt_aligned_pixel_t tone_hl, tone_sh, tone_img, tone_paper;
+  float tone_split, tone_softness;
 } dt_iop_filminversion_tuning_t;
 
 typedef struct dt_iop_filminversion_data_t
@@ -513,6 +530,10 @@ typedef struct dt_iop_filminversion_gui_data_t
   float skin_pick_hue, skin_pick_range; // degrees
   float skin_pick_chroma;
   gboolean skin_mask; // the skin mask is shown in the center view
+  // the toning tab, shown for black & white only; menu[0] and the others
+  // ending in [0] are the highlight toner's, [1] the shadow toner's
+  GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
+  GtkWidget *tone_split, *tone_softness, *image_tone, *paper_tint;
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
 } dt_iop_filminversion_gui_data_t;
@@ -601,7 +622,7 @@ int legacy_params(dt_iop_module_t *self,
   // (its default is the limit those versions had built in), v22 without
   // the blue protection, v23 without the protection smoothing, v24 and v25
   // without the blue range, v26 without the blue hue (their defaults are
-  // the band those had); all of those
+  // the band those had), v27 without the toning; all of those
   // load doing nothing, so older
   // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
   // since fixed at their defaults, which are dropped: an edit that had
@@ -645,13 +666,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_range));
   else if(old_version == 26)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, blue_hue));
+  else if(old_version == 27)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, tone_hl_hue));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 27;
+  *new_version = 28;
   return 0;
 }
 
@@ -772,6 +795,19 @@ static void _store_measurement(dt_iop_filminversion_params_t *const p,
   for(int c = 0; c < 4; c++) p->neutral[c] = 0.0f;
 }
 
+static void _tone_vector(const float hue, const float chroma, float out[3]);
+
+// Toner and paper strengths: the Oklab chroma a toner at 100% gives middle
+// gray (about 0.75 of silver density above the paper), the chroma of the
+// image tone at its ends, and the chroma the paper tint adds to paper white
+#define HD_TONER_CHROMA 0.055f
+#define HD_IMAGE_TONE_CHROMA 0.02f
+#define HD_PAPER_TINT_CHROMA 0.03f
+// the hues the image tone and the paper tint lean to, Oklab degrees
+#define HD_WARM_HUE 75.0f
+#define HD_COOL_HUE 255.0f
+#define HD_CREAM_HUE 95.0f
+
 static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
                                 dt_iop_filminversion_tuning_t *const t)
 {
@@ -803,6 +839,26 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->blue_hue = p->blue_hue;
   t->protect_smooth = p->protect_smooth;
   t->paper_white_at_one = p->paper_white_at_one;
+
+  t->toning = p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f || p->image_tone != 0.0f
+              || p->paper_tint != 0.0f;
+  float hl[3], sh[3], img[3], paper[3];
+  _tone_vector(p->tone_hl_hue, HD_TONER_CHROMA, hl);
+  _tone_vector(p->tone_sh_hue, HD_TONER_CHROMA, sh);
+  _tone_vector(p->image_tone >= 0.0f ? HD_WARM_HUE : HD_COOL_HUE, HD_IMAGE_TONE_CHROMA, img);
+  _tone_vector(p->paper_tint >= 0.0f ? HD_CREAM_HUE : HD_COOL_HUE, HD_PAPER_TINT_CHROMA, paper);
+  // the paper's color is a dye in its base: it can only absorb
+  const float paper_min = fminf(paper[0], fminf(paper[1], paper[2]));
+  for(int c = 0; c < 3; c++)
+  {
+    t->tone_hl[c] = p->tone_hl_amount * hl[c];
+    t->tone_sh[c] = p->tone_sh_amount * sh[c];
+    t->tone_img[c] = fabsf(p->image_tone) * img[c];
+    t->tone_paper[c] = fabsf(p->paper_tint) * (paper[c] - paper_min);
+  }
+  t->tone_hl[3] = t->tone_sh[3] = t->tone_img[3] = t->tone_paper[3] = 0.0f;
+  t->tone_split = p->tone_split;
+  t->tone_softness = p->tone_softness;
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
   for(int c = 0; c < 4; c++)
@@ -1906,6 +1962,48 @@ static inline void _print_to_oklab(const float print[3], float lab[3])
     lab[r] = _lms_to_oklab[r][0] * lms[0] + _lms_to_oklab[r][1] * lms[1] + _lms_to_oklab[r][2] * lms[2];
 }
 
+// The density a toner of this Oklab hue adds per unit of silver density, per
+// channel, so that middle gray, carrying about 0.75 of silver, turns that
+// hue at about the given chroma. Its luminance-weighted sum is 0, so toning
+// leaves the print's lightness where it was.
+static void _tone_vector(const float hue, const float chroma, float out[3])
+{
+  // Adobe RGB luminance weights, the print's primaries
+  const float Y[3] = { 0.2974f, 0.6273f, 0.0753f };
+  const float gray[3] = { 0.18f, 0.18f, 0.18f };
+  float lab[3];
+  _print_to_oklab(gray, lab);
+  const float h = hue * (float)(M_PI / 180.0);
+  lab[1] = chroma * cosf(h);
+  lab[2] = chroma * sinf(h);
+
+  float to_lms[9], from_lms[9], lab_inv[9], print_inv[9];
+  for(int r = 0; r < 3; r++)
+    for(int k = 0; k < 3; k++)
+    {
+      to_lms[3 * r + k] = _lms_to_oklab[r][k];
+      from_lms[3 * r + k] = _print_to_lms[r][k];
+    }
+  mat3inv(lab_inv, to_lms);
+  mat3inv(print_inv, from_lms);
+  float lms[3], rgb[3];
+  for(int r = 0; r < 3; r++)
+  {
+    const float l = lab_inv[3 * r] * lab[0] + lab_inv[3 * r + 1] * lab[1] + lab_inv[3 * r + 2] * lab[2];
+    lms[r] = l * l * l;
+  }
+  float mean = 0.0f;
+  for(int r = 0; r < 3; r++)
+  {
+    rgb[r] = print_inv[3 * r] * lms[0] + print_inv[3 * r + 1] * lms[1] + print_inv[3 * r + 2] * lms[2];
+    // as density, relative to the gray
+    out[r] = -log10f(fmaxf(rgb[r], 1e-4f) / 0.18f);
+    mean += Y[r] * out[r];
+  }
+  // per unit of silver: middle gray holds about 0.75 of it
+  for(int r = 0; r < 3; r++) out[r] = (out[r] - mean) / 0.75f;
+}
+
 // How much a print color (linear, print primaries) is skin, 0 to 1: a
 // gaussian around the skin hue, times windows on chroma and lightness.
 static inline float _skin_weight(const float print[3], const float hue, const float range,
@@ -2081,8 +2179,29 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     const float v = _midtone_gamma(frame->slope_bw * -(normalized - frame->pivot_bw),
                                    d->tune.midtone_gamma[3], frame->v_gamma[3]);
     const float D_print = _hd_curve(v, frame->a_sh, frame->a_hl, frame->d_min_eff, frame->d_max_eff);
-    const float out = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print), frame->bpc_black);
-    for_each_channel(c) print[c] = out;
+    if(!d->tune.toning)
+    {
+      const float out = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print), frame->bpc_black);
+      for_each_channel(c) print[c] = out;
+    }
+    else
+    {
+      // a toner changes the color of the silver, so it acts in proportion
+      // to the silver above the paper; the highlight toner takes the light
+      // end of the print and the shadow toner the dense end
+      const float silver = fmaxf(D_print - frame->d_min_eff, 0.0f);
+      const float pos = silver / fmaxf(frame->d_max_eff - frame->d_min_eff, 1e-3f);
+      const float w = _smoothstep01((pos - d->tune.tone_split) / d->tune.tone_softness + 0.5f);
+      for(int c = 0; c < 3; c++)
+      {
+        const float t = d->tune.tone_img[c] + (1.0f - w) * d->tune.tone_hl[c] + w * d->tune.tone_sh[c];
+        // nothing prints denser than the paper's black, its base included
+        const float D = fminf(fminf(D_print + silver * t, frame->d_max_eff) + d->tune.tone_paper[c],
+                              frame->d_max_eff);
+        print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D), frame->bpc_black);
+      }
+      print[3] = 0.0f;
+    }
   }
   else
   {
@@ -2732,7 +2851,10 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLARG(d->tune.blue_protect), CLARG(d->tune.blue_hue), CLARG(d->tune.blue_scale),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
       CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
-      CLARG(wmode), CLARG(dev_w));
+      CLARG(wmode), CLARG(dev_w),
+      CLARG(d->tune.toning), CLFLARRAY(4, d->tune.tone_hl), CLFLARRAY(4, d->tune.tone_sh),
+      CLFLARRAY(4, d->tune.tone_img), CLFLARRAY(4, d->tune.tone_paper),
+      CLARG(d->tune.tone_split), CLARG(d->tune.tone_softness));
 }
 #endif
 
@@ -3220,6 +3342,64 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
   dt_iop_refresh_center(self);
 }
 
+// a rough screen color for a hue, for the hue sliders' gradient
+static void _hue_display_color(const float hue, float rgb[3])
+{
+  float t[3];
+  _tone_vector(hue, 0.2f, t);
+  for(int c = 0; c < 3; c++)
+    rgb[c] = powf(CLAMP(0.45f * powf(10.0f, -0.75f * t[c]), 0.0f, 1.0f), 1.0f / 2.2f);
+}
+
+// Toners to start from: the menu only sets the hue, see _toner_menu_sync().
+// Oklab hues picked by eye from toned prints; the paper changes them too.
+static const struct
+{
+  const char *name;
+  float hue;
+} _toners[] = {
+  { N_("sepia"), 65.0f },    // warm brown, bleach and redevelop
+  { N_("selenium"), 10.0f }, // red-brown to purple-brown
+  { N_("copper"), 40.0f },   // red-brown to red
+  { N_("gold"), 255.0f },    // blue-black
+  { N_("blue"), 240.0f },    // iron blue
+  { N_("green"), 140.0f },   // the usual green, after sepia and blue
+  { N_("cream"), 95.0f },    // warm highlights
+};
+#define TONER_MENU_CUSTOM ((int)G_N_ELEMENTS(_toners))
+
+// the menu names the toner whose hue the slider holds, or says it is a
+// custom hue, so it never claims a toner the slider has left
+static void _toner_menu_sync(dt_iop_module_t *self)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  const dt_iop_filminversion_params_t *const p = self->params;
+  const float hue[2] = { p->tone_hl_hue, p->tone_sh_hue };
+  ++darktable.gui->reset;
+  for(int k = 0; k < 2; k++)
+  {
+    int entry = TONER_MENU_CUSTOM;
+    for(int i = 0; i < (int)G_N_ELEMENTS(_toners); i++)
+      if(fabsf(hue[k] - _toners[i].hue) < 0.5f) entry = i;
+    dt_bauhaus_combobox_set(g->toner_menu[k], entry);
+  }
+  --darktable.gui->reset;
+}
+
+static void _toner_menu_changed(GtkWidget *w, dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  const int which = dt_bauhaus_combobox_get(w);
+  if(which < 0 || which >= TONER_MENU_CUSTOM)
+  {
+    // a custom hue is a state, not something to load
+    _toner_menu_sync(self);
+    return;
+  }
+  dt_bauhaus_slider_set(w == g->toner_menu[0] ? g->toner_hue[0] : g->toner_hue[1], _toners[which].hue);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filminversion_gui_data_t *g = IOP_GUI_ALLOC(filminversion);
@@ -3656,6 +3836,74 @@ void gui_init(dt_iop_module_t *self)
     }
   }
 
+  g->toning_page = self->widget = dt_ui_notebook_page(g->notebook, N_("toning"),
+                                                      _("toning of black & white prints: one toner for the light\n"
+                                                        "end of the print, one for the dense end, and the tone of\n"
+                                                        "the paper and of the untoned silver"));
+  static const char *const toner_section[2] = { N_("highlight toner"), N_("shadow toner") };
+  static const char *const toner_hue_field[2] = { "tone_hl_hue", "tone_sh_hue" };
+  static const char *const toner_amount_field[2] = { "tone_hl_amount", "tone_sh_amount" };
+  static const char *const toner_amount_tooltip[2] = {
+    N_("how strongly the highlight toner colors the print. it works from\n"
+       "the light end down to the split point, as sepia does after a\n"
+       "partial bleach, and colors in proportion to the silver, so\n"
+       "paper white stays the paper's"),
+    N_("how strongly the shadow toner colors the print. it works from\n"
+       "the dense end up to the split point, as selenium and gold do,\n"
+       "and colors in proportion to the silver, so the deepest blacks\n"
+       "take its color most"),
+  };
+  for(int k = 0; k < 2; k++)
+  {
+    dt_gui_box_add(self->widget, dt_ui_section_label_new(_(toner_section[k])));
+    g->toner_menu[k] = dt_bauhaus_combobox_new(self);
+    dt_bauhaus_widget_set_label(g->toner_menu[k], toner_section[k], N_("toner"));
+    for(int i = 0; i < (int)G_N_ELEMENTS(_toners); i++)
+      dt_bauhaus_combobox_add(g->toner_menu[k], _(_toners[i].name));
+    dt_bauhaus_combobox_add(g->toner_menu[k], _("custom hue"));
+    gtk_widget_set_tooltip_text(g->toner_menu[k], _("set the hue below to a toner's color, to start from"));
+    dt_gui_box_add(self->widget, g->toner_menu[k]);
+    g_signal_connect(G_OBJECT(g->toner_menu[k]), "value-changed", G_CALLBACK(_toner_menu_changed), self);
+
+    g->toner_hue[k] = _new_slider(self, toner_hue_field[k], NULL,
+                                  _("the toner's color, as a hue"), 0);
+    dt_bauhaus_widget_set_label(g->toner_hue[k], toner_section[k], N_("hue"));
+    dt_bauhaus_slider_set_format(g->toner_hue[k], "°");
+    for(int i = 0; i <= 12; i++)
+    {
+      float rgb[3];
+      _hue_display_color(30.0f * i, rgb);
+      dt_bauhaus_slider_set_stop(g->toner_hue[k], i / 12.0f, rgb[0], rgb[1], rgb[2]);
+    }
+    g->toner_amount[k] = _new_slider(self, toner_amount_field[k], NULL, _(toner_amount_tooltip[k]), 0);
+    dt_bauhaus_widget_set_label(g->toner_amount[k], toner_section[k], N_("strength"));
+    dt_bauhaus_slider_set_format(g->toner_amount[k], "%");
+    dt_bauhaus_slider_set_digits(g->toner_amount[k], 0);
+  }
+
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "split")));
+  g->tone_split = _new_slider(self, "tone_split", N_("split point"),
+                              _("where along the print the highlight toner hands over to the\n"
+                                "shadow toner: 0% is paper white, 100% paper black"), 0);
+  dt_bauhaus_slider_set_format(g->tone_split, "%");
+  dt_bauhaus_slider_set_digits(g->tone_split, 0);
+  g->tone_softness = _new_slider(self, "tone_softness", N_("split softness"),
+                                 _("how gradually the two toners blend into each other"), 0);
+  dt_bauhaus_slider_set_format(g->tone_softness, "%");
+  dt_bauhaus_slider_set_digits(g->tone_softness, 0);
+
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "paper")));
+  g->image_tone = _new_slider(self, "image_tone", N_("image tone"),
+                              _("the color of the untoned silver, over the whole print, as\n"
+                                "papers have: lower is a cool-tone paper, higher warm-tone"), 0);
+  dt_bauhaus_slider_set_format(g->image_tone, "%");
+  dt_bauhaus_slider_set_digits(g->image_tone, 0);
+  g->paper_tint = _new_slider(self, "paper_tint", N_("paper tint"),
+                              _("the color of the paper base itself, under the whole print:\n"
+                                "lower is a bright, cool white, higher cream"), 0);
+  dt_bauhaus_slider_set_format(g->paper_tint, "%");
+  dt_bauhaus_slider_set_digits(g->paper_tint, 0);
+
   self->widget = main_box;
 
   const int view = dt_conf_get_int("plugins/darkroom/filminversion/layer_view") == 1 ? 1 : 0;
@@ -3686,6 +3934,7 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     gtk_widget_set_visible(g->layer_curves, color);
     gtk_widget_set_visible(g->color_page, color);
     gtk_widget_set_visible(g->xt_page, color);
+    gtk_widget_set_visible(g->toning_page, !color);
     gtk_widget_set_visible(g->range_box, !positive);
     gtk_widget_set_visible(g->cast_removal, !positive);
   }
@@ -3719,6 +3968,20 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   gboolean xt_slider = !w;
   for(int i = 0; i < 6; i++) xt_slider |= w == g->xt[i];
   if(xt_slider) _xt_menu_sync(self);
+
+  if(!w || w == g->toner_hue[0] || w == g->toner_hue[1]) _toner_menu_sync(self);
+  if(!w || w == g->toner_amount[0] || w == g->toner_amount[1])
+  {
+    for(int k = 0; k < 2; k++)
+    {
+      const gboolean on = (k ? p->tone_sh_amount : p->tone_hl_amount) > 0.0f;
+      gtk_widget_set_sensitive(g->toner_menu[k], on);
+      gtk_widget_set_sensitive(g->toner_hue[k], on);
+    }
+    const gboolean any = p->tone_hl_amount > 0.0f || p->tone_sh_amount > 0.0f;
+    gtk_widget_set_sensitive(g->tone_split, any);
+    gtk_widget_set_sensitive(g->tone_softness, any);
+  }
 }
 
 void gui_update(dt_iop_module_t *const self)

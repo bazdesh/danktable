@@ -154,6 +154,7 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
      blue_scale (its width, 1 by default) the blue protection
    wmode is one of FI_WEIGHTS_*, weights the buffer of each pixel's skin
      and blue weights it writes or reads, two floats a pixel
+   toning and tone_* are the B&W toning, as in the module's tuning
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -176,7 +177,10 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float blue_protect, const float blue_hue, const float blue_scale,
               const int crosstalk, const float4 xt_r, const float4 xt_g, const float4 xt_b,
               const float paper_white, const float4 midtone_gamma, const float4 mid_c,
-              const int wmode, global float2 *weights)
+              const int wmode, global float2 *weights,
+              const int toning, const float4 tone_hl, const float4 tone_sh,
+              const float4 tone_img, const float4 tone_paper,
+              const float tone_split, const float tone_softness)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -206,9 +210,18 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(midtone_gamma.w != 0.0f)
       vb += midtone_gamma.w * FI_MIDTONE_WIDTH * tanh((vb - mid_c.w) / FI_MIDTONE_WIDTH);
     const float4 v = (float4)(vb);
-    const float4 d_print = fi_hd_curve(v, curve);
-    const float o = out_scale * (fi_density_to_linear(d_print).x - bpc_black) / (1.0f - bpc_black);
-    res = (float4)(o, o, o, pix.w);
+    float4 d_print = fi_hd_curve(v, curve);
+    if(toning)
+    {
+      // see the B&W toning in _process_print()
+      const float silver = fmax(d_print.x - curve.z, 0.0f);
+      const float pos = silver / fmax(curve.w - curve.z, 1e-3f);
+      const float w = fi_smoothstep01((pos - tone_split) / tone_softness + 0.5f);
+      const float4 t = tone_img + (1.0f - w) * tone_hl + w * tone_sh;
+      d_print = fmin(fmin(d_print + silver * t, curve.w) + tone_paper, curve.w);
+    }
+    const float4 o = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
+    res = (float4)(o.x, o.y, o.z, pix.w);
   }
   else
   {
