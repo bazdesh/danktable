@@ -74,6 +74,9 @@ typedef struct dt_iop_glow_global_data_t
 // the glow is computed on a downscaled copy whose long edge is about this
 // size: it is low-frequency by nature, and this keeps long streaks cheap
 #define GLOW_WORK_SIZE 1024.f
+// a sharp star needs a finer copy, as no ray comes out thinner than one of
+// its pixels. Up to this size: twice as fine costs four times the memory.
+#define GLOW_STAR_WORK_SIZE 2048.f
 
 // default spread and softness, used to keep the glow's brightness roughly
 // independent of its size (see _glow_gain())
@@ -87,11 +90,10 @@ typedef struct dt_iop_glow_global_data_t
 // the exponential ray of a bright light still shows that far out. The faded
 // ray ends there, and the tip spread widens the ray up to there.
 #define GLOW_RAY_REACH 5.f
-// how much a ray widens with distance at 100% tip spread: its width at the
-// tip is this share of its reach
+// how wide a ray turns at its tip at 100% tip spread, as a share of its reach
 #define GLOW_TIP_WIDEN 0.06f
-// number of pieces a widening ray is built of, each wider than the last
-#define GLOW_TIP_PIECES 6
+// the widths a widening ray is blended through, beyond its own at the light
+#define GLOW_TIP_NODES 3
 
 const char *name()
 {
@@ -228,6 +230,15 @@ static float _glow_spread_of(const dt_iop_glow_data_t *d)
   return d->style == DT_GLOW_STAR ? 0.25f * d->spread * d->spread : d->spread;
 }
 
+// width of a ray as a share of the image diagonal. The star's softness goes
+// from far sharper than the other styles allow (0.02%) to where its rays
+// still keep their shape (0.5%), in equal ratios along the slider.
+static float _glow_ray_width(const dt_iop_glow_data_t *d)
+{
+  return d->style == DT_GLOW_STAR ? 0.0002f * powf(25.f, d->softness)
+                                  : 0.001f + 0.02f * d->softness;
+}
+
 static _glow_geometry_t _glow_geometry(const dt_iop_glow_data_t *d,
                                        const dt_dev_pixelpipe_iop_t *piece,
                                        const float scale)
@@ -240,9 +251,15 @@ static _glow_geometry_t _glow_geometry(const dt_iop_glow_data_t *d,
   g.diag = sqrtf(full_w * full_w + full_h * full_h);
   const float spread = _glow_spread_of(d);
   g.length = 0.5f * spread * g.diag;
-  g.sigma_perp = (0.001f + 0.02f * d->softness) * g.diag;
+  g.sigma_perp = _glow_ray_width(d) * g.diag;
   g.sigma_iso = (d->style == DT_GLOW_HALATION ? 0.05f : 0.15f) * spread * g.diag;
   g.factor = MAX(1, (int)ceilf(fmaxf(full_w, full_h) / GLOW_WORK_SIZE));
+  if(d->style == DT_GLOW_STAR)
+  {
+    // fine enough that a ray is at least a pixel wide, within the size limit
+    const int finest = MAX(1, (int)ceilf(fmaxf(full_w, full_h) / GLOW_STAR_WORK_SIZE));
+    g.factor = CLAMP((int)floorf(g.sigma_perp), finest, g.factor);
+  }
   return g;
 }
 
@@ -476,211 +493,206 @@ typedef struct _glow_ray_t
 {
   float a, b;      // the exponential: weight b * a^j at distance j
   float fade;      // share of the faded profile, the rest is exponential
-  float fade_len;  // length of the faded profile, where it reaches 0
+  int reach;       // where the faded profile ends and the tip is reached
   float fade_norm; // 1 / sum of the faded profile's weights
 } _glow_ray_t;
-
-// weight of the ray at distance j from its light
-static inline float _glow_ray_weight(const _glow_ray_t *r, const int j)
-{
-  const float t = j / r->fade_len;
-  const float q = t < 1.f ? 1.f - t * t : 0.f;
-  return (1.f - r->fade) * r->b * powf(r->a, j) + r->fade * r->fade_norm * q;
-}
-
-// running sums of one row that every piece of its rays is read from: the
-// exponential trail in both directions (ef towards +u, eb towards -u) and,
-// for the faded profile, sums of x, i x and i^2 x up to each pixel
-static void _glow_ray_sums(const float *const restrict x,
-                           const int n,
-                           const _glow_ray_t *r,
-                           const gboolean two_sided,
-                           float *const restrict ef,
-                           float *const restrict eb,
-                           double *const restrict p)
-{
-  if(r->fade < 1.f)
-  {
-    float acc[3] = { 0.f, 0.f, 0.f };
-    for(int u = 0; u < n; u++)
-      for(int k = 0; k < 3; k++)
-      {
-        acc[k] = r->b * x[4 * u + k] + r->a * acc[k];
-        ef[3 * u + k] = acc[k];
-      }
-    if(two_sided)
-    {
-      acc[0] = acc[1] = acc[2] = 0.f;
-      for(int u = n - 1; u >= 0; u--)
-        for(int k = 0; k < 3; k++)
-        {
-          acc[k] = r->b * x[4 * u + k] + r->a * acc[k];
-          eb[3 * u + k] = acc[k];
-        }
-    }
-  }
-  if(r->fade > 0.f)
-  {
-    // p[9 i + 3 m + k]: sum over i' < i of i'^m x[i'] for channel k
-    for(int q = 0; q < 9; q++) p[q] = 0.0;
-    for(int i = 0; i < n; i++)
-    {
-      const double *const restrict prev = p + (size_t)9 * i;
-      double *const restrict next = p + (size_t)9 * (i + 1);
-      for(int k = 0; k < 3; k++)
-      {
-        const double v = x[4 * i + k];
-        next[k] = prev[k] + v;
-        next[3 + k] = prev[3 + k] + v * i;
-        next[6 + k] = prev[6 + k] + v * i * (double)i;
-      }
-    }
-  }
-}
-
-// the faded profile over the sources lo..hi (included), seen from pixel u:
-// the sum of (1 - ((u - i) / length)^2) x[i], the same for either side
-static inline void _glow_fade_window(const double *const restrict p,
-                                     const int u,
-                                     const int lo,
-                                     const int hi,
-                                     const double inv_len2,
-                                     const float weight,
-                                     float out[3])
-{
-  const double *const restrict ph = p + (size_t)9 * (hi + 1);
-  const double *const restrict pl = p + (size_t)9 * lo;
-  for(int k = 0; k < 3; k++)
-  {
-    const double s0 = ph[k] - pl[k];
-    const double s1 = ph[3 + k] - pl[3 + k];
-    const double s2 = ph[6 + k] - pl[6 + k];
-    const double v = s0 - ((double)u * u * s0 - 2.0 * u * s1 + s2) * inv_len2;
-    out[k] += weight * (float)v;
-  }
-}
-
-// one piece of the rays along a row: the part of the trail between the
-// distances j0 (included) and j1 (excluded; j1 < 0 for no end), towards +u
-// and, for a streak, towards -u too. Read from the row's running sums in a
-// fixed number of steps per pixel, however long the ray.
-static void _glow_ray_piece(const float *const restrict x,
-                            float *const restrict y,
-                            const int n,
-                            const _glow_ray_t *r,
-                            const gboolean two_sided,
-                            const float center,
-                            const float norm,
-                            const int j0,
-                            const int j1,
-                            const float *const restrict ef,
-                            const float *const restrict eb,
-                            const double *const restrict p)
-{
-  const float exp_w = 1.f - r->fade;
-  const float exp_a = exp_w * powf(r->a, j0);
-  const int m = j1 < 0 ? -1 : j1 - j0;
-  const float a_m = m < 0 ? 0.f : powf(r->a, m);
-  // the faded profile has nothing past its length
-  const int fade_end = (int)ceilf(r->fade_len);
-  const int f1 = j1 < 0 ? fade_end : MIN(j1, fade_end);
-  const gboolean fade = r->fade > 0.f && f1 > j0;
-  const float fade_w = r->fade * r->fade_norm;
-  const double inv_len2 = 1.0 / ((double)r->fade_len * r->fade_len);
-
-  for(int u = 0; u < n; u++)
-  {
-    float out[3] = { 0.f, 0.f, 0.f };
-    if(exp_w > 0.f)
-    {
-      // e at u - j0 holds distances j0 and up; take away j1 and beyond
-      if(u - j0 >= 0)
-        for(int k = 0; k < 3; k++)
-        {
-          float v = ef[3 * (u - j0) + k];
-          if(m >= 0 && u - j1 >= 0) v -= a_m * ef[3 * (u - j1) + k];
-          out[k] += exp_a * v;
-        }
-      if(two_sided && u + j0 < n)
-        for(int k = 0; k < 3; k++)
-        {
-          float v = eb[3 * (u + j0) + k];
-          if(m >= 0 && u + j1 < n) v -= a_m * eb[3 * (u + j1) + k];
-          out[k] += exp_a * v;
-        }
-    }
-    if(fade)
-    {
-      // sources u - j for j in [j0, f1), and u + j on the other side
-      const int hi = u - j0;
-      const int lo = MAX(u - f1 + 1, 0);
-      if(hi >= lo) _glow_fade_window(p, u, lo, hi, inv_len2, fade_w, out);
-      if(two_sided)
-      {
-        const int lo2 = u + j0;
-        const int hi2 = MIN(u + f1 - 1, n - 1);
-        if(hi2 >= lo2) _glow_fade_window(p, u, lo2, hi2, inv_len2, fade_w, out);
-      }
-    }
-    // a streak counts its center twice, once for each side
-    if(two_sided && j0 == 0)
-      for(int k = 0; k < 3; k++) out[k] -= center * x[4 * u + k];
-    for(int k = 0; k < 3; k++) y[4 * u + k] = out[k] * norm;
-  }
-}
 
 static void _glow_ray_setup(_glow_ray_t *r, const float length, const float falloff)
 {
   r->a = expf(-1.f / fmaxf(length, 1e-3f));
   r->b = 1.f - r->a;
   r->fade = CLAMP(falloff, 0.f, 1.f);
-  r->fade_len = fmaxf(GLOW_RAY_REACH * length, 1.f);
+  r->reach = MAX(1, (int)roundf(GLOW_RAY_REACH * length));
   double z = 0.0;
-  for(int j = 0; j < (int)ceilf(r->fade_len); j++)
+  for(int j = 0; j < r->reach; j++)
   {
-    const double t = j / (double)r->fade_len;
-    z += t < 1.0 ? 1.0 - t * t : 0.0;
+    const double t = j / (double)r->reach;
+    z += 1.0 - t * t;
   }
-  r->fade_norm = (float)(1.0 / fmax(z, 1e-6));
+  r->fade_norm = (float)(1.0 / z);
 }
 
-// the lights at 1/q of the size, each pixel the average of a q x q block
-static void _glow_shrink(const float *const restrict in,
-                         const int w,
-                         const int h,
-                         float *const restrict out,
-                         const int ow,
-                         const int oh,
-                         const int q)
+// weight of the ray at distance j from its light
+static inline float _glow_ray_weight(const _glow_ray_t *r, const int j)
 {
-  const float norm = 1.f / (q * q);
-  DT_OMP_FOR()
-  for(int y = 0; y < oh; y++)
-    for(int x = 0; x < ow; x++)
+  const float t = (float)j / r->reach;
+  const float q = t < 1.f ? 1.f - t * t : 0.f;
+  return (1.f - r->fade) * r->b * powf(r->a, j) + r->fade * r->fade_norm * q;
+}
+
+// running sums of one row that the rays are read from, towards +u (f) and
+// towards -u (b): e sums the exponential trail, g the same trail weighted by
+// distance; p holds sums of x, i x, i^2 x and i^3 x up to each pixel, for
+// the faded profile
+static void _glow_ray_sums(const float *const restrict x,
+                           const int n,
+                           const _glow_ray_t *r,
+                           const gboolean two_sided,
+                           const gboolean tip,
+                           float *const restrict ef,
+                           float *const restrict gf,
+                           float *const restrict eb,
+                           float *const restrict gb,
+                           double *const restrict p)
+{
+  if(r->fade < 1.f)
+  {
+    // e[u] = b x[u] + a e[u-1]; g[u] = a (g[u-1] + e[u-1])
+    float e[3] = { 0.f, 0.f, 0.f }, g[3] = { 0.f, 0.f, 0.f };
+    for(int u = 0; u < n; u++)
+      for(int k = 0; k < 3; k++)
+      {
+        g[k] = r->a * (g[k] + e[k]);
+        e[k] = r->b * x[4 * u + k] + r->a * e[k];
+        ef[3 * u + k] = e[k];
+        if(tip) gf[3 * u + k] = g[k];
+      }
+    if(two_sided)
     {
-      float acc[3] = { 0.f, 0.f, 0.f };
-      for(int dy = 0; dy < q; dy++)
-        for(int dx = 0; dx < q; dx++)
+      for(int k = 0; k < 3; k++) e[k] = g[k] = 0.f;
+      for(int u = n - 1; u >= 0; u--)
+        for(int k = 0; k < 3; k++)
         {
-          const int xx = q * x + dx;
-          const int yy = q * y + dy;
-          if(xx >= w || yy >= h) continue;
-          const float *const restrict pix = in + 4 * ((size_t)yy * w + xx);
-          for(int k = 0; k < 3; k++) acc[k] += pix[k];
+          g[k] = r->a * (g[k] + e[k]);
+          e[k] = r->b * x[4 * u + k] + r->a * e[k];
+          eb[3 * u + k] = e[k];
+          if(tip) gb[3 * u + k] = g[k];
         }
-      float *const restrict o = out + 4 * ((size_t)y * ow + x);
-      for(int k = 0; k < 3; k++) o[k] = acc[k] * norm;
-      o[3] = 0.f;
     }
+  }
+  if(r->fade > 0.f)
+  {
+    // p[12 i + 3 m + k]: sum over i' < i of i'^m x[i'] for channel k
+    for(int q = 0; q < 12; q++) p[q] = 0.0;
+    for(int i = 0; i < n; i++)
+    {
+      const double *const restrict prev = p + (size_t)12 * i;
+      double *const restrict next = p + (size_t)12 * (i + 1);
+      const double di = i;
+      for(int k = 0; k < 3; k++)
+      {
+        const double v = x[4 * i + k];
+        next[k] = prev[k] + v;
+        next[3 + k] = prev[3 + k] + v * di;
+        next[6 + k] = prev[6 + k] + v * di * di;
+        next[9 + k] = prev[9 + k] + v * di * di * di;
+      }
+    }
+  }
+}
+
+// the faded profile over the sources lo..hi (included), seen from pixel u
+// at distances j = |u - i| (side is +1 for sources before u): adds
+// sum (1 - (j/R)^2) x to plain and, if wanted, sum (1 - (j/R)^2) j x to by_dist
+static inline void _glow_fade_window(const double *const restrict p,
+                                     const double u,
+                                     const int lo,
+                                     const int hi,
+                                     const int side,
+                                     const double inv_r2,
+                                     const double weight,
+                                     double plain[3],
+                                     double by_dist[3])
+{
+  if(hi < lo) return;
+  const double *const restrict ph = p + (size_t)12 * (hi + 1);
+  const double *const restrict pl = p + (size_t)12 * lo;
+  for(int k = 0; k < 3; k++)
+  {
+    const double s0 = ph[k] - pl[k];
+    const double s1 = ph[3 + k] - pl[3 + k];
+    const double s2 = ph[6 + k] - pl[6 + k];
+    // sums of j^2 x and, with j = side (u - i), j x and j^3 x
+    const double j2 = u * u * s0 - 2.0 * u * s1 + s2;
+    if(plain) plain[k] += weight * (s0 - j2 * inv_r2);
+    if(by_dist)
+    {
+      const double s3 = ph[9 + k] - pl[9 + k];
+      const double j1 = side * (u * s0 - s1);
+      const double j3 = side * (u * u * u * s0 - 3.0 * u * u * s1 + 3.0 * u * s2 - s3);
+      by_dist[k] += weight * (j1 - j3 * inv_r2);
+    }
+  }
+}
+
+// one row of the rays: out[0] gets the whole ray, out[m] for m = 1..nodes
+// the ray weighted by min(j, node[m]) at distance j, the sums the widening
+// is blended from. All come from the running sums in a fixed number of
+// steps per pixel, however long the ray.
+static void _glow_ray_row(const float *const restrict x,
+                          float *const out[],
+                          const int n,
+                          const _glow_ray_t *r,
+                          const gboolean two_sided,
+                          const float center,
+                          const float norm,
+                          const int nodes,
+                          const int node[],
+                          const float *const restrict ef,
+                          const float *const restrict gf,
+                          const float *const restrict eb,
+                          const float *const restrict gb,
+                          const double *const restrict p)
+{
+  const float exp_w = 1.f - r->fade;
+  const int R = r->reach;
+  const double inv_r2 = 1.0 / ((double)R * R);
+  const double fade_w = (double)r->fade * r->fade_norm;
+  float a_c[GLOW_TIP_NODES + 1];
+  for(int m = 1; m <= nodes; m++) a_c[m] = powf(r->a, node[m]);
+
+  for(int u = 0; u < n; u++)
+  {
+    double acc[GLOW_TIP_NODES + 1][3] = { { 0.0 } };
+    for(int side = 1; side >= (two_sided ? -1 : 1); side -= 2)
+    {
+      const float *const restrict e = side > 0 ? ef : eb;
+      const float *const restrict g = side > 0 ? gf : gb;
+      if(exp_w > 0.f)
+        for(int k = 0; k < 3; k++)
+        {
+          acc[0][k] += exp_w * e[3 * u + k];
+          // sum of b a^j min(j, c) x: g at u, less what lies past c
+          for(int m = 1; m <= nodes; m++)
+          {
+            const int far = u - side * node[m];
+            const float g_far = far >= 0 && far < n ? g[3 * far + k] : 0.f;
+            acc[m][k] += exp_w * (g[3 * u + k] - a_c[m] * g_far);
+          }
+        }
+      if(fade_w > 0.0)
+      {
+        // sources at distances [j0, j1) on this side of u
+#define WINDOW(j0, j1) \
+        (side > 0 ? MAX(u - (j1) + 1, 0) : u + (j0)), (side > 0 ? u - (j0) : MIN(u + (j1) - 1, n - 1))
+        _glow_fade_window(p, u, WINDOW(0, R), side, inv_r2, fade_w, acc[0], NULL);
+        for(int m = 1; m <= nodes; m++)
+        {
+          const int c = node[m];
+          double near[3] = { 0.0 }, past[3] = { 0.0 };
+          _glow_fade_window(p, u, WINDOW(0, c), side, inv_r2, fade_w, NULL, near);
+          if(c < R) _glow_fade_window(p, u, WINDOW(c, R), side, inv_r2, fade_w, past, NULL);
+          for(int k = 0; k < 3; k++) acc[m][k] += near[k] + c * past[k];
+        }
+#undef WINDOW
+      }
+    }
+    // a streak counts its center twice, once for each side; min(0, c) = 0
+    if(two_sided)
+      for(int k = 0; k < 3; k++) acc[0][k] -= center * x[4 * u + k];
+    for(int m = 0; m <= nodes; m++)
+    {
+      for(int k = 0; k < 3; k++) out[m][4 * u + k] = (float)acc[m][k] * norm;
+      out[m][4 * u + 3] = 0.f;
+    }
+  }
 }
 
 // the rays of a star with a chosen falloff and tip spread, in the rotated
-// buffer: rot holds the lights and gets the rays. A widening ray is the sum
-// of pieces along it, each blurred across a little wider than the last.
-// Rays blurred wide enough are built at half or quarter size, where they
-// lose no visible detail, and scaled back up: most of the work otherwise.
-// All pieces of a ray take the same size, set by the narrowest one: pieces
-// of different sizes would not meet exactly and leave bright knots.
+// buffer: rot holds the lights and gets the rays. With tip spread a ray
+// widens steadily from its own width at the light to its widest at the
+// reach: it is blended from rays of growing width, each taking over from
+// the one before between two nodes along the ray.
 static void _glow_shaped_rays(float *const restrict rot,
                               const int rw,
                               const int rh,
@@ -690,88 +702,86 @@ static void _glow_shaped_rays(float *const restrict rot,
                               const float falloff,
                               const float tip_spread)
 {
-  const float reach = GLOW_RAY_REACH * length;
-  const int pieces = tip_spread > 0.f ? GLOW_TIP_PIECES : 1;
-  const float narrowest = sigma_perp + tip_spread * GLOW_TIP_WIDEN * 0.5f * reach / pieces;
-  // a blur of 2 pixels hides the steps of a half-size build
-  const int q = narrowest >= 4.f ? 4 : narrowest >= 2.f ? 2 : 1;
-  const int lw = (rw + q - 1) / q;
-  const int lh = (rh + q - 1) / q;
-  const size_t lpix = (size_t)lw * lh;
-
-  // the lights, the current piece and the sum of the pieces, at the build size
-  float *const restrict lsrc = q > 1 ? dt_alloc_align_float(4 * lpix) : rot;
-  float *const restrict piece = dt_alloc_align_float(4 * lpix);
-  float *const restrict sum = dt_alloc_align_float(4 * lpix);
-  if(!lsrc || !piece || !sum)
-  {
-    if(q > 1) dt_free_align(lsrc);
-    dt_free_align(piece);
-    dt_free_align(sum);
-    return;
-  }
-  if(q > 1) _glow_shrink(rot, rw, rh, lsrc, lw, lh, q);
-  memset(sum, 0, sizeof(float) * 4 * lpix);
-
+  const size_t npix = (size_t)rw * rh;
   _glow_ray_t r;
-  _glow_ray_setup(&r, length / q, falloff);
+  _glow_ray_setup(&r, length, falloff);
   const float center = _glow_ray_weight(&r, 0);
   const float norm = two_sided ? 1.f / (2.f - center) : 1.f;
-  // shrinking (a box q wide) and scaling back up (a tent q wide on each
-  // side) soften the rays a little already
-  const float soften = q > 1 ? (q * q - 1) / 12.f + q * q / 6.f : 0.f;
 
-  for(int s = 0; s < pieces; s++)
+  // nodes evenly along the reach; node 0 is the light
+  const int nodes = tip_spread > 0.f ? MIN(GLOW_TIP_NODES, r.reach) : 0;
+  int node[GLOW_TIP_NODES + 1] = { 0 };
+  for(int m = 1; m <= nodes; m++) node[m] = MAX(node[m - 1] + 1, (r.reach * m + nodes / 2) / nodes);
+
+  float *buf[GLOW_TIP_NODES + 1] = { NULL };
+  gboolean ok = TRUE;
+  for(int m = 0; m <= nodes; m++)
+    ok = ok && (buf[m] = dt_alloc_align_float(4 * npix)) != NULL;
+  if(!ok)
   {
-    const int j0 = (int)roundf(reach / q * s / pieces);
-    const int j1 = s == pieces - 1 ? -1 : (int)roundf(reach / q * (s + 1) / pieces);
-    if(j1 >= 0 && j1 <= j0) continue;
-    const float mid = reach * (s + 0.5f) / pieces;
-    const float sigma = sigma_perp + tip_spread * GLOW_TIP_WIDEN * mid;
+    for(int m = 0; m <= nodes; m++) dt_free_align(buf[m]);
+    return;
+  }
 
-    DT_OMP_PRAGMA(parallel)
+  DT_OMP_PRAGMA(parallel)
+  {
+    // scratch for one row, allocated once per thread
+    float *const restrict ef = dt_alloc_align_float((size_t)3 * rw);
+    float *const restrict gf = dt_alloc_align_float((size_t)3 * rw);
+    float *const restrict eb = dt_alloc_align_float((size_t)3 * rw);
+    float *const restrict gb = dt_alloc_align_float((size_t)3 * rw);
+    double *const restrict p = dt_alloc_aligned(sizeof(double) * 12 * (rw + 1));
+    if(ef && gf && eb && gb && p)
     {
-      // scratch for one row, allocated once per thread
-      float *const restrict ef = dt_alloc_align_float((size_t)3 * lw);
-      float *const restrict eb = dt_alloc_align_float((size_t)3 * lw);
-      double *const restrict p = dt_alloc_aligned(sizeof(double) * 9 * (lw + 1));
-      if(ef && eb && p)
+      DT_OMP_PRAGMA(for schedule(static))
+      for(int v = 0; v < rh; v++)
       {
-        DT_OMP_PRAGMA(for schedule(static))
-        for(int v = 0; v < lh; v++)
+        const float *const restrict x = rot + (size_t)4 * v * rw;
+        float *row[GLOW_TIP_NODES + 1];
+        for(int m = 0; m <= nodes; m++) row[m] = buf[m] + (size_t)4 * v * rw;
+        _glow_ray_sums(x, rw, &r, two_sided, nodes > 0, ef, gf, eb, gb, p);
+        _glow_ray_row(x, row, rw, &r, two_sided, center, norm, nodes, node, ef, gf, eb, gb, p);
+        // ramp m rises from 0 at node m-1 to 1 at node m: from the sums
+        // weighted by min(j, node) it is their difference over the gap.
+        // Then the ray of width m is ramp m less ramp m+1, the first one
+        // the whole ray less ramp 1, the last one ramp m itself.
+        for(int i = 0; i < 4 * rw; i++)
         {
-          const float *const restrict x = lsrc + (size_t)4 * v * lw;
-          _glow_ray_sums(x, lw, &r, two_sided, ef, eb, p);
-          _glow_ray_piece(x, piece + (size_t)4 * v * lw, lw, &r, two_sided, center, norm,
-                          j0, j1, ef, eb, p);
+          float prev_sum = 0.f, ramp_prev = 1.f;
+          const float whole = row[0][i];
+          for(int m = 1; m <= nodes; m++)
+          {
+            const float ramp = (row[m][i] - prev_sum) / (node[m] - node[m - 1]);
+            prev_sum = row[m][i];
+            row[m - 1][i] = m == 1 ? whole - ramp : ramp_prev - ramp;
+            ramp_prev = ramp;
+          }
+          if(nodes > 0) row[nodes][i] = ramp_prev;
         }
       }
-      dt_free_align(ef);
-      dt_free_align(eb);
-      dt_free_align(p);
     }
-
-    _blur_axis(piece, lw, lh, sqrtf(fmaxf(sigma * sigma - soften, 0.f)) / q, TRUE, FALSE, TRUE);
-    DT_OMP_FOR_SIMD(aligned(sum, piece : 64))
-    for(size_t i = 0; i < 4 * lpix; i++) sum[i] += piece[i];
+    dt_free_align(ef);
+    dt_free_align(gf);
+    dt_free_align(eb);
+    dt_free_align(gb);
+    dt_free_align(p);
   }
 
-  if(q == 1)
-    memcpy(rot, sum, sizeof(float) * 4 * lpix);
-  else
+  for(int m = 0; m <= nodes; m++)
   {
-    DT_OMP_FOR()
-    for(int y = 0; y < rh; y++)
-      for(int x = 0; x < rw; x++)
-      {
-        float *const restrict o = rot + 4 * ((size_t)y * rw + x);
-        _bilinear_zero(sum, lw, lh, (x + 0.5f) / q - 0.5f, (y + 0.5f) / q - 0.5f, o);
-        o[3] = 0.f;
-      }
-    dt_free_align(lsrc);
+    const float sigma = sigma_perp + tip_spread * GLOW_TIP_WIDEN * node[m];
+    _blur_axis(buf[m], rw, rh, sigma, TRUE, FALSE, TRUE);
+    if(m > 0)
+    {
+      float *const restrict sum = buf[0];
+      const float *const restrict add = buf[m];
+      DT_OMP_FOR_SIMD(aligned(sum, add : 64))
+      for(size_t i = 0; i < 4 * npix; i++) sum[i] += add[i];
+    }
   }
-  dt_free_align(piece);
-  dt_free_align(sum);
+
+  memcpy(rot, buf[0], sizeof(float) * 4 * npix);
+  for(int m = 0; m <= nodes; m++) dt_free_align(buf[m]);
 }
 
 // streak and motion: rotate the work buffer so the direction runs along its
@@ -1179,7 +1189,7 @@ static float _glow_gain(const dt_iop_glow_data_t *d)
              * sqrtf((0.001f + 0.02f * d->softness) / (0.001f + 0.02f * GLOW_SOFTNESS_REF));
     case DT_GLOW_STAR:
       return d->amount * 5.f * spread
-             * sqrtf((0.001f + 0.02f * d->softness) / (0.001f + 0.02f * GLOW_SOFTNESS_REF));
+             * sqrtf(_glow_ray_width(d) / (0.001f + 0.02f * GLOW_SOFTNESS_REF));
     case DT_GLOW_MOTION:
       return d->amount * 4.f * spread
              * sqrtf((0.001f + 0.02f * d->softness) / (0.001f + 0.02f * GLOW_SOFTNESS_REF));
@@ -1490,14 +1500,16 @@ void gui_init(dt_iop_module_t *self)
                                                   "of the light, as the coatings of an anamorphic lens do.\n"
                                                   "at 0% warmth the glow is neutral white"));
   gtk_widget_set_tooltip_text(g->direction, _("angle of the streaks, trails or star, counterclockwise from horizontal"));
-  gtk_widget_set_tooltip_text(g->softness, _("streaks, trails and star: width of the rays.\n"
+  gtk_widget_set_tooltip_text(g->softness, _("streaks and trails: width of the rays.\n"
+                                             "star: width of the rays, from very sharp at 0% to soft at 100%.\n"
                                              "halation and bloom: how much light goes to the soft outer glow\n"
                                              "rather than the bright core; at 0% it all stays in the core"));
   gtk_widget_set_tooltip_text(g->rays, _("number of rays of the star"));
   gtk_widget_set_tooltip_text(g->falloff, _("how the rays fade along their length.\n"
                                             "0% fades fast from a bright base, 100% keeps the rays\n"
                                             "even for most of their length, then fades them out"));
-  gtk_widget_set_tooltip_text(g->tip_spread, _("how much the rays widen and soften towards their tips"));
+  gtk_widget_set_tooltip_text(g->tip_spread, _("how much the rays soften and widen towards their tips,\n"
+                                               "while they stay sharp at the light"));
   gtk_widget_set_tooltip_text(g->center, _("soft glow around each light at the center of the star,\n"
                                            "growing with the size of the star. the rays stay crisp"));
 }
