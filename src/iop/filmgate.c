@@ -95,9 +95,9 @@ const char **description(dt_iop_module_t *self)
        "with rounded corners and an uneven edge. place it before a film\n"
        "simulation so the frame is developed as unexposed film"),
      _("creative"),
-     _("linear or non-linear, RGB"),
-     _("linear or non-linear, RGB"),
-     _("linear or non-linear, RGB"));
+     _("linear, RGB, scene-referred"),
+     _("linear, RGB"),
+     _("linear, RGB, scene-referred"));
 }
 
 int flags()
