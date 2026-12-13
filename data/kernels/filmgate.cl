@@ -93,7 +93,8 @@ filmgate(read_only image2d_t in,
          const float corner,
          const float soft,
          const float clear,
-         const uint seed)
+         const uint seed,
+         const float fog)
 {
   const int i = get_global_id(0);
   const int j = get_global_id(1);
@@ -107,7 +108,7 @@ filmgate(read_only image2d_t in,
   if(px < 0 || px >= pw || py < 0 || py >= ph
      || ix < 0 || ix >= iwidth || iy < 0 || iy >= iheight)
   {
-    write_imagef(out, (int2)(i, j), (float4)(0.0f));
+    write_imagef(out, (int2)(i, j), (float4)(fog, fog, fog, 0.0f));
     return;
   }
 
@@ -135,5 +136,6 @@ filmgate(read_only image2d_t in,
     a = t * t * (3.0f - 2.0f * t);
   }
 
-  write_imagef(out, (int2)(i, j), (float4)(pix.x * a, pix.y * a, pix.z * a, pix.w));
+  const float f = fog * (1.0f - a);
+  write_imagef(out, (int2)(i, j), (float4)(pix.x * a + f, pix.y * a + f, pix.z * a + f, pix.w));
 }

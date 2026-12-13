@@ -36,8 +36,8 @@ DT_MODULE_INTROSPECTION(1, dt_iop_filmgate_params_t)
 
 typedef struct dt_iop_filmgate_params_t
 {
-  float sides;        // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 3.0 $DESCRIPTION: "sides"
-  float top_bottom;   // $MIN: 0.0 $MAX: 20.0 $DEFAULT: 3.0 $DESCRIPTION: "top and bottom"
+  float sides;        // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "sides"
+  float top_bottom;   // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "top and bottom"
   float overlap;      // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.2 $DESCRIPTION: "overlap"
   float shift_x;      // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "horizontal shift"
   float shift_y;      // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "vertical shift"
@@ -48,6 +48,7 @@ typedef struct dt_iop_filmgate_params_t
   float waviness;     // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.2 $DESCRIPTION: "waviness"
   float roughness;    // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.12 $DESCRIPTION: "roughness"
   int variant;        // $MIN: 0 $MAX: 999 $DEFAULT: 0 $DESCRIPTION: "edge variant"
+  float fog;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "fog"
 } dt_iop_filmgate_params_t;
 
 typedef dt_iop_filmgate_params_t dt_iop_filmgate_data_t;
@@ -59,7 +60,7 @@ typedef struct dt_iop_filmgate_global_data_t
 
 typedef struct dt_iop_filmgate_gui_data_t
 {
-  GtkWidget *sides, *top_bottom, *overlap;
+  GtkWidget *sides, *top_bottom, *overlap, *fog;
   GtkWidget *shift_x, *shift_y, *rotation, *jitter;
   GtkWidget *corner, *softness, *waviness, *roughness, *variant;
 } dt_iop_filmgate_gui_data_t;
@@ -195,6 +196,12 @@ static inline float _opening(const _gate_t *const g, const float x, const float 
 
   const float t = CLAMP(0.5f - dist / (2.0f * g->soft), 0.0f, 1.0f);
   return t * t * (3.0f - 2.0f * t);
+}
+
+// the light that reaches the gate: 100% is as much as a middle gray
+static inline float _fog_light(const dt_iop_filmgate_data_t *const d)
+{
+  return 0.1845f * d->fog / 100.0f;
 }
 
 // width and height are the full size of the picture in this pipe, scale is
@@ -379,6 +386,7 @@ static void _place(dt_dev_pixelpipe_iop_t *piece,
 
   const int ow = roi_out->width;
   const int oh = roi_out->height;
+  const float fog = _fog_light(piece->data);
 
   DT_OMP_FOR()
   for(int j = 0; j < oh; j++)
@@ -395,16 +403,16 @@ static void _place(dt_dev_pixelpipe_iop_t *piece,
       float *const op = o + (size_t)i * ch;
       if(!row_in || px < 0 || px >= pw || ix < 0 || ix >= roi_in->width)
       {
-        for(int c = 0; c < ch; c++) op[c] = 0.0f;
+        for(int c = 0; c < ch; c++) op[c] = gate && c < 3 ? fog : 0.0f;
         continue;
       }
       const float *const ip = in + ((size_t)iy * roi_in->width + ix) * ch;
       const float a = gate ? _opening(&g, (px + 0.5f - cx) * to_l, y) : 1.0f;
       if(ch == 4)
       {
-        op[0] = ip[0] * a;
-        op[1] = ip[1] * a;
-        op[2] = ip[2] * a;
+        op[0] = ip[0] * a + fog * (1.0f - a);
+        op[1] = ip[1] * a + fog * (1.0f - a);
+        op[2] = ip[2] * a + fog * (1.0f - a);
         op[3] = ip[3];
       }
       else
@@ -464,6 +472,7 @@ int process_cl(dt_iop_module_t *self,
   const float cx = 0.5f * W * s, cy = 0.5f * H * s;
   const float clear = g.reach + g.corner + g.soft;
   const uint32_t seed = g.seed;
+  const float fog = _fog_light(piece->data);
 
   return dt_opencl_enqueue_kernel_2d_args
     (devid, gd->kernel_filmgate, ow, oh,
@@ -473,7 +482,7 @@ int process_cl(dt_iop_module_t *self,
      CLARG(to_l), CLARG(cx), CLARG(cy),
      CLARG(g.cs), CLARG(g.sn), CLARG(g.ax), CLARG(g.ay),
      CLARG(g.overlap), CLARG(g.wav), CLARG(g.rough),
-     CLARG(g.corner), CLARG(g.soft), CLARG(clear), CLARG(seed));
+     CLARG(g.corner), CLARG(g.soft), CLARG(clear), CLARG(seed), CLARG(fog));
 }
 #endif
 
@@ -521,7 +530,7 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_filmgate_gui_data_t *g = IOP_GUI_ALLOC(filmgate);
   self->widget = dt_gui_vbox();
 
-  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "size")));
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "frame")));
   g->sides = _slider(self, "sides", "%", 2, FALSE,
                      _("width of the black frame left and right,\n"
                        "in percent of the picture's long side.\n"
@@ -533,6 +542,11 @@ void gui_init(dt_iop_module_t *self)
                        _("how far the gate reaches over the picture at least,\n"
                          "in percent of the long side. the uneven edge and the\n"
                          "rounded corners come in further from there"));
+  g->fog = _slider(self, "fog", "%", 2, TRUE,
+                   _("a little light on the frame, as from a light leak or old\n"
+                     "film, so the frame prints a touch lighter than the deepest\n"
+                     "black. 100% is as much light as a middle gray. 0 is the\n"
+                     "frame of fresh film"));
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "placement")));
   g->shift_x = _slider(self, "shift_x", "%", 0, FALSE,
