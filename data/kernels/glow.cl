@@ -114,9 +114,9 @@ kernel void glow_add(read_only image2d_t in,
                      const int ww,
                      const int wh,
                      const int factor,
-                     const float tint_r,
-                     const float tint_g,
-                     const float tint_b)
+                     const float4 tint_r,
+                     const float4 tint_g,
+                     const float4 tint_b)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -127,8 +127,9 @@ kernel void glow_add(read_only image2d_t in,
   const float wy = clamp((y + oy + 0.5f) * inv - 0.5f, 0.0f, wh - 1.0f);
   const float4 glow = read_imagef(work, samplerf, (float2)(wx + 0.5f, wy + 0.5f));
   float4 px = read_imagef(in, samplerA, (int2)(x + ox, y + oy));
-  px.x += tint_r * glow.x;
-  px.y += tint_g * glow.y;
-  px.z += tint_b * glow.z;
+  // the rows of the tint matrix
+  px.x += tint_r.x * glow.x + tint_r.y * glow.y + tint_r.z * glow.z;
+  px.y += tint_g.x * glow.x + tint_g.y * glow.y + tint_g.z * glow.z;
+  px.z += tint_b.x * glow.x + tint_b.y * glow.y + tint_b.z * glow.z;
   write_imagef(out, (int2)(x, y), px);
 }

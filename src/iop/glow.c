@@ -1211,20 +1211,41 @@ static float _glow_gain(const dt_iop_glow_data_t *d)
   }
 }
 
-// gain and warmth combined into one RGB multiplier. Warmth tilts red
-// against blue and keeps the luminance of the glow.
-static void _glow_tint(const dt_iop_glow_data_t *d,
-                       const dt_aligned_pixel_t lum,
-                       dt_aligned_pixel_t tint)
+// gain and warmth combined into one color matrix for the glow. Warmth
+// tilts red against blue in the working profile and keeps the luminance of
+// the glow there. Where the module runs before the input profile, the
+// pixels are in camera RGB, whose luminance can weigh blue negatively: a
+// strong blue tilt measured there divides by nearly zero. So the tilt is
+// made in the working profile and carried into the pixels' own profile.
+static void _glow_tint(const dt_iop_module_t *self,
+                       const dt_dev_pixelpipe_iop_t *piece,
+                       const dt_iop_glow_data_t *d,
+                       dt_colormatrix_t tint)
 {
+  const dt_iop_order_iccprofile_info_t *const wp = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const cp = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  // linear Rec2020, darktable's default work profile, if none is known
+  const dt_aligned_pixel_t lum = { wp ? wp->matrix_in[1][0] : 0.2627f,
+                                   wp ? wp->matrix_in[1][1] : 0.6780f,
+                                   wp ? wp->matrix_in[1][2] : 0.0593f, 0.f };
   const float r = exp2f(0.6f * d->warmth);
   const float b = exp2f(-0.6f * d->warmth);
   const float y = lum[0] * r + lum[1] + lum[2] * b;
   const float gain = _glow_gain(d) / fmaxf(y, 1e-6f);
-  tint[0] = r * gain;
-  tint[1] = gain;
-  tint[2] = b * gain;
-  tint[3] = 0.f;
+  const dt_colormatrix_t diag = { { r * gain, 0.f, 0.f, 0.f },
+                                  { 0.f, gain, 0.f, 0.f },
+                                  { 0.f, 0.f, b * gain, 0.f } };
+  if(wp && cp && wp != cp)
+  {
+    // current -> XYZ -> working, tilt, and back
+    dt_colormatrix_t to_work, from_work, tmp;
+    dt_colormatrix_mul(to_work, wp->matrix_out, cp->matrix_in);
+    dt_colormatrix_mul(from_work, cp->matrix_out, wp->matrix_in);
+    dt_colormatrix_mul(tmp, diag, to_work);
+    dt_colormatrix_mul(tint, from_work, tmp);
+  }
+  else
+    memcpy(tint, diag, sizeof(dt_colormatrix_t));
 }
 
 void process(dt_iop_module_t *self,
@@ -1254,9 +1275,10 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  dt_aligned_pixel_t lum, tint;
+  dt_aligned_pixel_t lum;
+  dt_colormatrix_t tint;
   _luminance_coeffs(self, piece, lum);
-  _glow_tint(d, lum, tint);
+  _glow_tint(self, piece, d, tint);
   const float threshold = 0.18f * exp2f(d->threshold);
   _glow_extract(in, work, roi_in->width, roi_in->height, ww, wh, g.factor, threshold, lum);
   if(d->replace_color)
@@ -1285,7 +1307,8 @@ void process(dt_iop_module_t *self,
       _bilinear_zero(work, ww, wh, wx, wy, glow);
       const float *const px = in + 4 * ((size_t)(j + oy) * roi_in->width + i + ox);
       float *const o = out + 4 * ((size_t)j * roi_out->width + i);
-      for_three_channels(c) o[c] = px[c] + tint[c] * glow[c];
+      for_three_channels(c)
+        o[c] = px[c] + tint[c][0] * glow[0] + tint[c][1] * glow[1] + tint[c][2] * glow[2];
       o[3] = px[3];
     }
 
@@ -1321,9 +1344,10 @@ int process_cl(dt_iop_module_t *self,
   const float threshold = 0.18f * exp2f(d->threshold);
   const float knee = 0.5f * threshold;
 
-  dt_aligned_pixel_t lum, tint;
+  dt_aligned_pixel_t lum;
+  dt_colormatrix_t tint;
   _luminance_coeffs(self, piece, lum);
-  _glow_tint(d, lum, tint);
+  _glow_tint(self, piece, d, tint);
 
   float *work = dt_alloc_align_float((size_t)4 * ww * wh);
   float *rim = NULL;
@@ -1372,7 +1396,7 @@ int process_cl(dt_iop_module_t *self,
                                          CLARG(dev_in), CLARG(dev_work), CLARG(dev_out),
                                          CLARG(owidth), CLARG(oheight), CLARG(ox), CLARG(oy),
                                          CLARG(ww), CLARG(wh), CLARG(factor),
-                                         CLARG(tint[0]), CLARG(tint[1]), CLARG(tint[2]));
+                                         CLARRAY(4, tint[0]), CLARRAY(4, tint[1]), CLARRAY(4, tint[2]));
 
 cleanup:
   dt_free_align(work);
