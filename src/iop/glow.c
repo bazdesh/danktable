@@ -321,9 +321,14 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->align = 1;
 }
 
-static void _luminance_coeffs(const dt_dev_pixelpipe_iop_t *piece, dt_aligned_pixel_t lum)
+static void _luminance_coeffs(const dt_iop_module_t *self,
+                              const dt_dev_pixelpipe_iop_t *piece,
+                              dt_aligned_pixel_t lum)
 {
-  const dt_iop_order_iccprofile_info_t *const wp = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  // the luminance row of the profile the pixels are in at this point: the
+  // input profile in the raw orders, where the module sits right after
+  // exposure in camera RGB, the working profile in the jpg orders
+  const dt_iop_order_iccprofile_info_t *const wp = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
   if(wp)
   {
     lum[0] = wp->matrix_in[1][0];
@@ -1250,7 +1255,7 @@ void process(dt_iop_module_t *self,
   }
 
   dt_aligned_pixel_t lum, tint;
-  _luminance_coeffs(piece, lum);
+  _luminance_coeffs(self, piece, lum);
   _glow_tint(d, lum, tint);
   const float threshold = 0.18f * exp2f(d->threshold);
   _glow_extract(in, work, roi_in->width, roi_in->height, ww, wh, g.factor, threshold, lum);
@@ -1317,7 +1322,7 @@ int process_cl(dt_iop_module_t *self,
   const float knee = 0.5f * threshold;
 
   dt_aligned_pixel_t lum, tint;
-  _luminance_coeffs(piece, lum);
+  _luminance_coeffs(self, piece, lum);
   _glow_tint(d, lum, tint);
 
   float *work = dt_alloc_align_float((size_t)4 * ww * wh);
