@@ -9,7 +9,7 @@
 - **film highlights** - blown lights keep the colour of their surroundings; with feathering, saturation and highlight compression, allows you to pull blown highlights back and recolor them
 - **upscale** - rudimentary upscaler, 1.5/2/3/4x - I use it before spektrafilm, but you do you
 - **finalize** - a simple way to get wysiwyg output sharpening on a downscaled image, resolution calculated with a simple white frame thats included in the module
-
+- **film gate** - adds a black frame with rough adjustable edges around your picture
 
 
 ### spektrafilm additions
@@ -39,6 +39,9 @@ highlight reconstruction works per channel and assumes a neutral scene, so a lig
 
 <img width="341" height="74" alt="image" src="https://github.com/user-attachments/assets/302b24f9-37e0-4ec1-a37c-13df6ff67e20" />
 
+### film gate
+
+<img width="331" height="392" alt="image" src="https://github.com/user-attachments/assets/9b2df501-9559-40ba-888b-11547731c967" />
 
 ### finalize
 
