@@ -1351,6 +1351,16 @@ changes (where available).
   processing, and in downscaled exports. Sharp mask edges showed a thin
   outline there.
 
+- Fixed attaching or detaching tags not updating the collections module
+  and other modules after "go to tag collection" in the tagging module.
+  The tag collection now shows the change right away, as it does when
+  chosen from the collections module.
+
+- Fixed retouch's wavelet scales and residual being far too blurry on
+  the CPU when the darkroom is zoomed out without high quality
+  processing, and in downscaled exports, so they no longer differ from
+  the OpenCL output.
+
 - Fixed the composite module's image sitting up to a pixel off the
   picture on rotated or flipped images when the darkroom is zoomed out
   without high quality processing, and in downscaled exports.
@@ -1404,7 +1414,7 @@ changes (where available).
 
 ### New Scripts
 
-- contrib/immich - adds export target to upload images to an 
+- contrib/immich - adds export target to upload images to an
   immich server
 
 - official/share_raw_xmp - create a zip file containing the selected RAW
@@ -1430,7 +1440,7 @@ changes (where available).
 - zero padding has been added to the $(IMAGE.ID[n]) and $(IMAGE.ID.NEXT[n])
   variable substitution strings
 
-- The disable scripts option has been removed from the scripts module and 
+- The disable scripts option has been removed from the scripts module and
   placed in preferences->Lua Options
 
 - contrib/rename_images now adds the original file's filetype if one isn't

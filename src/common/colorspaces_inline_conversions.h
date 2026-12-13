@@ -58,7 +58,7 @@ static inline void dt_XYZ_to_Lab(const dt_aligned_pixel_t XYZ, dt_aligned_pixel_
   for_each_channel(i)
   {
     const float x = XYZ[i] * d50_inv[i];
-    f[i] = x > epsilon ? cbrtf(x) : (kappa * x + 16.0f) / 116.0f;
+    f[i] = x > epsilon ? cbrtf(x) : (kappa * x + 16.0f) * (1.0f / 116.0f);
   }
 //  Lab[0] = 116.0f * f[1] - 16.0f;
 //  Lab[1] = 500.0f * (f[0] - f[1]);
@@ -154,7 +154,7 @@ static inline void dt_D65_XYZ_to_xyY(const dt_aligned_pixel_t sXYZ, dt_aligned_p
   dt_aligned_pixel_t XYZ;
   dt_vector_max(XYZ, sXYZ, zero);
 
-  const float sum = XYZ[0] + XYZ[1] + XYZ[2];
+  const float sum = sum3f(XYZ);
   xyY[0] = (sum > 0.0f) ? XYZ[0] / sum : (float)D65xyY.x;
   xyY[1] = (sum > 0.0f) ? XYZ[1] / sum : (float)D65xyY.y;
   xyY[2] = XYZ[1];
@@ -167,7 +167,7 @@ static inline void dt_D50_XYZ_to_xyY(const dt_aligned_pixel_t sXYZ, dt_aligned_p
   dt_aligned_pixel_t XYZ;
   dt_vector_max(XYZ, sXYZ, zero);
 
-  const float sum = XYZ[0] + XYZ[1] + XYZ[2];
+  const float sum = sum3f(XYZ);
   xyY[0] = (sum > 0.0f) ? XYZ[0] / sum : D50xyY.x;
   xyY[1] = (sum > 0.0f) ? XYZ[1] / sum : D50xyY.y;
   xyY[2] = XYZ[1];
@@ -276,7 +276,7 @@ static inline void dt_Luv_to_xyY(const dt_aligned_pixel_t Luv, dt_aligned_pixel_
 
   // We assume Yn == 1 == peak luminance
   static const float threshold = 8.0f;
-  uvY[2] = (Luv[0] <= threshold) ? Luv[0] * cbf(3.f / 29.f) : cbf((Luv[0] + 16.f) / 116.f);
+  uvY[2] = (Luv[0] <= threshold) ? Luv[0] * cbf(3.f / 29.f) : cbf((Luv[0] + 16.f) * (1.f / 116.f));
 
   static const float D50[2] DT_ALIGNED_PIXEL = { 0.20915914598542354f, 0.488075320769787f };
   uvY[0] = Luv[1] / (Luv[0] * 13.f) + D50[0];  // u' = u* / 13 L + u_n
@@ -1060,7 +1060,7 @@ static inline void LMS_to_Yrg(const dt_aligned_pixel_t LMS, dt_aligned_pixel_t Y
   const float Y = 0.68990272f * LMS[0] + 0.34832189f * LMS[1];
 
   // normalize LMS
-  const float a = LMS[0] + LMS[1] + LMS[2];
+  const float a = sum3f(LMS);
   dt_aligned_pixel_t lms = { 0.f };
   for_four_channels(c, aligned(LMS, lms : 16)) lms[c] = (a == 0.f) ? 0.f : LMS[c] / a;
 

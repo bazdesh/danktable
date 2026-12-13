@@ -79,8 +79,7 @@ static inline float4 lab_f(float4 x)
 {
   const float4 epsilon = 0x1.22354ep-7f; // 216.0f / 24389.0f;
   const float4 kappa = 0x1.c3a5eep+9f; // 24389.0f / 27.0f;
-  /* fp32_div_4() for the CPU's correctly rounded (kappa * x + 16) / 116 */
-  const float4 lin = fp32_div_4(kappa * x + (float4)16.0f, (float4)116.0f);
+  const float4 lin = (kappa * x + (float4)16.0f) * 0x1.1a7b96p-7f; // (1.0f / 116.0f)
   return (x > epsilon) ? cbrt_refined_4(x) : lin;
 }
 
@@ -577,7 +576,7 @@ static inline float4 LMS_to_Yrg(const float4 LMS)
   const float Y = 0.68990272f * LMS.x + 0.34832189f * LMS.y;
 
   // normalize LMS
-  const float a = LMS.x + LMS.y + LMS.z;
+  const float a = sum3(LMS);
   const float4 lms = (a == 0.f) ? 0.f : LMS / a;
 
   // convert to Filmlight rgb (normalized)
@@ -685,7 +684,7 @@ static inline float4 dt_D65_XYZ_to_xyY(const float4 sXYZ)
   // see cpu implementation for details, use D65_xy as fallback
   float4 XYZ = fmax(0.0f, sXYZ);
   float4 xyY;
-  const float sum = XYZ.x + XYZ.y + XYZ.z;
+  const float sum = sum3(XYZ);
   if(sum > 0.0f)
   {
     xyY.x = fp32_div(XYZ.x, sum);
