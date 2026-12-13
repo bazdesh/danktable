@@ -35,6 +35,13 @@ highlight reconstruction works per channel and assumes a neutral scene, so a lig
 
 <img width="393" height="238" alt="image" src="https://github.com/user-attachments/assets/eed99bc8-4b86-4134-90cf-feacbcbb8b10" />
 
+### glow
+
+streak/motion/halation/bloom stayls inspired by the new LrC update, with more sliders and options, the star style is inspired by the usual suspects - voigtlander lenses and gta vi
+
+<img width="351" height="362" alt="image" src="https://github.com/user-attachments/assets/dc0076e0-70fd-47f9-8501-9bef3afee45e" />
+
+
 ### upscale
 
 <img width="341" height="74" alt="image" src="https://github.com/user-attachments/assets/302b24f9-37e0-4ec1-a37c-13df6ff67e20" />
