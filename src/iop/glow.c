@@ -91,7 +91,7 @@ typedef struct dt_iop_glow_global_data_t
 // ray ends there, and the tip spread widens the ray up to there.
 #define GLOW_RAY_REACH 5.f
 // how wide a ray turns at its tip at 100% tip spread, as a share of its reach
-#define GLOW_TIP_WIDEN 0.06f
+#define GLOW_TIP_WIDEN 0.03f
 // the widths a widening ray is blended through, beyond its own at the light
 #define GLOW_TIP_NODES 3
 
@@ -767,16 +767,21 @@ static void _glow_shaped_rays(float *const restrict rot,
     dt_free_align(p);
   }
 
+  // a widened ray keeps the brightness of the sharp one rather than its
+  // light: spread at equal light it would fade away long before its tip.
+  // Widths count at least a pixel, as no ray here is thinner.
+  const float base = sqrtf(sigma_perp * sigma_perp + 1.f);
   for(int m = 0; m <= nodes; m++)
   {
     const float sigma = sigma_perp + tip_spread * GLOW_TIP_WIDEN * node[m];
     _blur_axis(buf[m], rw, rh, sigma, TRUE, FALSE, TRUE);
     if(m > 0)
     {
+      const float keep = sqrtf(sigma * sigma + 1.f) / base;
       float *const restrict sum = buf[0];
       const float *const restrict add = buf[m];
       DT_OMP_FOR_SIMD(aligned(sum, add : 64))
-      for(size_t i = 0; i < 4 * npix; i++) sum[i] += add[i];
+      for(size_t i = 0; i < 4 * npix; i++) sum[i] += keep * add[i];
     }
   }
 
