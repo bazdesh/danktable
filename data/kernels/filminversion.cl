@@ -104,16 +104,16 @@ static inline float fi_blue_weight(const float4 print, const float center, const
 static inline float4 fi_palette_shift(const float L, const float chroma, const float hue, const float amount)
 {
   const float look[9][4] = {
-    {   0.0f,   8.0f, 1.00f, 0.00f }, {  28.0f,  30.0f, 1.00f, 0.00f }, {  60.0f,  10.0f, 1.00f, 0.00f },
-    { 105.0f, -17.0f, 1.00f, 0.00f }, { 140.0f,  35.0f, 0.45f, 0.10f }, { 195.0f,   0.0f, 0.75f, 0.05f },
-    { 265.0f,   0.0f, 1.10f, 0.06f }, { 330.0f,   0.0f, 1.00f, 0.00f }, { 360.0f,   8.0f, 1.00f, 0.00f } };
+    {   0.0f,   8.0f, 1.00f, 0.00f }, {  28.0f,  40.0f, 1.00f, 0.00f }, {  60.0f,  14.0f, 1.00f, 0.00f },
+    { 105.0f, -22.0f, 1.00f, 0.00f }, { 140.0f,  35.0f, 0.45f, 0.10f }, { 195.0f,   0.0f, 0.75f, 0.05f },
+    { 265.0f,   0.0f, 1.05f, 0.03f }, { 330.0f,   0.0f, 1.00f, 0.00f }, { 360.0f,   8.0f, 1.00f, 0.00f } };
   float h = hue, c = chroma, l = L;
   if(amount > 0.0f)
   {
     const float deg = hue * (180.0f / M_PI_F);
     int k = 0;
     while(k < 7 && deg >= look[k + 1][0]) k++;
-    const float s = fi_smoothstep01((deg - look[k][0]) / (look[k + 1][0] - look[k][0]));
+    const float s = (deg - look[k][0]) / (look[k + 1][0] - look[k][0]);
     const float w = amount * fi_smoothstep01((chroma - 0.02f) / 0.1f);
     h += w * (look[k][1] + s * (look[k + 1][1] - look[k][1])) * (M_PI_F / 180.0f);
     c *= 1.0f + w * (look[k][2] + s * (look[k + 1][2] - look[k][2]) - 1.0f);
