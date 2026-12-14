@@ -2211,19 +2211,20 @@ static inline float _tone_drain(const float pos, const float sh[4], const float 
 // for a hue in Oklab degrees, how far it turns, how much of its color it
 // keeps and how much darker it gets. Strong reds turn toward orange,
 // yellows go a little golden, greens turn cold, deep and muted, blues a
-// little violet. Between these hues the changes blend smoothly. The same
+// little violet. Between these hues the changes blend smoothly, and no
+// hue turns past its neighbors. The same
 // table is in filminversion.cl, fi_palette_shift().
 static const float _palette_look[9][4] = {
   // hue, turn, color kept, darker
-  {   0.0f,  3.0f, 1.00f, 0.00f }, // crimson
-  {  28.0f, 12.0f, 1.00f, 0.00f }, // red
-  {  60.0f,  4.0f, 1.00f, 0.00f }, // orange
-  { 105.0f, -7.0f, 1.00f, 0.00f }, // yellow
-  { 140.0f, 14.0f, 0.75f, 0.04f }, // green
-  { 195.0f,  0.0f, 0.90f, 0.02f }, // cyan
-  { 265.0f,  6.0f, 1.00f, 0.00f }, // blue
-  { 330.0f,  0.0f, 1.00f, 0.00f }, // magenta
-  { 360.0f,  3.0f, 1.00f, 0.00f }, // crimson again, to close the circle
+  {   0.0f,   8.0f, 1.00f, 0.00f }, // crimson
+  {  28.0f,  30.0f, 1.00f, 0.00f }, // red
+  {  60.0f,  10.0f, 1.00f, 0.00f }, // orange
+  { 105.0f, -17.0f, 1.00f, 0.00f }, // yellow
+  { 140.0f,  35.0f, 0.45f, 0.10f }, // green
+  { 195.0f,   0.0f, 0.75f, 0.05f }, // cyan
+  { 265.0f,  15.0f, 1.00f, 0.00f }, // blue
+  { 330.0f,   0.0f, 1.00f, 0.00f }, // magenta
+  { 360.0f,   8.0f, 1.00f, 0.00f }, // crimson again, to close the circle
 };
 
 // Oklab lightness, chroma and hue (radians, 0 to 2 pi) in, Oklab out,
@@ -4430,13 +4431,6 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   for(int i = 0; i < 8; i++) tone_slider |= w == tone_sliders[i];
   if(tone_slider) _tone_look_sync(self);
 
-  if(!w || w == g->tone_sat[0][0] || w == g->tone_sat[1][0])
-    for(int e = 0; e < 2; e++)
-    {
-      const gboolean on = (e ? p->sat_highlight : p->sat_shadow) > 0.0f;
-      gtk_widget_set_sensitive(g->tone_sat[e][1], on);
-      gtk_widget_set_sensitive(g->tone_sat[e][2], on);
-    }
 }
 
 void gui_update(dt_iop_module_t *const self)

@@ -104,9 +104,9 @@ static inline float fi_blue_weight(const float4 print, const float center, const
 static inline float4 fi_palette_shift(const float L, const float chroma, const float hue, const float amount)
 {
   const float look[9][4] = {
-    {   0.0f,  3.0f, 1.00f, 0.00f }, {  28.0f, 12.0f, 1.00f, 0.00f }, {  60.0f,  4.0f, 1.00f, 0.00f },
-    { 105.0f, -7.0f, 1.00f, 0.00f }, { 140.0f, 14.0f, 0.75f, 0.04f }, { 195.0f,  0.0f, 0.90f, 0.02f },
-    { 265.0f,  6.0f, 1.00f, 0.00f }, { 330.0f,  0.0f, 1.00f, 0.00f }, { 360.0f,  3.0f, 1.00f, 0.00f } };
+    {   0.0f,   8.0f, 1.00f, 0.00f }, {  28.0f,  30.0f, 1.00f, 0.00f }, {  60.0f,  10.0f, 1.00f, 0.00f },
+    { 105.0f, -17.0f, 1.00f, 0.00f }, { 140.0f,  35.0f, 0.45f, 0.10f }, { 195.0f,   0.0f, 0.75f, 0.05f },
+    { 265.0f,  15.0f, 1.00f, 0.00f }, { 330.0f,   0.0f, 1.00f, 0.00f }, { 360.0f,   8.0f, 1.00f, 0.00f } };
   float h = hue, c = chroma, l = L;
   if(amount > 0.0f)
   {
