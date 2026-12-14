@@ -213,6 +213,8 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
    drain_sh, drain_hl, simplify, palette and gather_hues are saturation by tone and
      color simplification, as in the module's tuning; lab_r* and prt_r* are
      the rows of its way back from Oklab to the print
+   sat_negative applies the subtractive saturation to the layers' exposures
+     before the paper's curve instead of to the print, see _process_print()
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -242,7 +244,8 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float4 drain_sh, const float4 drain_hl,
               const float simplify, const float palette, const float8 gather_hues,
               const float4 lab_r0, const float4 lab_r1, const float4 lab_r2,
-              const float4 prt_r0, const float4 prt_r1, const float4 prt_r2)
+              const float4 prt_r0, const float4 prt_r1, const float4 prt_r2,
+              const int sat_negative)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -362,7 +365,22 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
     if(blue > 0.0f)
       k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - FI_BLUE_FLOOR) * (blue - 1.0f);
-    float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest));
+    float4 adjusted;
+    if(sat_negative && k != 1.0f)
+    {
+      // see the saturation in the negative in _process_print()
+      const float lo = fmin(v.x, fmin(v.y, v.z));
+      const float4 vs = (float4)(lo) + k * (v - (float4)(lo));
+      d_print = fi_hd_curve_layers(vs, curve, layer_toe_k, layer_shoulder_k);
+      if(crosstalk)
+      {
+        const float4 e = d_print - paper_white;
+        d_print = paper_white + (float4)(dot(xt_r.xyz, e.xyz), dot(xt_g.xyz, e.xyz), dot(xt_b.xyz, e.xyz), e.w);
+      }
+      adjusted = d_print;
+    }
+    else
+      adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest));
     if(simplify > 1.0f || palette > 0.0f)
       adjusted = fi_gather_hues(adjusted, simplify, palette, gather_hues, lab_r0, lab_r1, lab_r2, prt_r0, prt_r1, prt_r2);
     if(drain > 0.0f)

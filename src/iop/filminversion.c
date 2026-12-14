@@ -249,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(31, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(32, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -399,6 +399,9 @@ typedef struct dt_iop_filminversion_params_t
   float palette_shift;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "chrome palette"
   // turns off the chrome group, saturation by tone and the palette, to compare
   gboolean bypass_chrome;     // $DEFAULT: FALSE $DESCRIPTION: "bypass chrome"
+  // subtractive saturation in the negative, before the print curve, see
+  // _process_print()
+  gboolean sat_negative;      // $DEFAULT: FALSE $DESCRIPTION: "saturate in the negative"
 } dt_iop_filminversion_params_t;
 
 
@@ -436,6 +439,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float toe_sharpness;
   float shoulder_sharpness;
   float dye_separation;
+  gboolean sat_negative;
   float layer_density[4];
   float layer_contrast[4];
   float layer_toe[4];
@@ -535,7 +539,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *floor[3], *ceil[3], *anchor, *neutral[3];
   GtkWidget *grade, *density, *cast_removal, *paper_white, *paper_black, *paper_white_at_one;
   GtkWidget *toe_sharpness, *shoulder_sharpness;
-  GtkWidget *dye_separation, *layer_view, *layer_density[3];
+  GtkWidget *dye_separation, *sat_negative, *layer_view, *layer_density[3];
   GtkWidget *curve_view;      // same setting as layer_view, shown on the tone tab
   GtkWidget *layer_heading[3], *layer_contrast[3], *layer_toe[3], *layer_shoulder[3];
   GtkWidget *midtone_gamma, *layer_midtones[3];
@@ -711,13 +715,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, sat_shadow));
   else if(old_version == 30)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_chrome));
+  else if(old_version == 31)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, sat_negative));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 31;
+  *new_version = 32;
   return 0;
 }
 
@@ -863,6 +869,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->toe_sharpness = p->toe_sharpness;
   t->shoulder_sharpness = p->shoulder_sharpness;
   t->dye_separation = p->dye_separation;
+  t->sat_negative = p->sat_negative;
   for(int c = 0; c < 4; c++)
   {
     t->layer_density[c] = p->layer_density[c];
@@ -2297,12 +2304,12 @@ static inline void _gather_hues(dt_aligned_pixel_t D, const float exponent, cons
   }
 }
 
-static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, const float damping,
-                                const float protect, const float blue, const float layer[4],
-                                const float paper_black, const float drain,
-                                const dt_iop_filminversion_tuning_t *const t)
+// How strongly subtractive saturation acts on this pixel: the slider's
+// amount, eased off by damping on strong colors and by the protections.
+// D is the print before saturation; 1 leaves the pixel alone.
+static inline float _saturation_factor(const dt_aligned_pixel_t D, const float separation,
+                                       const float damping, const float protect, const float blue)
 {
-  const float lightest = fminf(D[0], fminf(D[1], D[2]));
   float k = separation;
   if(damping > 0.0f)
   {
@@ -2316,6 +2323,14 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
   if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
   if(blue > 0.0f)
     k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - HD_BLUE_FLOOR) * (blue - 1.0f);
+  return k;
+}
+
+static inline void _adjust_dyes(dt_aligned_pixel_t D, const float k, const float layer[4],
+                                const float paper_black, const float drain,
+                                const dt_iop_filminversion_tuning_t *const t)
+{
+  const float lightest = fminf(D[0], fminf(D[1], D[2]));
   dt_aligned_pixel_t adjusted = { 0.0f, 0.0f, 0.0f, 0.0f };
   for(int c = 0; c < 3; c++) adjusted[c] = D[c] + (k - 1.0f) * (D[c] - lightest);
   // after the saturation, so a color it pushes to the dyes' limits is
@@ -2337,12 +2352,12 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
 }
 
 // The color path up to the dye adjustment: each layer's print density
-static inline void _print_densities(const dt_aligned_pixel_t pix_in,
-                                    dt_aligned_pixel_t D_print,
+// Each layer's exposure on the paper: the negative's density, normalized,
+// flipped and timed
+static inline void _layer_exposures(const dt_aligned_pixel_t pix_in, float v[3],
                                     const dt_iop_filminversion_data_t *const d,
                                     const dt_iop_filminversion_frame_t *const frame)
 {
-  float v[3];
   for(int c = 0; c < 3; c++)
   {
     const float density = _input_density(pix_in[c], _is_positive(d->mode));
@@ -2355,6 +2370,14 @@ static inline void _print_densities(const dt_aligned_pixel_t pix_in,
     v[c] = _midtone_gamma(v[c], d->tune.midtone_gamma[c], frame->v_gamma[c]);
   }
   _apply_timing(v, frame);
+}
+
+// The print's dye densities for the layers' exposures: the paper's curve,
+// then the dyes' crosstalk
+static inline void _print_from_exposures(const float v[3], dt_aligned_pixel_t D_print,
+                                         const dt_iop_filminversion_data_t *const d,
+                                         const dt_iop_filminversion_frame_t *const frame)
+{
   for(int c = 0; c < 3; c++)
     D_print[c] = _hd_curve(v[c], frame->a_sh_c[c], frame->a_hl_c[c], frame->d_min_eff, frame->d_max_eff);
 
@@ -2367,6 +2390,16 @@ static inline void _print_densities(const dt_aligned_pixel_t pix_in,
     for(int r = 0; r < 3; r++)
       D_print[r] = pw + d->tune.xt[r][0] * e[0] + d->tune.xt[r][1] * e[1] + d->tune.xt[r][2] * e[2];
   }
+}
+
+static inline void _print_densities(const dt_aligned_pixel_t pix_in,
+                                    dt_aligned_pixel_t D_print,
+                                    const dt_iop_filminversion_data_t *const d,
+                                    const dt_iop_filminversion_frame_t *const frame)
+{
+  float v[3];
+  _layer_exposures(pix_in, v, d, frame);
+  _print_from_exposures(v, D_print, d, frame);
 }
 
 // linear -> log10 density -> per-channel normalization -> pivot/slope
@@ -2421,7 +2454,9 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
   {
     // the measured per-channel normalization IS the mask neutralization
     dt_aligned_pixel_t D_print = { 0.0f, 0.0f, 0.0f, 0.0f };
-    _print_densities(pix_in, D_print, d, frame);
+    float v[3];
+    _layer_exposures(pix_in, v, d, frame);
+    _print_from_exposures(v, D_print, d, frame);
     float protect = 0.0f, blue = 0.0f;
     if(weights)
     {
@@ -2442,8 +2477,20 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     const float pos = ((D_print[0] + D_print[1] + D_print[2]) / 3.0f - frame->d_min_eff)
                       / fmaxf(frame->d_max_eff - frame->d_min_eff, 1e-3f);
     const float drain = _tone_drain(CLAMP(pos, 0.0f, 1.0f), d->tune.drain_sh, d->tune.drain_hl);
-    _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
-                 d->tune.layer_density, d->tune.paper_black, drain, &d->tune);
+    float k = _saturation_factor(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue);
+    if(d->tune.sat_negative && k != 1.0f)
+    {
+      // in the negative, as the layers of a real film hold each other's
+      // development back: each layer's exposure is pushed away from the
+      // least exposed one, which prints lightest, before the paper's
+      // curve. The curve then rolls the extra color off softly near paper
+      // white and black instead of the limits cutting it flat
+      const float lo = fminf(v[0], fminf(v[1], v[2]));
+      for(int c = 0; c < 3; c++) v[c] = lo + k * (v[c] - lo);
+      _print_from_exposures(v, D_print, d, frame);
+      k = 1.0f;
+    }
+    _adjust_dyes(D_print, k, d->tune.layer_density, d->tune.paper_black, drain, &d->tune);
     for(int c = 0; c < 3; c++)
       print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
     print[3] = 0.0f;
@@ -3103,7 +3150,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLFLARRAY(4, d->tune.drain_sh), CLFLARRAY(4, d->tune.drain_hl),
       CLARG(d->tune.simplify), CLARG(d->tune.palette), CLFLARRAY(8, d->tune.gather_hues),
       CLFLARRAY(4, lab_r0), CLFLARRAY(4, lab_r1), CLFLARRAY(4, lab_r2),
-      CLFLARRAY(4, prt_r0), CLFLARRAY(4, prt_r1), CLFLARRAY(4, prt_r2));
+      CLFLARRAY(4, prt_r0), CLFLARRAY(4, prt_r1), CLFLARRAY(4, prt_r2), CLARG(d->tune.sat_negative));
 }
 #endif
 
@@ -4017,6 +4064,13 @@ void gui_init(dt_iop_module_t *self)
                                         "strong: muted colors get the full change, vivid ones less, and at\n"
                                         "1 the most vivid ones go the other way. does nothing while\n"
                                         "subtractive saturation is 1"), 2);
+  g->sat_negative = dt_bauhaus_toggle_from_params(self, "sat_negative");
+  gtk_widget_set_tooltip_text(g->sat_negative,
+                              _("saturates in the negative, before the paper's curve, as the layers\n"
+                                "of a real film hold each other's development back. the curve then\n"
+                                "rolls the extra color off softly toward paper white and black,\n"
+                                "where on the print it can run into paper black and go flat. the\n"
+                                "same amount looks stronger in the midtones and gentler at the ends"));
 
   GtkWidget *const color_box = self->widget;
 
@@ -4413,7 +4467,10 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     dt_iop_gui_leave_critical_section(self);
   }
   if(!w || w == g->dye_separation)
+  {
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
+    gtk_widget_set_sensitive(g->sat_negative, p->dye_separation != 1.0f);
+  }
   if(!w || w == g->skin_protect || w == g->blue_protect)
     gtk_widget_set_sensitive(g->protect_smooth, p->skin_protect > 0.0f || p->blue_protect > 0.0f);
   if(!w || w == g->blue_protect)
