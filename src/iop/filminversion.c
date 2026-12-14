@@ -392,7 +392,7 @@ typedef struct dt_iop_filminversion_params_t
   float sat_highlight;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "highlight desaturation"
   float sat_highlight_reach;  // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.35 $DESCRIPTION: "highlight reach"
   float sat_highlight_falloff; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "highlight falloff"
-  // gathers the print's hues toward the six its dyes make purest, see
+  // gathers the print's hues toward six chosen ones, see
   // _gather_hues(); the palette shift moves each hue its own way, see
   // _palette_shift()
   float simplify;             // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color simplification"
@@ -2070,8 +2070,16 @@ static void _tone_vector(const float hue, const float chroma, float out[3])
   for(int r = 0; r < 3; r++) out[r] = (out[r] - mean) / 0.75f;
 }
 
-// The six hues color simplification gathers toward, sorted, and the
-// matrices back from Oklab to the print's primaries
+// The six hues color simplification gathers toward, Oklab degrees in
+// ascending order. Chosen by eye after slide film rather than taken from
+// the dyes: the dyes' own blue is a violet and their yellow a lemon, which
+// pulled skies to violet and golden leaves to green. These are a warm red,
+// a golden yellow, a leaf green, a cyan, a sky blue and a magenta; the red,
+// yellow and blue are near where Kodachrome prints gather theirs.
+static const float _gather_look[6] = { 30.0f, 85.0f, 145.0f, 200.0f, 255.0f, 330.0f };
+
+// The six hues above in radians, and the matrices back from Oklab to the
+// print's primaries
 static void _gather_targets(float hues[8], float lab_to_lms[9], float lms_to_print[9])
 {
   float to_lms[9], from_lms[9];
@@ -2083,26 +2091,7 @@ static void _gather_targets(float hues[8], float lab_to_lms[9], float lms_to_pri
     }
   mat3inv(lab_to_lms, to_lms);
   mat3inv(lms_to_print, from_lms);
-
-  // cyan, blue, magenta, red, yellow, green: which layers are dense
-  static const float layers[6][3] = { { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
-                                      { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 } };
-  const float tau = 2.0f * (float)M_PI;
-  for(int k = 0; k < 6; k++)
-  {
-    float lin[3], lab[3];
-    for(int c = 0; c < 3; c++) lin[c] = powf(10.0f, -(0.3f + 0.6f * layers[k][c]));
-    _print_to_oklab(lin, lab);
-    const float h = atan2f(lab[2], lab[1]);
-    hues[k] = h < 0.0f ? h + tau : h;
-  }
-  for(int a = 1; a < 6; a++)
-    for(int b = a; b > 0 && hues[b] < hues[b - 1]; b--)
-    {
-      const float x = hues[b];
-      hues[b] = hues[b - 1];
-      hues[b - 1] = x;
-    }
+  for(int k = 0; k < 6; k++) hues[k] = _gather_look[k] * (float)(M_PI / 180.0);
   hues[6] = hues[7] = 0.0f;
 }
 
@@ -2263,9 +2252,8 @@ static inline void _palette_shift(const float L, const float chroma, const float
   lab[2] = c * sinf(h);
 }
 
-// Turns each pixel's hue toward the nearest of six: those of the colors
-// the print's dyes make purest, one layer alone (cyan, magenta, yellow) or
-// two equal (red, green, blue). The pull eases off toward the hues half
+// Turns each pixel's hue toward the nearest of the six in _gather_look.
+// The pull eases off toward the hues half
 // way between two of the six, so nothing jumps. Then the palette shift
 // moves each hue its own way, see _palette_shift(). Both work in Oklab, so
 // the angles are as the eye sees them. Lightness and the strength of the
@@ -4105,10 +4093,10 @@ void gui_init(dt_iop_module_t *self)
   g->chrome_box = self->widget = dt_gui_vbox();
   dt_gui_box_add(chrome_container, g->chrome_box);
   g->simplify = _new_slider(self, "simplify", N_("color simplification"),
-                            _("gathers the colors toward the six the print's dyes make purest:\n"
-                              "red, yellow, green, cyan, blue and magenta, as old slide film\n"
-                              "and printed posters did. lightness and strength stay, only the\n"
-                              "hues close in. 0 is off"), 0);
+                            _("gathers the colors toward six: a warm red, a golden yellow, a\n"
+                              "leaf green, cyan, a sky blue and magenta, as old slide film and\n"
+                              "printed posters did. lightness and strength stay, only the hues\n"
+                              "close in. 0 is off"), 0);
   dt_bauhaus_slider_set_format(g->simplify, "%");
   dt_bauhaus_slider_set_digits(g->simplify, 0);
   g->palette_shift = _new_slider(self, "palette_shift", N_("palette shift"),
