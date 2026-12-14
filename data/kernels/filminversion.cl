@@ -368,7 +368,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     float4 adjusted;
     if(sat_negative && k != 1.0f)
     {
-      // see the saturation in the negative in _process_print()
+      // see the saturation in the film in _process_print()
       const float lo = fmin(v.x, fmin(v.y, v.z));
       const float4 vs = (float4)(lo) + k * (v - (float4)(lo));
       d_print = fi_hd_curve_layers(vs, curve, layer_toe_k, layer_shoulder_k);

@@ -399,9 +399,9 @@ typedef struct dt_iop_filminversion_params_t
   float palette_shift;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "chrome palette"
   // turns off the chrome group, saturation by tone and the palette, to compare
   gboolean bypass_chrome;     // $DEFAULT: FALSE $DESCRIPTION: "bypass chrome"
-  // subtractive saturation in the negative, before the print curve, see
-  // _process_print()
-  gboolean sat_negative;      // $DEFAULT: FALSE $DESCRIPTION: "saturate in the negative"
+  // subtractive saturation in the film (negative or slide), before the
+  // print curve, see _process_print()
+  gboolean sat_negative;      // $DEFAULT: FALSE $DESCRIPTION: "saturate in the film"
 } dt_iop_filminversion_params_t;
 
 
@@ -2480,10 +2480,9 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     float k = _saturation_factor(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue);
     if(d->tune.sat_negative && k != 1.0f)
     {
-      // in the negative, as the layers of a real film hold each other's
-      // development back: each layer's exposure is pushed away from the
-      // least exposed one, which prints lightest, before the paper's
-      // curve. The curve then rolls the extra color off softly near paper
+      // in the film, as its layers hold each other's development back:
+      // each layer's exposure is pushed away from the least exposed one,
+      // which prints lightest, before the paper's curve. The curve then rolls the extra color off softly near paper
       // white and black instead of the limits cutting it flat
       const float lo = fminf(v[0], fminf(v[1], v[2]));
       for(int c = 0; c < 3; c++) v[c] = lo + k * (v[c] - lo);
@@ -4066,11 +4065,12 @@ void gui_init(dt_iop_module_t *self)
                                         "subtractive saturation is 1"), 2);
   g->sat_negative = dt_bauhaus_toggle_from_params(self, "sat_negative");
   gtk_widget_set_tooltip_text(g->sat_negative,
-                              _("saturates in the negative, before the paper's curve, as the layers\n"
-                                "of a real film hold each other's development back. the curve then\n"
-                                "rolls the extra color off softly toward paper white and black,\n"
-                                "where on the print it can run into paper black and go flat. the\n"
-                                "same amount looks stronger in the midtones and gentler at the ends"));
+                              _("saturates in the film, negative or slide, before the paper's\n"
+                                "curve, as the layers of a real film hold each other's development\n"
+                                "back. the curve then rolls the extra color off softly toward paper\n"
+                                "white and black, where on the print it can run into paper black\n"
+                                "and go flat. the same amount looks stronger in the midtones and\n"
+                                "gentler at the ends"));
 
   GtkWidget *const color_box = self->widget;
 
