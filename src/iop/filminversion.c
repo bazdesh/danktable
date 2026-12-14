@@ -249,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(30, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(31, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -393,9 +393,12 @@ typedef struct dt_iop_filminversion_params_t
   float sat_highlight_reach;  // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.35 $DESCRIPTION: "highlight reach"
   float sat_highlight_falloff; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "highlight falloff"
   // gathers the print's hues toward the six its dyes make purest, see
-  // _gather_hues(); the shift turns those six
+  // _gather_hues(); the palette shift moves each hue its own way, see
+  // _palette_shift()
   float simplify;             // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color simplification"
   float palette_shift;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "palette shift"
+  // turns off the chrome group, saturation by tone and the palette, to compare
+  gboolean bypass_chrome;     // $DEFAULT: FALSE $DESCRIPTION: "bypass chrome"
 } dt_iop_filminversion_params_t;
 
 
@@ -522,7 +525,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkNotebook *notebook;
   GtkWidget *color_page;      // the color tab, hidden in B&W
   GtkWidget *layer_curves;    // the per-layer trims on the tone tab, hidden in B&W
-  dt_gui_collapsible_section_t curves_section, timing_section, protect_section, tone_sat_section;
+  dt_gui_collapsible_section_t curves_section, timing_section, protect_section, chrome_section;
   GtkWidget *bypass_layer_curves, *curves_box; // curves_box: what that bypass turns off
   GtkWidget *picker;          // measure area
   GtkWidget *neutral_picker;  // neutral point
@@ -564,6 +567,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
   GtkWidget *tone_split, *tone_softness, *image_tone, *paper_tint;
   GtkWidget *bypass_toning, *tone_box, *tone_look;
+  GtkWidget *bypass_chrome, *chrome_box; // chrome_box: what the bypass turns off
   GtkWidget *simplify, *palette_shift;
   GtkWidget *tone_sat[2][3]; // [shadows, highlights][amount, reach, falloff]
   dt_imgid_t picked_imgid;
@@ -705,13 +709,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_toning));
   else if(old_version == 29)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, sat_shadow));
+  else if(old_version == 30)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_chrome));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 30;
+  *new_version = 31;
   return 0;
 }
 
@@ -912,6 +918,12 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   // at 100% the hues close in on the six as the cube of their distance
   t->simplify = 1.0f + 3.0f * p->simplify;
   t->palette = CLAMP(p->palette_shift, 0.0f, 1.0f);
+  if(p->bypass_chrome)
+  {
+    t->drain_sh[0] = t->drain_hl[0] = 0.0f;
+    t->simplify = 1.0f;
+    t->palette = 0.0f;
+  }
   _gather_targets(t->gather_hues, t->lab_to_lms, t->lms_to_print);
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
@@ -4015,61 +4027,8 @@ void gui_init(dt_iop_module_t *self)
                                         "strong: muted colors get the full change, vivid ones less, and at\n"
                                         "1 the most vivid ones go the other way. does nothing while\n"
                                         "subtractive saturation is 1"), 2);
-  g->simplify = _new_slider(self, "simplify", N_("color simplification"),
-                            _("gathers the colors toward the six the print's dyes make purest:\n"
-                              "red, yellow, green, cyan, blue and magenta, as old slide film\n"
-                              "and printed posters did. lightness and strength stay, only the\n"
-                              "hues close in. 0 is off"), 0);
-  dt_bauhaus_slider_set_format(g->simplify, "%");
-  dt_bauhaus_slider_set_digits(g->simplify, 0);
-  g->palette_shift = _new_slider(self, "palette_shift", N_("palette shift"),
-                                 _("moves the colors toward a slide film palette: the strongest reds\n"
-                                   "turn toward orange, yellows go a little golden, greens turn cold,\n"
-                                   "deep and muted, blues a little violet. weak colors and grays move\n"
-                                   "less. works with or without simplification. 0 is off"), 0);
-  dt_bauhaus_slider_set_format(g->palette_shift, "%");
-  dt_bauhaus_slider_set_digits(g->palette_shift, 0);
 
-  // how the color is spread over the tones, folded away by default like
-  // the other groups
   GtkWidget *const color_box = self->widget;
-  dt_gui_new_collapsible_section(&g->tone_sat_section, "plugins/darkroom/filminversion/expand_saturation_by_tone",
-                                 C_("section", "saturation by tone"), GTK_BOX(color_box), DT_ACTION(self));
-  _section_in_order(&g->tone_sat_section);
-  self->widget = GTK_WIDGET(g->tone_sat_section.container);
-  static const char *const end_field[2][3] = {
-    { "sat_shadow", "sat_shadow_reach", "sat_shadow_falloff" },
-    { "sat_highlight", "sat_highlight_reach", "sat_highlight_falloff" },
-  };
-  static const char *const end_tooltip[2][3] = {
-    { N_("how much color the deepest shadows lose: at 100% the print's black\n"
-         "end is neutral. the shadows keep their lightness"),
-      N_("how far up from paper black the shadows lose color, as a share of\n"
-         "the print's range"),
-      N_("how the loss is spread over that range: lower spreads it evenly up\n"
-         "into the darker midtones, higher keeps it to the very deepest tones") },
-    { N_("how much color the brightest tones lose: at 100% the print's white\n"
-         "end is neutral. the highlights keep their lightness"),
-      N_("how far down from paper white the highlights lose color, as a share\n"
-         "of the print's range"),
-      N_("how the loss is spread over that range: lower spreads it evenly down\n"
-         "into the lighter midtones, higher keeps it to the very brightest tones") },
-  };
-  for(int e = 0; e < 2; e++)
-    for(int i = 0; i < 3; i++)
-    {
-      GtkWidget *const w = _new_slider(self, end_field[e][i], NULL, _(end_tooltip[e][i]), 0);
-      dt_bauhaus_slider_set_format(w, "%");
-      dt_bauhaus_slider_set_digits(w, 0);
-      g->tone_sat[e][i] = w;
-    }
-  dt_bauhaus_widget_set_quad(g->tone_sat[0][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
-                             _("show which tones lose color in the shadows: the reach and\n"
-                               "falloff, before the amount, as a mask over the image"));
-  dt_bauhaus_widget_set_quad(g->tone_sat[1][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
-                             _("show which tones lose color in the highlights: the reach and\n"
-                               "falloff, before the amount, as a mask over the image"));
-  self->widget = color_box;
 
   // what holds the saturation back on skin and blues, folded away by
   // default like the other per-color groups
@@ -4131,6 +4090,68 @@ void gui_init(dt_iop_module_t *self)
                                     "spill onto colors next to a face or a sky. 0 is off"), 3);
   dt_bauhaus_slider_set_format(g->protect_smooth, "%");
   self->widget = color_box;
+
+  // the print's color character: its palette and how the color is spread
+  // over the tones. Folded away by default like the other groups, after
+  // the protection, which holds back neither
+  dt_gui_new_collapsible_section(&g->chrome_section, "plugins/darkroom/filminversion/expand_chrome",
+                                 C_("section", "chrome"), GTK_BOX(color_box), DT_ACTION(self));
+  _section_in_order(&g->chrome_section);
+  self->widget = GTK_WIDGET(g->chrome_section.container);
+  g->bypass_chrome = dt_bauhaus_toggle_from_params(self, "bypass_chrome");
+  gtk_widget_set_tooltip_text(g->bypass_chrome, _("print without the palette and the saturation by tone below,\n"
+                                                  "keeping their settings, to compare"));
+  GtkWidget *const chrome_container = self->widget;
+  g->chrome_box = self->widget = dt_gui_vbox();
+  dt_gui_box_add(chrome_container, g->chrome_box);
+  g->simplify = _new_slider(self, "simplify", N_("color simplification"),
+                            _("gathers the colors toward the six the print's dyes make purest:\n"
+                              "red, yellow, green, cyan, blue and magenta, as old slide film\n"
+                              "and printed posters did. lightness and strength stay, only the\n"
+                              "hues close in. 0 is off"), 0);
+  dt_bauhaus_slider_set_format(g->simplify, "%");
+  dt_bauhaus_slider_set_digits(g->simplify, 0);
+  g->palette_shift = _new_slider(self, "palette_shift", N_("palette shift"),
+                                 _("moves the colors toward a slide film palette: the strongest reds\n"
+                                   "turn toward orange, yellows go a little golden, greens turn cold,\n"
+                                   "deep and muted, blues a little violet. weak colors and grays move\n"
+                                   "less. works with or without simplification. 0 is off"), 0);
+  dt_bauhaus_slider_set_format(g->palette_shift, "%");
+  dt_bauhaus_slider_set_digits(g->palette_shift, 0);
+  static const char *const end_field[2][3] = {
+    { "sat_shadow", "sat_shadow_reach", "sat_shadow_falloff" },
+    { "sat_highlight", "sat_highlight_reach", "sat_highlight_falloff" },
+  };
+  static const char *const end_tooltip[2][3] = {
+    { N_("how much color the deepest shadows lose: at 100% the print's black\n"
+         "end is neutral. the shadows keep their lightness"),
+      N_("how far up from paper black the shadows lose color, as a share of\n"
+         "the print's range"),
+      N_("how the loss is spread over that range: lower spreads it evenly up\n"
+         "into the darker midtones, higher keeps it to the very deepest tones") },
+    { N_("how much color the brightest tones lose: at 100% the print's white\n"
+         "end is neutral. the highlights keep their lightness"),
+      N_("how far down from paper white the highlights lose color, as a share\n"
+         "of the print's range"),
+      N_("how the loss is spread over that range: lower spreads it evenly down\n"
+         "into the lighter midtones, higher keeps it to the very brightest tones") },
+  };
+  for(int e = 0; e < 2; e++)
+    for(int i = 0; i < 3; i++)
+    {
+      GtkWidget *const w = _new_slider(self, end_field[e][i], NULL, _(end_tooltip[e][i]), 0);
+      dt_bauhaus_slider_set_format(w, "%");
+      dt_bauhaus_slider_set_digits(w, 0);
+      g->tone_sat[e][i] = w;
+    }
+  dt_bauhaus_widget_set_quad(g->tone_sat[0][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
+                             _("show which tones lose color in the shadows: the reach and\n"
+                               "falloff, before the amount, as a mask over the image"));
+  dt_bauhaus_widget_set_quad(g->tone_sat[1][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
+                             _("show which tones lose color in the highlights: the reach and\n"
+                               "falloff, before the amount, as a mask over the image"));
+  self->widget = color_box;
+
 
   // grouped by layer like the layer curves; the overall density is applied
   // after the print curve, the three tone zones before it. Folded away by
@@ -4425,6 +4446,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(!w || w == g->toner_amount[0] || w == g->toner_amount[1]) _toning_sensitivity(self);
   if(!w || w == g->bypass_toning)
     gtk_widget_set_sensitive(g->tone_box, !p->bypass_toning);
+  if(!w || w == g->bypass_chrome)
+    gtk_widget_set_sensitive(g->chrome_box, !p->bypass_chrome);
   gboolean tone_slider = !w;
   GtkWidget *const tone_sliders[8] = { g->toner_hue[0], g->toner_amount[0], g->toner_hue[1], g->toner_amount[1],
                                        g->tone_split, g->tone_softness, g->image_tone, g->paper_tint };
@@ -4439,7 +4462,7 @@ void gui_update(dt_iop_module_t *const self)
   dt_gui_update_collapsible_section(&g->curves_section);
   dt_gui_update_collapsible_section(&g->timing_section);
   dt_gui_update_collapsible_section(&g->protect_section);
-  dt_gui_update_collapsible_section(&g->tone_sat_section);
+  dt_gui_update_collapsible_section(&g->chrome_section);
   dt_iop_color_picker_reset(self, TRUE);
   gui_changed(self, NULL, NULL);
 }
