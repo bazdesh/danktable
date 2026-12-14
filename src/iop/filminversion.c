@@ -395,7 +395,7 @@ typedef struct dt_iop_filminversion_params_t
   // gathers the print's hues toward the six its dyes make purest, see
   // _gather_hues(); the shift turns those six
   float simplify;             // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color simplification"
-  float simplify_shift;       // $MIN: -30.0 $MAX: 30.0 $DEFAULT: 0.0 $DESCRIPTION: "palette shift"
+  float palette_shift;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "palette shift"
 } dt_iop_filminversion_params_t;
 
 
@@ -464,7 +464,7 @@ typedef struct dt_iop_filminversion_tuning_t
   // color simplification: the pull's exponent (1 is off), the palette
   // shift in Oklab radians, the six hues it gathers toward, ascending, and
   // the way back from Oklab
-  float simplify, hue_shift;
+  float simplify, palette;
   float gather_hues[8];
   float lab_to_lms[9], lms_to_print[9];
 } dt_iop_filminversion_tuning_t;
@@ -564,7 +564,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
   GtkWidget *tone_split, *tone_softness, *image_tone, *paper_tint;
   GtkWidget *bypass_toning, *tone_box, *tone_look;
-  GtkWidget *simplify, *simplify_shift;
+  GtkWidget *simplify, *palette_shift;
   GtkWidget *tone_sat[2][3]; // [shadows, highlights][amount, reach, falloff]
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
@@ -911,7 +911,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->drain_hl[3] = exp2f(4.0f * (p->sat_highlight_falloff - 0.5f));
   // at 100% the hues close in on the six as the cube of their distance
   t->simplify = 1.0f + 3.0f * p->simplify;
-  t->hue_shift = p->simplify_shift * (float)(M_PI / 180.0);
+  t->palette = CLAMP(p->palette_shift, 0.0f, 1.0f);
   _gather_targets(t->gather_hues, t->lab_to_lms, t->lms_to_print);
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
@@ -2207,14 +2207,58 @@ static inline float _tone_drain(const float pos, const float sh[4], const float 
   return fminf(drain, 1.0f);
 }
 
+// The palette shift's look at 100%, after slide films such as Kodachrome:
+// for a hue in Oklab degrees, how far it turns, how much of its color it
+// keeps and how much darker it gets. Strong reds turn toward orange,
+// yellows go a little golden, greens turn cold, deep and muted, blues a
+// little violet. Between these hues the changes blend smoothly. The same
+// table is in filminversion.cl, fi_palette_shift().
+static const float _palette_look[9][4] = {
+  // hue, turn, color kept, darker
+  {   0.0f,  3.0f, 1.00f, 0.00f }, // crimson
+  {  28.0f, 12.0f, 1.00f, 0.00f }, // red
+  {  60.0f,  4.0f, 1.00f, 0.00f }, // orange
+  { 105.0f, -7.0f, 1.00f, 0.00f }, // yellow
+  { 140.0f, 14.0f, 0.75f, 0.04f }, // green
+  { 195.0f,  0.0f, 0.90f, 0.02f }, // cyan
+  { 265.0f,  6.0f, 1.00f, 0.00f }, // blue
+  { 330.0f,  0.0f, 1.00f, 0.00f }, // magenta
+  { 360.0f,  3.0f, 1.00f, 0.00f }, // crimson again, to close the circle
+};
+
+// Oklab lightness, chroma and hue (radians, 0 to 2 pi) in, Oklab out,
+// moved toward the look above by amount. Weak colors move less, so the
+// near grays stay put and it is the strongest reds that go orange.
+static inline void _palette_shift(const float L, const float chroma, const float hue, const float amount,
+                                  float lab[3])
+{
+  float h = hue, c = chroma, l = L;
+  if(amount > 0.0f)
+  {
+    const float deg = hue * (float)(180.0 / M_PI);
+    int k = 0;
+    while(k < 7 && deg >= _palette_look[k + 1][0]) k++;
+    const float *const a = _palette_look[k], *const b = _palette_look[k + 1];
+    const float s = _smoothstep01((deg - a[0]) / (b[0] - a[0]));
+    const float w = amount * _smoothstep01((chroma - 0.02f) / 0.1f);
+    h += w * (a[1] + s * (b[1] - a[1])) * (float)(M_PI / 180.0);
+    c *= 1.0f + w * (a[2] + s * (b[2] - a[2]) - 1.0f);
+    l -= w * (a[3] + s * (b[3] - a[3]));
+  }
+  lab[0] = l;
+  lab[1] = c * cosf(h);
+  lab[2] = c * sinf(h);
+}
+
 // Turns each pixel's hue toward the nearest of six: those of the colors
 // the print's dyes make purest, one layer alone (cyan, magenta, yellow) or
 // two equal (red, green, blue). The pull eases off toward the hues half
 // way between two of the six, so nothing jumps. Then the palette shift
-// turns every hue by the same angle. Both work in Oklab, so the angles are
-// as the eye sees them. Lightness and the strength of the color stay.
-// exponent is t->simplify: 1 leaves the hues to the shift alone.
-static inline void _gather_hues(dt_aligned_pixel_t D, const float exponent, const float shift,
+// moves each hue its own way, see _palette_shift(). Both work in Oklab, so
+// the angles are as the eye sees them. Lightness and the strength of the
+// color stay, but for the greens the palette shift darkens and mutes.
+// exponent is t->simplify: 1 leaves the hues to the palette shift alone.
+static inline void _gather_hues(dt_aligned_pixel_t D, const float exponent, const float palette,
                                 const float hues[8], const float lab_to_lms[9], const float lms_to_print[9])
 {
   float lin[3], lab[3];
@@ -2233,8 +2277,9 @@ static inline void _gather_hues(dt_aligned_pixel_t D, const float exponent, cons
   if(h < lo) h += tau;
   const float mid = 0.5f * (lo + hi);
   const float g = (h < mid ? lo + (mid - lo) * powf((h - lo) / (mid - lo), exponent)
-                          : hi - (hi - mid) * powf((hi - h) / (hi - mid), exponent)) + shift;
-  const float nl[3] = { lab[0], chroma * cosf(g), chroma * sinf(g) };
+                          : hi - (hi - mid) * powf((hi - h) / (hi - mid), exponent));
+  float nl[3];
+  _palette_shift(lab[0], chroma, g, palette, nl);
   float lms[3];
   for(int r = 0; r < 3; r++)
   {
@@ -2272,8 +2317,8 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
   for(int c = 0; c < 3; c++) adjusted[c] = D[c] + (k - 1.0f) * (D[c] - lightest);
   // after the saturation, so a color it pushes to the dyes' limits is
   // still turned before the limits flatten it
-  if(t->simplify > 1.0f || t->hue_shift != 0.0f)
-    _gather_hues(adjusted, t->simplify, t->hue_shift, t->gather_hues, t->lab_to_lms, t->lms_to_print);
+  if(t->simplify > 1.0f || t->palette > 0.0f)
+    _gather_hues(adjusted, t->simplify, t->palette, t->gather_hues, t->lab_to_lms, t->lms_to_print);
   if(drain > 0.0f)
   {
     // toward the mean, so the tone keeps its lightness as it loses color
@@ -3053,7 +3098,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLFLARRAY(4, d->tune.tone_img), CLFLARRAY(4, d->tune.tone_paper),
       CLARG(d->tune.tone_split), CLARG(d->tune.tone_softness),
       CLFLARRAY(4, d->tune.drain_sh), CLFLARRAY(4, d->tune.drain_hl),
-      CLARG(d->tune.simplify), CLARG(d->tune.hue_shift), CLFLARRAY(8, d->tune.gather_hues),
+      CLARG(d->tune.simplify), CLARG(d->tune.palette), CLFLARRAY(8, d->tune.gather_hues),
       CLFLARRAY(4, lab_r0), CLFLARRAY(4, lab_r1), CLFLARRAY(4, lab_r2),
       CLFLARRAY(4, prt_r0), CLFLARRAY(4, prt_r1), CLFLARRAY(4, prt_r2));
 }
@@ -3976,11 +4021,13 @@ void gui_init(dt_iop_module_t *self)
                               "hues close in. 0 is off"), 0);
   dt_bauhaus_slider_set_format(g->simplify, "%");
   dt_bauhaus_slider_set_digits(g->simplify, 0);
-  g->simplify_shift = _new_slider(self, "simplify_shift", N_("palette shift"),
-                                  _("turns every color by the same hue angle: higher moves reds\n"
-                                    "toward orange, yellows toward green, blues toward violet; lower\n"
-                                    "the other way round. works with or without simplification"), 0);
-  dt_bauhaus_slider_set_format(g->simplify_shift, "°");
+  g->palette_shift = _new_slider(self, "palette_shift", N_("palette shift"),
+                                 _("moves the colors toward a slide film palette: the strongest reds\n"
+                                   "turn toward orange, yellows go a little golden, greens turn cold,\n"
+                                   "deep and muted, blues a little violet. weak colors and grays move\n"
+                                   "less. works with or without simplification. 0 is off"), 0);
+  dt_bauhaus_slider_set_format(g->palette_shift, "%");
+  dt_bauhaus_slider_set_digits(g->palette_shift, 0);
 
   // how the color is spread over the tones, folded away by default like
   // the other groups

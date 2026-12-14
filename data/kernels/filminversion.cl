@@ -100,8 +100,30 @@ static inline float fi_blue_weight(const float4 print, const float center, const
   return w_hue * fi_smoothstep01((chroma - FI_SKIN_CHROMA_NOISE_LO) / (FI_SKIN_CHROMA_NOISE_HI - FI_SKIN_CHROMA_NOISE_LO));
 }
 
+// mirror of _palette_shift(), with _palette_look's table
+static inline float4 fi_palette_shift(const float L, const float chroma, const float hue, const float amount)
+{
+  const float look[9][4] = {
+    {   0.0f,  3.0f, 1.00f, 0.00f }, {  28.0f, 12.0f, 1.00f, 0.00f }, {  60.0f,  4.0f, 1.00f, 0.00f },
+    { 105.0f, -7.0f, 1.00f, 0.00f }, { 140.0f, 14.0f, 0.75f, 0.04f }, { 195.0f,  0.0f, 0.90f, 0.02f },
+    { 265.0f,  6.0f, 1.00f, 0.00f }, { 330.0f,  0.0f, 1.00f, 0.00f }, { 360.0f,  3.0f, 1.00f, 0.00f } };
+  float h = hue, c = chroma, l = L;
+  if(amount > 0.0f)
+  {
+    const float deg = hue * (180.0f / M_PI_F);
+    int k = 0;
+    while(k < 7 && deg >= look[k + 1][0]) k++;
+    const float s = fi_smoothstep01((deg - look[k][0]) / (look[k + 1][0] - look[k][0]));
+    const float w = amount * fi_smoothstep01((chroma - 0.02f) / 0.1f);
+    h += w * (look[k][1] + s * (look[k + 1][1] - look[k][1])) * (M_PI_F / 180.0f);
+    c *= 1.0f + w * (look[k][2] + s * (look[k + 1][2] - look[k][2]) - 1.0f);
+    l -= w * (look[k][3] + s * (look[k + 1][3] - look[k][3]));
+  }
+  return (float4)(l, c * cos(h), c * sin(h), 0.0f);
+}
+
 // mirror of _gather_hues()
-static inline float4 fi_gather_hues(const float4 D, const float exponent, const float shift, const float8 hues,
+static inline float4 fi_gather_hues(const float4 D, const float exponent, const float palette, const float8 hues,
                                     const float4 lab_r0, const float4 lab_r1, const float4 lab_r2,
                                     const float4 prt_r0, const float4 prt_r1, const float4 prt_r2)
 {
@@ -125,8 +147,8 @@ static inline float4 fi_gather_hues(const float4 D, const float exponent, const 
   if(h < lo) h += tau;
   const float mid = 0.5f * (lo + hi);
   const float g = (h < mid ? lo + (mid - lo) * pow((h - lo) / (mid - lo), exponent)
-                           : hi - (hi - mid) * pow((hi - h) / (hi - mid), exponent)) + shift;
-  const float4 nl = (float4)(L, chroma * cos(g), chroma * sin(g), 0.0f);
+                           : hi - (hi - mid) * pow((hi - h) / (hi - mid), exponent));
+  const float4 nl = fi_palette_shift(L, chroma, g, palette);
   const float4 q = (float4)(dot(lab_r0.xyz, nl.xyz), dot(lab_r1.xyz, nl.xyz), dot(lab_r2.xyz, nl.xyz), 0.0f);
   const float4 lms = q * q * q;
   const float4 rgb = (float4)(dot(prt_r0.xyz, lms.xyz), dot(prt_r1.xyz, lms.xyz), dot(prt_r2.xyz, lms.xyz), 0.0f);
@@ -188,7 +210,7 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
    wmode is one of FI_WEIGHTS_*, weights the buffer of each pixel's skin
      and blue weights it writes or reads, two floats a pixel
    toning and tone_* are the B&W toning, as in the module's tuning
-   drain_sh, drain_hl, simplify, hue_shift and gather_hues are saturation by tone and
+   drain_sh, drain_hl, simplify, palette and gather_hues are saturation by tone and
      color simplification, as in the module's tuning; lab_r* and prt_r* are
      the rows of its way back from Oklab to the print
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
@@ -218,7 +240,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float4 tone_img, const float4 tone_paper,
               const float tone_split, const float tone_softness,
               const float4 drain_sh, const float4 drain_hl,
-              const float simplify, const float hue_shift, const float8 gather_hues,
+              const float simplify, const float palette, const float8 gather_hues,
               const float4 lab_r0, const float4 lab_r1, const float4 lab_r2,
               const float4 prt_r0, const float4 prt_r1, const float4 prt_r2)
 {
@@ -341,8 +363,8 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(blue > 0.0f)
       k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - FI_BLUE_FLOOR) * (blue - 1.0f);
     float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest));
-    if(simplify > 1.0f || hue_shift != 0.0f)
-      adjusted = fi_gather_hues(adjusted, simplify, hue_shift, gather_hues, lab_r0, lab_r1, lab_r2, prt_r0, prt_r1, prt_r2);
+    if(simplify > 1.0f || palette > 0.0f)
+      adjusted = fi_gather_hues(adjusted, simplify, palette, gather_hues, lab_r0, lab_r1, lab_r2, prt_r0, prt_r1, prt_r2);
     if(drain > 0.0f)
     {
       const float mean = (adjusted.x + adjusted.y + adjusted.z) / 3.0f;
