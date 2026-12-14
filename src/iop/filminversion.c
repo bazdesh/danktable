@@ -461,8 +461,19 @@ typedef struct dt_iop_filminversion_tuning_t
   // saturation by tone: amount, where the drain starts along the print (0
   // paper white, 1 paper black), its reach and the falloff's exponent
   dt_aligned_pixel_t drain_sh, drain_hl;
-  float simplify, simplify_shift; // shift in radians
+  // color simplification: the pull's exponent (1 is off), the palette
+  // shift in Oklab radians, the six hues it gathers toward, ascending, and
+  // the way back from Oklab
+  float simplify, hue_shift;
+  float gather_hues[8];
+  float lab_to_lms[9], lms_to_print[9];
 } dt_iop_filminversion_tuning_t;
+
+// which mask the center view shows over the image, one at a time
+#define FI_MASK_NONE 0
+#define FI_MASK_SKIN 1
+#define FI_MASK_SHADOWS 2
+#define FI_MASK_HIGHLIGHTS 3
 
 typedef struct dt_iop_filminversion_data_t
 {
@@ -471,7 +482,7 @@ typedef struct dt_iop_filminversion_data_t
   dt_aligned_pixel_t neutral;
   gboolean measured;
   dt_iop_filminversion_measurement_t m;
-  gboolean skin_mask; // this pipe shows the skin mask instead of the print
+  int mask; // the FI_MASK_* this pipe shows instead of the print
 } dt_iop_filminversion_data_t;
 
 // Per-frame quantities, recomputed once per process() call from the
@@ -547,7 +558,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   dt_imgid_t skin_pick_imgid;
   float skin_pick_hue, skin_pick_range; // degrees
   float skin_pick_chroma;
-  gboolean skin_mask; // the skin mask is shown in the center view
+  int mask; // the FI_MASK_* shown in the center view
   // the toning tab, shown for black & white only; menu[0] and the others
   // ending in [0] are the highlight toner's, [1] the shadow toner's
   GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
@@ -822,6 +833,7 @@ static void _store_measurement(dt_iop_filminversion_params_t *const p,
 }
 
 static void _tone_vector(const float hue, const float chroma, float out[3]);
+static void _gather_targets(float hues[8], float lab_to_lms[9], float lms_to_print[9]);
 
 // Toner and paper strengths: the Oklab chroma a toner at 100% gives middle
 // gray (about 0.75 of silver density above the paper), the chroma of the
@@ -897,8 +909,10 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->drain_hl[1] = p->sat_highlight_reach;
   t->drain_hl[2] = p->sat_highlight_reach;
   t->drain_hl[3] = exp2f(4.0f * (p->sat_highlight_falloff - 0.5f));
-  t->simplify = p->simplify;
-  t->simplify_shift = p->simplify_shift * (float)(M_PI / 180.0);
+  // at 100% the hues close in on the six as the cube of their distance
+  t->simplify = 1.0f + 3.0f * p->simplify;
+  t->hue_shift = p->simplify_shift * (float)(M_PI / 180.0);
+  _gather_targets(t->gather_hues, t->lab_to_lms, t->lms_to_print);
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
   for(int c = 0; c < 4; c++)
@@ -948,17 +962,17 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   _tuning_from_params(p, &d->tune);
   for(int c = 0; c < 4; c++) d->neutral[c] = _is_bw(p->mode) ? 0.0f : p->neutral[c];
 
-  // the skin mask is drawn by the CPU path only, as color zones does
-  gboolean mask = FALSE;
+  // the masks are drawn by the CPU path only, as color zones does
+  int mask = FI_MASK_NONE;
   if(self->dev->gui_attached && self->gui_data && dt_pipe_is_full(pipe))
   {
     dt_iop_filminversion_gui_data_t *const g = self->gui_data;
     dt_iop_gui_enter_critical_section(self);
-    mask = g->skin_mask;
+    mask = g->mask;
     dt_iop_gui_leave_critical_section(self);
   }
-  d->skin_mask = mask && !_is_bw(p->mode);
-  piece->process_cl_ready = !d->skin_mask;
+  d->mask = _is_bw(p->mode) ? FI_MASK_NONE : mask;
+  piece->process_cl_ready = d->mask == FI_MASK_NONE;
 
   d->measured = p->measured;
   if(p->measured) _measurement_from_params(p, &d->m);
@@ -2044,6 +2058,42 @@ static void _tone_vector(const float hue, const float chroma, float out[3])
   for(int r = 0; r < 3; r++) out[r] = (out[r] - mean) / 0.75f;
 }
 
+// The six hues color simplification gathers toward, sorted, and the
+// matrices back from Oklab to the print's primaries
+static void _gather_targets(float hues[8], float lab_to_lms[9], float lms_to_print[9])
+{
+  float to_lms[9], from_lms[9];
+  for(int r = 0; r < 3; r++)
+    for(int k = 0; k < 3; k++)
+    {
+      to_lms[3 * r + k] = _lms_to_oklab[r][k];
+      from_lms[3 * r + k] = _print_to_lms[r][k];
+    }
+  mat3inv(lab_to_lms, to_lms);
+  mat3inv(lms_to_print, from_lms);
+
+  // cyan, blue, magenta, red, yellow, green: which layers are dense
+  static const float layers[6][3] = { { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+                                      { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 } };
+  const float tau = 2.0f * (float)M_PI;
+  for(int k = 0; k < 6; k++)
+  {
+    float lin[3], lab[3];
+    for(int c = 0; c < 3; c++) lin[c] = powf(10.0f, -(0.3f + 0.6f * layers[k][c]));
+    _print_to_oklab(lin, lab);
+    const float h = atan2f(lab[2], lab[1]);
+    hues[k] = h < 0.0f ? h + tau : h;
+  }
+  for(int a = 1; a < 6; a++)
+    for(int b = a; b > 0 && hues[b] < hues[b - 1]; b--)
+    {
+      const float x = hues[b];
+      hues[b] = hues[b - 1];
+      hues[b - 1] = x;
+    }
+  hues[6] = hues[7] = 0.0f;
+}
+
 // How much a print color (linear, print primaries) is skin, 0 to 1: a
 // gaussian around the skin hue, times windows on chroma and lightness.
 static inline float _skin_weight(const float print[3], const float hue, const float range,
@@ -2157,31 +2207,52 @@ static inline float _tone_drain(const float pos, const float sh[4], const float 
   return fminf(drain, 1.0f);
 }
 
-// Turns each pixel's color toward the nearest of the six hues the print's
-// dyes make purest: one layer alone (cyan, magenta, yellow) or two equal
-// (red, green, blue). The spread of the three densities around their mean
-// is a point in a plane, the six hues are every 60 degrees round it, and
-// the turn eases off between them, so no hue jumps. Lightness and the
-// strength of the color stay as they were.
-static inline void _gather_hues(dt_aligned_pixel_t D, const float strength, const float shift)
+// Turns each pixel's hue toward the nearest of six: those of the colors
+// the print's dyes make purest, one layer alone (cyan, magenta, yellow) or
+// two equal (red, green, blue). The pull eases off toward the hues half
+// way between two of the six, so nothing jumps. Then the palette shift
+// turns every hue by the same angle. Both work in Oklab, so the angles are
+// as the eye sees them. Lightness and the strength of the color stay.
+// exponent is t->simplify: 1 leaves the hues to the shift alone.
+static inline void _gather_hues(dt_aligned_pixel_t D, const float exponent, const float shift,
+                                const float hues[8], const float lab_to_lms[9], const float lms_to_print[9])
 {
-  const float mean = (D[0] + D[1] + D[2]) / 3.0f;
-  const float c0 = D[0] - mean, c1 = D[1] - mean, c2 = D[2] - mean;
-  const float u = c0 - 0.5f * (c1 + c2);
-  const float v = 0.8660254f * (c1 - c2);
-  const float r = hypotf(u, v);
-  if(r < 1e-6f) return;
-  const float a = atan2f(v, u);
-  const float b = a - strength * sinf(6.0f * (a - shift)) / 6.0f;
-  const float nu = r * cosf(b), nv = r * sinf(b);
-  D[0] = mean + 2.0f / 3.0f * nu;
-  D[1] = mean - nu / 3.0f + nv * 0.57735027f;
-  D[2] = mean - nu / 3.0f - nv * 0.57735027f;
+  float lin[3], lab[3];
+  for(int c = 0; c < 3; c++) lin[c] = powf(10.0f, -D[c]);
+  _print_to_oklab(lin, lab);
+  const float chroma = hypotf(lab[1], lab[2]);
+  if(chroma < 1e-5f) return;
+  const float tau = 2.0f * (float)M_PI;
+  float h = atan2f(lab[2], lab[1]);
+  if(h < 0.0f) h += tau;
+  // the two of the six on either side, the second one round past 2 pi
+  int i = 5;
+  for(int k = 0; k < 6; k++)
+    if(hues[k] <= h) i = k;
+  float lo = hues[i], hi = i < 5 ? hues[i + 1] : hues[0] + tau;
+  if(h < lo) h += tau;
+  const float mid = 0.5f * (lo + hi);
+  const float g = (h < mid ? lo + (mid - lo) * powf((h - lo) / (mid - lo), exponent)
+                          : hi - (hi - mid) * powf((hi - h) / (hi - mid), exponent)) + shift;
+  const float nl[3] = { lab[0], chroma * cosf(g), chroma * sinf(g) };
+  float lms[3];
+  for(int r = 0; r < 3; r++)
+  {
+    const float l = lab_to_lms[3 * r] * nl[0] + lab_to_lms[3 * r + 1] * nl[1] + lab_to_lms[3 * r + 2] * nl[2];
+    lms[r] = l * l * l;
+  }
+  for(int c = 0; c < 3; c++)
+  {
+    const float rgb = lms_to_print[3 * c] * lms[0] + lms_to_print[3 * c + 1] * lms[1] + lms_to_print[3 * c + 2] * lms[2];
+    // a hue turned past what the dyes can print is held at their limit
+    D[c] = -log10f(fmaxf(rgb, 1e-6f));
+  }
 }
 
 static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, const float damping,
                                 const float protect, const float blue, const float layer[4],
-                                const float paper_black, const float drain)
+                                const float paper_black, const float drain,
+                                const dt_iop_filminversion_tuning_t *const t)
 {
   const float lightest = fminf(D[0], fminf(D[1], D[2]));
   float k = separation;
@@ -2197,8 +2268,12 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
   if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
   if(blue > 0.0f)
     k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - HD_BLUE_FLOOR) * (blue - 1.0f);
-  float adjusted[3];
+  dt_aligned_pixel_t adjusted = { 0.0f, 0.0f, 0.0f, 0.0f };
   for(int c = 0; c < 3; c++) adjusted[c] = D[c] + (k - 1.0f) * (D[c] - lightest);
+  // after the saturation, so a color it pushes to the dyes' limits is
+  // still turned before the limits flatten it
+  if(t->simplify > 1.0f || t->hue_shift != 0.0f)
+    _gather_hues(adjusted, t->simplify, t->hue_shift, t->gather_hues, t->lab_to_lms, t->lms_to_print);
   if(drain > 0.0f)
   {
     // toward the mean, so the tone keeps its lightness as it loses color
@@ -2319,9 +2394,8 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     const float pos = ((D_print[0] + D_print[1] + D_print[2]) / 3.0f - frame->d_min_eff)
                       / fmaxf(frame->d_max_eff - frame->d_min_eff, 1e-3f);
     const float drain = _tone_drain(CLAMP(pos, 0.0f, 1.0f), d->tune.drain_sh, d->tune.drain_hl);
-    if(d->tune.simplify > 0.0f) _gather_hues(D_print, d->tune.simplify, d->tune.simplify_shift);
     _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
-                 d->tune.layer_density, d->tune.paper_black, drain);
+                 d->tune.layer_density, d->tune.paper_black, drain, &d->tune);
     for(int c = 0; c < 3; c++)
       print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
     print[3] = 0.0f;
@@ -2817,14 +2891,15 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   for(size_t i = 0; i < npixels; i++)
     _process_pixel(in + 4 * i, out + 4 * i, d, &frame, out_matrix, weights ? weights + 2 * i : NULL);
 
-  // the print, with how much each pixel counts as skin in the mask channel,
-  // which darktable draws over it as its usual yellow mask
-  if(d->skin_mask && weights)
+  // the print, with how much each pixel counts as skin, or how much of
+  // a tone's color loss reaches it, in the mask channel, which darktable
+  // draws over it as its usual yellow mask
+  if(d->mask == FI_MASK_SKIN && weights)
   {
     DT_OMP_FOR()
     for(size_t i = 0; i < npixels; i++) out[4 * i + 3] = weights[2 * i];
   }
-  else if(d->skin_mask)
+  else if(d->mask == FI_MASK_SKIN)
   {
     DT_OMP_FOR()
     for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
@@ -2837,7 +2912,28 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
       out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
     }
   }
-  if(d->skin_mask)
+  else if(d->mask == FI_MASK_SHADOWS || d->mask == FI_MASK_HIGHLIGHTS)
+  {
+    // the shape of the loss alone, as if its amount were 100%
+    float sh[4], hl[4];
+    for(int c = 0; c < 4; c++)
+    {
+      sh[c] = d->tune.drain_sh[c];
+      hl[c] = d->tune.drain_hl[c];
+    }
+    sh[0] = d->mask == FI_MASK_SHADOWS ? 1.0f : 0.0f;
+    hl[0] = d->mask == FI_MASK_HIGHLIGHTS ? 1.0f : 0.0f;
+    const float range = fmaxf(frame.d_max_eff - frame.d_min_eff, 1e-3f);
+    DT_OMP_FOR()
+    for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
+    {
+      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+      _print_densities(in + k, D, d, &frame);
+      const float pos = ((D[0] + D[1] + D[2]) / 3.0f - frame.d_min_eff) / range;
+      out[k + 3] = _tone_drain(CLAMP(pos, 0.0f, 1.0f), sh, hl);
+    }
+  }
+  if(d->mask != FI_MASK_NONE)
   {
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
     piece->pipe->bypass_blendif = TRUE;
@@ -2930,6 +3026,11 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
   const float out_r[4] = { M[0][0], M[0][1], M[0][2], 0.0f };
   const float out_g[4] = { M[1][0], M[1][1], M[1][2], 0.0f };
   const float out_b[4] = { M[2][0], M[2][1], M[2][2], 0.0f };
+  const float *const lm = d->tune.lab_to_lms, *const pm = d->tune.lms_to_print;
+  const float lab_r0[4] = { lm[0], lm[1], lm[2], 0.0f }, lab_r1[4] = { lm[3], lm[4], lm[5], 0.0f },
+              lab_r2[4] = { lm[6], lm[7], lm[8], 0.0f };
+  const float prt_r0[4] = { pm[0], pm[1], pm[2], 0.0f }, prt_r1[4] = { pm[3], pm[4], pm[5], 0.0f },
+              prt_r2[4] = { pm[6], pm[7], pm[8], 0.0f };
 
   return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filminversion, width, height,
       CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(mode),
@@ -2952,7 +3053,9 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLFLARRAY(4, d->tune.tone_img), CLFLARRAY(4, d->tune.tone_paper),
       CLARG(d->tune.tone_split), CLARG(d->tune.tone_softness),
       CLFLARRAY(4, d->tune.drain_sh), CLFLARRAY(4, d->tune.drain_hl),
-      CLARG(d->tune.simplify), CLARG(d->tune.simplify_shift));
+      CLARG(d->tune.simplify), CLARG(d->tune.hue_shift), CLFLARRAY(8, d->tune.gather_hues),
+      CLFLARRAY(4, lab_r0), CLFLARRAY(4, lab_r1), CLFLARRAY(4, lab_r2),
+      CLFLARRAY(4, prt_r0), CLFLARRAY(4, prt_r1), CLFLARRAY(4, prt_r2));
 }
 #endif
 
@@ -3400,13 +3503,40 @@ static float _sharpness_curve(const float in, const dt_bauhaus_curve_t dir)
     return (powf(FI_SHARPNESS_RATIO, in) - 1.0f) / (FI_SHARPNESS_RATIO - 1.0f);
 }
 
-static void _skin_mask_callback(GtkWidget *quad, dt_iop_module_t *self)
+// the slider holding each mask's button
+static GtkWidget *_mask_quad(dt_iop_filminversion_gui_data_t *g, const int mask)
+{
+  return mask == FI_MASK_SKIN      ? g->skin_range
+         : mask == FI_MASK_SHADOWS ? g->tone_sat[0][0]
+         : mask == FI_MASK_HIGHLIGHTS ? g->tone_sat[1][0]
+                                      : NULL;
+}
+
+static void _set_mask(dt_iop_module_t *self, const int mask)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  dt_iop_gui_enter_critical_section(self);
+  const int was = g->mask;
+  g->mask = mask;
+  dt_iop_gui_leave_critical_section(self);
+  if(was == mask) return;
+  // one mask at a time: the button of the one it replaces goes out
+  DT_ENTER_GUI_UPDATE();
+  for(int m = FI_MASK_SKIN; m <= FI_MASK_HIGHLIGHTS; m++)
+    dt_bauhaus_widget_set_quad_active(_mask_quad(g, m), m == mask);
+  DT_LEAVE_GUI_UPDATE();
+}
+
+static void _mask_callback(GtkWidget *quad, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
   const gboolean on = dt_bauhaus_widget_get_quad_active(quad);
+  int mask = FI_MASK_NONE;
+  for(int m = FI_MASK_SKIN; m <= FI_MASK_HIGHLIGHTS; m++)
+    if(quad == _mask_quad(g, m)) mask = m;
 
-  // one mask at a time: the blending's own mask display would draw over it
+  // the blending's own mask display would draw over it
   if(on && self->request_mask_display)
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
@@ -3415,9 +3545,7 @@ static void _skin_mask_callback(GtkWidget *quad, dt_iop_module_t *self)
     DT_LEAVE_GUI_UPDATE();
     return;
   }
-  dt_iop_gui_enter_critical_section(self);
-  g->skin_mask = on;
-  dt_iop_gui_leave_critical_section(self);
+  _set_mask(self, on ? mask : FI_MASK_NONE);
 
   if(on && self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
   if(on) dt_iop_request_focus(self);
@@ -3428,15 +3556,8 @@ static void _skin_mask_callback(GtkWidget *quad, dt_iop_module_t *self)
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
-  if(in || !g) return;
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean was = g->skin_mask;
-  g->skin_mask = FALSE;
-  dt_iop_gui_leave_critical_section(self);
-  if(!was) return;
-  DT_ENTER_GUI_UPDATE();
-  dt_bauhaus_widget_set_quad_active(g->skin_range, FALSE);
-  DT_LEAVE_GUI_UPDATE();
+  if(in || !g || g->mask == FI_MASK_NONE) return;
+  _set_mask(self, FI_MASK_NONE);
   dt_iop_refresh_center(self);
 }
 
@@ -3856,9 +3977,9 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->simplify, "%");
   dt_bauhaus_slider_set_digits(g->simplify, 0);
   g->simplify_shift = _new_slider(self, "simplify_shift", N_("palette shift"),
-                                  _("turns the six colors the simplification gathers toward: higher\n"
-                                    "moves reds toward orange, blues toward violet and so on round,\n"
-                                    "lower the other way"), 0);
+                                  _("turns every color by the same hue angle: higher moves reds\n"
+                                    "toward orange, yellows toward green, blues toward violet; lower\n"
+                                    "the other way round. works with or without simplification"), 0);
   dt_bauhaus_slider_set_format(g->simplify_shift, "°");
 
   // how the color is spread over the tones, folded away by default like
@@ -3894,6 +4015,12 @@ void gui_init(dt_iop_module_t *self)
       dt_bauhaus_slider_set_digits(w, 0);
       g->tone_sat[e][i] = w;
     }
+  dt_bauhaus_widget_set_quad(g->tone_sat[0][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
+                             _("show which tones lose color in the shadows: the reach and\n"
+                               "falloff, before the amount, as a mask over the image"));
+  dt_bauhaus_widget_set_quad(g->tone_sat[1][0], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
+                             _("show which tones lose color in the highlights: the reach and\n"
+                               "falloff, before the amount, as a mask over the image"));
   self->widget = color_box;
 
   // what holds the saturation back on skin and blues, folded away by
@@ -3939,7 +4066,7 @@ void gui_init(dt_iop_module_t *self)
                                 "the skin hue picker sets it to cover the colors it was drawn over"), 0);
   dt_bauhaus_slider_set_format(g->skin_range, "°");
   // in the slider's own button, as color equalizer shows its masks
-  dt_bauhaus_widget_set_quad(g->skin_range, self, dtgtk_cairo_paint_showmask, TRUE, _skin_mask_callback,
+  dt_bauhaus_widget_set_quad(g->skin_range, self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
                              _("show what counts as skin: the skin hue, range and saturation\n"
                                "limit, before the protection amount, as a mask over the image"));
   g->skin_chroma = _new_slider(self, "skin_chroma", N_("skin saturation limit"),
@@ -4256,7 +4383,6 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   for(int i = 0; i < 8; i++) tone_slider |= w == tone_sliders[i];
   if(tone_slider) _tone_look_sync(self);
 
-  if(!w || w == g->simplify) gtk_widget_set_sensitive(g->simplify_shift, p->simplify > 0.0f);
   if(!w || w == g->tone_sat[0][0] || w == g->tone_sat[1][0])
     for(int e = 0; e < 2; e++)
     {
