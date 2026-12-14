@@ -2222,19 +2222,19 @@ static inline float _tone_drain(const float pos, const float sh[4], const float 
 // The palette shift's look at 100%, after slide films such as Kodachrome:
 // for a hue in Oklab degrees, how far it turns, how much of its color it
 // keeps and how much darker it gets. Strong reds turn toward orange,
-// yellows go a little golden, greens turn cold, deep and muted, blues a
-// little violet. Between these hues the changes blend smoothly, and no
+// yellows go a little golden, greens turn cold, deep and muted, blues
+// keep their hue but get deeper: darker and a little stronger. Between these hues the changes blend smoothly, and no
 // hue turns past its neighbors. The same
 // table is in filminversion.cl, fi_palette_shift().
 static const float _palette_look[9][4] = {
-  // hue, turn, color kept, darker
+  // hue, turn, color (1 keeps it), darker
   {   0.0f,   8.0f, 1.00f, 0.00f }, // crimson
   {  28.0f,  30.0f, 1.00f, 0.00f }, // red
   {  60.0f,  10.0f, 1.00f, 0.00f }, // orange
   { 105.0f, -17.0f, 1.00f, 0.00f }, // yellow
   { 140.0f,  35.0f, 0.45f, 0.10f }, // green
   { 195.0f,   0.0f, 0.75f, 0.05f }, // cyan
-  { 265.0f,  15.0f, 1.00f, 0.00f }, // blue
+  { 265.0f,   0.0f, 1.10f, 0.06f }, // blue
   { 330.0f,   0.0f, 1.00f, 0.00f }, // magenta
   { 360.0f,   8.0f, 1.00f, 0.00f }, // crimson again, to close the circle
 };
@@ -4114,8 +4114,8 @@ void gui_init(dt_iop_module_t *self)
   g->palette_shift = _new_slider(self, "palette_shift", N_("palette shift"),
                                  _("moves the colors toward a slide film palette: the strongest reds\n"
                                    "turn toward orange, yellows go a little golden, greens turn cold,\n"
-                                   "deep and muted, blues a little violet. weak colors and grays move\n"
-                                   "less. works with or without simplification. 0 is off"), 0);
+                                   "deep and muted, blues get deeper. weak colors and grays move less.\n"
+                                   "works with or without simplification. 0 is off"), 0);
   dt_bauhaus_slider_set_format(g->palette_shift, "%");
   dt_bauhaus_slider_set_digits(g->palette_shift, 0);
   static const char *const end_field[2][3] = {
