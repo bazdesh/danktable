@@ -105,7 +105,7 @@ static inline float4 fi_palette_shift(const float L, const float chroma, const f
 {
   const float look[9][4] = {
     {   0.0f,   8.0f, 1.00f, 0.00f }, {  28.0f,  40.0f, 1.00f, 0.00f }, {  60.0f,  14.0f, 1.00f, 0.00f },
-    { 105.0f, -22.0f, 1.00f, 0.00f }, { 140.0f,  35.0f, 0.45f, 0.10f }, { 195.0f,   0.0f, 0.75f, 0.05f },
+    { 105.0f, -22.0f, 1.00f, 0.00f }, { 140.0f,   9.0f, 0.86f, 0.03f }, { 195.0f,   0.0f, 0.75f, 0.05f },
     { 265.0f,   0.0f, 1.05f, 0.03f }, { 330.0f,   0.0f, 1.00f, 0.00f }, { 360.0f,   8.0f, 1.00f, 0.00f } };
   float h = hue, c = chroma, l = L;
   if(amount > 0.0f)
