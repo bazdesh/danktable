@@ -155,6 +155,8 @@ static inline float4 fi_hd_curve_layers(const float4 v, const float4 curve,
    wmode is one of FI_WEIGHTS_*, weights the buffer of each pixel's skin
      and blue weights it writes or reads, two floats a pixel
    toning and tone_* are the B&W toning, as in the module's tuning
+   drain_sh, drain_hl, simplify and simplify_shift are saturation by tone
+     and color simplification, as in the module's tuning
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -180,7 +182,9 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const int wmode, global float2 *weights,
               const int toning, const float4 tone_hl, const float4 tone_sh,
               const float4 tone_img, const float4 tone_paper,
-              const float tone_split, const float tone_softness)
+              const float tone_split, const float tone_softness,
+              const float4 drain_sh, const float4 drain_hl,
+              const float simplify, const float simplify_shift)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -275,6 +279,35 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
       if(blue_protect > 0.0f) blue = blue_protect * fi_blue_weight(pre, blue_hue, blue_scale);
     }
 
+    // mirror of _tone_drain()
+    const float tpos = clamp(((d_print.x + d_print.y + d_print.z) / 3.0f - curve.z)
+                             / fmax(curve.w - curve.z, 1e-3f), 0.0f, 1.0f);
+    float drain = 0.0f;
+    if(drain_sh.x > 0.0f)
+      drain += drain_sh.x * pow(fi_smoothstep01((tpos - drain_sh.y) / drain_sh.z), drain_sh.w);
+    if(drain_hl.x > 0.0f)
+      drain += drain_hl.x * pow(fi_smoothstep01((drain_hl.y - tpos) / drain_hl.z), drain_hl.w);
+    drain = fmin(drain, 1.0f);
+
+    // mirror of _gather_hues()
+    if(simplify > 0.0f)
+    {
+      const float mean = (d_print.x + d_print.y + d_print.z) / 3.0f;
+      const float c0 = d_print.x - mean, c1 = d_print.y - mean, c2 = d_print.z - mean;
+      const float gu = c0 - 0.5f * (c1 + c2);
+      const float gv = 0.8660254f * (c1 - c2);
+      const float r = hypot(gu, gv);
+      if(r >= 1e-6f)
+      {
+        const float a = atan2(gv, gu);
+        const float b = a - simplify * sin(6.0f * (a - simplify_shift)) / 6.0f;
+        const float nu = r * cos(b), nv = r * sin(b);
+        d_print.x = mean + 2.0f / 3.0f * nu;
+        d_print.y = mean - nu / 3.0f + nv * 0.57735027f;
+        d_print.z = mean - nu / 3.0f - nv * 0.57735027f;
+      }
+    }
+
     // mirror of _adjust_dyes()
     const float lightest = fmin(d_print.x, fmin(d_print.y, d_print.z));
     float k = dye_separation;
@@ -290,7 +323,13 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
     if(blue > 0.0f)
       k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - FI_BLUE_FLOOR) * (blue - 1.0f);
-    const float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest)) + layer_density;
+    float4 adjusted = d_print + (k - 1.0f) * (d_print - (float4)(lightest));
+    if(drain > 0.0f)
+    {
+      const float mean = (adjusted.x + adjusted.y + adjusted.z) / 3.0f;
+      adjusted = (float4)(mean) + (adjusted - (float4)(mean)) * (1.0f - drain);
+    }
+    adjusted += layer_density;
     // paper black, whose transmittance bpc_black is: see _adjust_dyes()
     d_print = fmin(fmax(adjusted, fmin(d_print, 0.0f)), -log10(bpc_black));
 

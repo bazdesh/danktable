@@ -249,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(29, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(30, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -383,6 +383,19 @@ typedef struct dt_iop_filminversion_params_t
   float image_tone;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "image tone"
   float paper_tint;           // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "paper tint"
   gboolean bypass_toning;     // $DEFAULT: FALSE $DESCRIPTION: "bypass toning"
+  // saturation by tone: how much color drains toward neutral at the dense
+  // and at the light end of the print, over how much of its range, and how
+  // the drain is spread over that range, see _tone_drain()
+  float sat_shadow;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "shadow desaturation"
+  float sat_shadow_reach;     // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.35 $DESCRIPTION: "shadow reach"
+  float sat_shadow_falloff;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "shadow falloff"
+  float sat_highlight;        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "highlight desaturation"
+  float sat_highlight_reach;  // $MIN: 0.05 $MAX: 1.0 $DEFAULT: 0.35 $DESCRIPTION: "highlight reach"
+  float sat_highlight_falloff; // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "highlight falloff"
+  // gathers the print's hues toward the six its dyes make purest, see
+  // _gather_hues(); the shift turns those six
+  float simplify;             // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color simplification"
+  float simplify_shift;       // $MIN: -30.0 $MAX: 30.0 $DEFAULT: 0.0 $DESCRIPTION: "palette shift"
 } dt_iop_filminversion_params_t;
 
 
@@ -445,6 +458,10 @@ typedef struct dt_iop_filminversion_tuning_t
   gboolean toning;
   dt_aligned_pixel_t tone_hl, tone_sh, tone_img, tone_paper;
   float tone_split, tone_softness;
+  // saturation by tone: amount, where the drain starts along the print (0
+  // paper white, 1 paper black), its reach and the falloff's exponent
+  dt_aligned_pixel_t drain_sh, drain_hl;
+  float simplify, simplify_shift; // shift in radians
 } dt_iop_filminversion_tuning_t;
 
 typedef struct dt_iop_filminversion_data_t
@@ -494,7 +511,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkNotebook *notebook;
   GtkWidget *color_page;      // the color tab, hidden in B&W
   GtkWidget *layer_curves;    // the per-layer trims on the tone tab, hidden in B&W
-  dt_gui_collapsible_section_t curves_section, timing_section, protect_section;
+  dt_gui_collapsible_section_t curves_section, timing_section, protect_section, tone_sat_section;
   GtkWidget *bypass_layer_curves, *curves_box; // curves_box: what that bypass turns off
   GtkWidget *picker;          // measure area
   GtkWidget *neutral_picker;  // neutral point
@@ -536,6 +553,8 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *toning_page, *toner_menu[2], *toner_hue[2], *toner_amount[2];
   GtkWidget *tone_split, *tone_softness, *image_tone, *paper_tint;
   GtkWidget *bypass_toning, *tone_box, *tone_look;
+  GtkWidget *simplify, *simplify_shift;
+  GtkWidget *tone_sat[2][3]; // [shadows, highlights][amount, reach, falloff]
   dt_imgid_t picked_imgid;
   dt_iop_filminversion_measurement_t picked_m;
 } dt_iop_filminversion_gui_data_t;
@@ -624,8 +643,8 @@ int legacy_params(dt_iop_module_t *self,
   // (its default is the limit those versions had built in), v22 without
   // the blue protection, v23 without the protection smoothing, v24 and v25
   // without the blue range, v26 without the blue hue (their defaults are
-  // the band those had), v27 without the toning, v28 without its bypass;
-  // all of those
+  // the band those had), v27 without the toning, v28 without its bypass,
+  // v29 without saturation by tone and color simplification; all of those
   // load doing nothing, so older
   // edits keep their look. v12 to v24 also hold the toe and shoulder lifts,
   // since fixed at their defaults, which are dropped: an edit that had
@@ -673,13 +692,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, tone_hl_hue));
   else if(old_version == 28)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, bypass_toning));
+  else if(old_version == 29)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, sat_shadow));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 29;
+  *new_version = 30;
   return 0;
 }
 
@@ -865,6 +886,19 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->tone_hl[3] = t->tone_sh[3] = t->tone_img[3] = t->tone_paper[3] = 0.0f;
   t->tone_split = p->tone_split;
   t->tone_softness = p->tone_softness;
+
+  // the falloff exponent: 0.25 spreads the drain over the whole reach, 4
+  // keeps it to the very end of the print, 1 is a straight ramp
+  t->drain_sh[0] = p->sat_shadow;
+  t->drain_sh[1] = 1.0f - p->sat_shadow_reach;
+  t->drain_sh[2] = p->sat_shadow_reach;
+  t->drain_sh[3] = exp2f(4.0f * (p->sat_shadow_falloff - 0.5f));
+  t->drain_hl[0] = p->sat_highlight;
+  t->drain_hl[1] = p->sat_highlight_reach;
+  t->drain_hl[2] = p->sat_highlight_reach;
+  t->drain_hl[3] = exp2f(4.0f * (p->sat_highlight_falloff - 0.5f));
+  t->simplify = p->simplify;
+  t->simplify_shift = p->simplify_shift * (float)(M_PI / 180.0);
   // below 1 the curve keeps rising everywhere (its slope is at least
   // 1 - |gamma|); global plus trim can reach 1, so cap it short of that
   for(int c = 0; c < 4; c++)
@@ -2101,9 +2135,53 @@ static inline void _apply_timing(float v[3], const dt_iop_filminversion_frame_t 
 // _skin_weight(). blue (0 to 2) does the same on blues and violets up to 1,
 // and above it takes them below their original saturation, see
 // _blue_weight().
+// How much of a pixel's color drains toward neutral for its place along
+// the print, pos from 0 at paper white to 1 at paper black: each end
+// drains its amount at the very end, nothing beyond its reach, and the
+// falloff exponent shapes the way in between. Real dyes run thin near the
+// paper and all reach their maximum in the deepest shadows, which is where
+// prints such as Kodachrome's lose their color.
+static inline float _tone_drain(const float pos, const float sh[4], const float hl[4])
+{
+  float drain = 0.0f;
+  if(sh[0] > 0.0f)
+  {
+    const float t = _smoothstep01((pos - sh[1]) / sh[2]);
+    drain += sh[0] * powf(t, sh[3]);
+  }
+  if(hl[0] > 0.0f)
+  {
+    const float t = _smoothstep01((hl[1] - pos) / hl[2]);
+    drain += hl[0] * powf(t, hl[3]);
+  }
+  return fminf(drain, 1.0f);
+}
+
+// Turns each pixel's color toward the nearest of the six hues the print's
+// dyes make purest: one layer alone (cyan, magenta, yellow) or two equal
+// (red, green, blue). The spread of the three densities around their mean
+// is a point in a plane, the six hues are every 60 degrees round it, and
+// the turn eases off between them, so no hue jumps. Lightness and the
+// strength of the color stay as they were.
+static inline void _gather_hues(dt_aligned_pixel_t D, const float strength, const float shift)
+{
+  const float mean = (D[0] + D[1] + D[2]) / 3.0f;
+  const float c0 = D[0] - mean, c1 = D[1] - mean, c2 = D[2] - mean;
+  const float u = c0 - 0.5f * (c1 + c2);
+  const float v = 0.8660254f * (c1 - c2);
+  const float r = hypotf(u, v);
+  if(r < 1e-6f) return;
+  const float a = atan2f(v, u);
+  const float b = a - strength * sinf(6.0f * (a - shift)) / 6.0f;
+  const float nu = r * cosf(b), nv = r * sinf(b);
+  D[0] = mean + 2.0f / 3.0f * nu;
+  D[1] = mean - nu / 3.0f + nv * 0.57735027f;
+  D[2] = mean - nu / 3.0f - nv * 0.57735027f;
+}
+
 static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, const float damping,
                                 const float protect, const float blue, const float layer[4],
-                                const float paper_black)
+                                const float paper_black, const float drain)
 {
   const float lightest = fminf(D[0], fminf(D[1], D[2]));
   float k = separation;
@@ -2119,12 +2197,19 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float separation, co
   if(protect > 0.0f) k = 1.0f + (k - 1.0f) * (1.0f - protect);
   if(blue > 0.0f)
     k = blue <= 1.0f ? 1.0f + (k - 1.0f) * (1.0f - blue) : 1.0f - (1.0f - HD_BLUE_FLOOR) * (blue - 1.0f);
+  float adjusted[3];
+  for(int c = 0; c < 3; c++) adjusted[c] = D[c] + (k - 1.0f) * (D[c] - lightest);
+  if(drain > 0.0f)
+  {
+    // toward the mean, so the tone keeps its lightness as it loses color
+    const float mean = (adjusted[0] + adjusted[1] + adjusted[2]) / 3.0f;
+    for(int c = 0; c < 3; c++) adjusted[c] = mean + (adjusted[c] - mean) * (1.0f - drain);
+  }
   for(int c = 0; c < 3; c++)
   {
-    const float adjusted = D[c] + (k - 1.0f) * (D[c] - lightest) + layer[c];
     // no lighter than the paper and no denser than paper black, which the
     // black point compensation maps to 0: beyond it the print went negative
-    D[c] = fminf(fmaxf(adjusted, fminf(D[c], 0.0f)), paper_black);
+    D[c] = fminf(fmaxf(adjusted[c] + layer[c], fminf(D[c], 0.0f)), paper_black);
   }
 }
 
@@ -2230,8 +2315,13 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
       if(d->tune.blue_protect > 0.0f)
         blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
     }
+    // where the pixel sits along the print, before its colors change
+    const float pos = ((D_print[0] + D_print[1] + D_print[2]) / 3.0f - frame->d_min_eff)
+                      / fmaxf(frame->d_max_eff - frame->d_min_eff, 1e-3f);
+    const float drain = _tone_drain(CLAMP(pos, 0.0f, 1.0f), d->tune.drain_sh, d->tune.drain_hl);
+    if(d->tune.simplify > 0.0f) _gather_hues(D_print, d->tune.simplify, d->tune.simplify_shift);
     _adjust_dyes(D_print, d->tune.dye_separation, d->tune.separation_damping, protect, blue,
-                 d->tune.layer_density, d->tune.paper_black);
+                 d->tune.layer_density, d->tune.paper_black, drain);
     for(int c = 0; c < 3; c++)
       print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
     print[3] = 0.0f;
@@ -2860,7 +2950,9 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLARG(wmode), CLARG(dev_w),
       CLARG(d->tune.toning), CLFLARRAY(4, d->tune.tone_hl), CLFLARRAY(4, d->tune.tone_sh),
       CLFLARRAY(4, d->tune.tone_img), CLFLARRAY(4, d->tune.tone_paper),
-      CLARG(d->tune.tone_split), CLARG(d->tune.tone_softness));
+      CLARG(d->tune.tone_split), CLARG(d->tune.tone_softness),
+      CLFLARRAY(4, d->tune.drain_sh), CLFLARRAY(4, d->tune.drain_hl),
+      CLARG(d->tune.simplify), CLARG(d->tune.simplify_shift));
 }
 #endif
 
@@ -3756,9 +3848,56 @@ void gui_init(dt_iop_module_t *self)
                                         "strong: muted colors get the full change, vivid ones less, and at\n"
                                         "1 the most vivid ones go the other way. does nothing while\n"
                                         "subtractive saturation is 1"), 2);
+  g->simplify = _new_slider(self, "simplify", N_("color simplification"),
+                            _("gathers the colors toward the six the print's dyes make purest:\n"
+                              "red, yellow, green, cyan, blue and magenta, as old slide film\n"
+                              "and printed posters did. lightness and strength stay, only the\n"
+                              "hues close in. 0 is off"), 0);
+  dt_bauhaus_slider_set_format(g->simplify, "%");
+  dt_bauhaus_slider_set_digits(g->simplify, 0);
+  g->simplify_shift = _new_slider(self, "simplify_shift", N_("palette shift"),
+                                  _("turns the six colors the simplification gathers toward: higher\n"
+                                    "moves reds toward orange, blues toward violet and so on round,\n"
+                                    "lower the other way"), 0);
+  dt_bauhaus_slider_set_format(g->simplify_shift, "°");
+
+  // how the color is spread over the tones, folded away by default like
+  // the other groups
+  GtkWidget *const color_box = self->widget;
+  dt_gui_new_collapsible_section(&g->tone_sat_section, "plugins/darkroom/filminversion/expand_saturation_by_tone",
+                                 C_("section", "saturation by tone"), GTK_BOX(color_box), DT_ACTION(self));
+  _section_in_order(&g->tone_sat_section);
+  self->widget = GTK_WIDGET(g->tone_sat_section.container);
+  static const char *const end_field[2][3] = {
+    { "sat_shadow", "sat_shadow_reach", "sat_shadow_falloff" },
+    { "sat_highlight", "sat_highlight_reach", "sat_highlight_falloff" },
+  };
+  static const char *const end_tooltip[2][3] = {
+    { N_("how much color the deepest shadows lose: at 100% the print's black\n"
+         "end is neutral. the shadows keep their lightness"),
+      N_("how far up from paper black the shadows lose color, as a share of\n"
+         "the print's range"),
+      N_("how the loss is spread over that range: lower spreads it evenly up\n"
+         "into the darker midtones, higher keeps it to the very deepest tones") },
+    { N_("how much color the brightest tones lose: at 100% the print's white\n"
+         "end is neutral. the highlights keep their lightness"),
+      N_("how far down from paper white the highlights lose color, as a share\n"
+         "of the print's range"),
+      N_("how the loss is spread over that range: lower spreads it evenly down\n"
+         "into the lighter midtones, higher keeps it to the very brightest tones") },
+  };
+  for(int e = 0; e < 2; e++)
+    for(int i = 0; i < 3; i++)
+    {
+      GtkWidget *const w = _new_slider(self, end_field[e][i], NULL, _(end_tooltip[e][i]), 0);
+      dt_bauhaus_slider_set_format(w, "%");
+      dt_bauhaus_slider_set_digits(w, 0);
+      g->tone_sat[e][i] = w;
+    }
+  self->widget = color_box;
+
   // what holds the saturation back on skin and blues, folded away by
   // default like the other per-color groups
-  GtkWidget *const color_box = self->widget;
   dt_gui_new_collapsible_section(&g->protect_section, "plugins/darkroom/filminversion/expand_saturation_protection",
                                  C_("section", "saturation protection"), GTK_BOX(color_box), DT_ACTION(self));
   _section_in_order(&g->protect_section);
@@ -4116,6 +4255,15 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
                                        g->tone_split, g->tone_softness, g->image_tone, g->paper_tint };
   for(int i = 0; i < 8; i++) tone_slider |= w == tone_sliders[i];
   if(tone_slider) _tone_look_sync(self);
+
+  if(!w || w == g->simplify) gtk_widget_set_sensitive(g->simplify_shift, p->simplify > 0.0f);
+  if(!w || w == g->tone_sat[0][0] || w == g->tone_sat[1][0])
+    for(int e = 0; e < 2; e++)
+    {
+      const gboolean on = (e ? p->sat_highlight : p->sat_shadow) > 0.0f;
+      gtk_widget_set_sensitive(g->tone_sat[e][1], on);
+      gtk_widget_set_sensitive(g->tone_sat[e][2], on);
+    }
 }
 
 void gui_update(dt_iop_module_t *const self)
@@ -4124,6 +4272,7 @@ void gui_update(dt_iop_module_t *const self)
   dt_gui_update_collapsible_section(&g->curves_section);
   dt_gui_update_collapsible_section(&g->timing_section);
   dt_gui_update_collapsible_section(&g->protect_section);
+  dt_gui_update_collapsible_section(&g->tone_sat_section);
   dt_iop_color_picker_reset(self, TRUE);
   gui_changed(self, NULL, NULL);
 }
