@@ -1007,6 +1007,9 @@ changes (where available).
   a legacy encoding. These fields are now converted to UTF-8 on
   import.  Use "refresh EXIF" on already imported images to fix them.
 
+- Fixed reading of timestamps from xmp while reimporting an image.
+  Avoid re-apply presets if history end was set to zero by the user.
+
 - Fixed rotate and perspective occasionally computing its automatic
   crop from a mismatched preview size, which could leave the crop box
   slightly wrong until the module was adjusted again.
@@ -1376,6 +1379,9 @@ changes (where available).
   monochrome conversion showing an entirely black image. Edits already
   saved by an affected version need red, green and blue set back to 1
   in their own output channels.
+
+- Fixed the export module's preset label disappearing after starting an
+  export.
 
 ## Lua
 
