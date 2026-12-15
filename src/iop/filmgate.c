@@ -32,7 +32,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(1, dt_iop_filmgate_params_t)
+DT_MODULE_INTROSPECTION(2, dt_iop_filmgate_params_t)
 
 typedef struct dt_iop_filmgate_params_t
 {
@@ -49,6 +49,7 @@ typedef struct dt_iop_filmgate_params_t
   float roughness;    // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.12 $DESCRIPTION: "roughness"
   int variant;        // $MIN: 0 $MAX: 999 $DEFAULT: 0 $DESCRIPTION: "edge variant"
   float fog;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "fog"
+  float light;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "frame light"
 } dt_iop_filmgate_params_t;
 
 typedef dt_iop_filmgate_params_t dt_iop_filmgate_data_t;
@@ -60,7 +61,7 @@ typedef struct dt_iop_filmgate_global_data_t
 
 typedef struct dt_iop_filmgate_gui_data_t
 {
-  GtkWidget *sides, *top_bottom, *overlap, *fog;
+  GtkWidget *sides, *top_bottom, *overlap, *fog, *light;
   GtkWidget *shift_x, *shift_y, *rotation, *jitter;
   GtkWidget *corner, *softness, *waviness, *roughness, *variant;
 } dt_iop_filmgate_gui_data_t;
@@ -76,6 +77,25 @@ typedef struct _gate_t
   float reach;             // the furthest the edge comes into the picture
   uint32_t seed;
 } _gate_t;
+
+int legacy_params(dt_iop_module_t *self,
+                  const void *const old_params,
+                  const int old_version,
+                  void **new_params,
+                  int32_t *new_params_size,
+                  int *new_version)
+{
+  // v2 added frame light, off for older edits
+  if(old_version != 1) return 1;
+  dt_iop_filmgate_params_t *n = calloc(1, sizeof(dt_iop_filmgate_params_t));
+  if(!n) return 1;
+  memcpy(n, old_params, offsetof(dt_iop_filmgate_params_t, light));
+  n->light = 0.0f;
+  *new_params = n;
+  *new_params_size = sizeof(dt_iop_filmgate_params_t);
+  *new_version = 2;
+  return 0;
+}
 
 const char *name()
 {
@@ -202,6 +222,12 @@ static inline float _opening(const _gate_t *const g, const float x, const float 
 static inline float _fog_light(const dt_iop_filmgate_data_t *const d)
 {
   return 0.1845f * d->fog / 100.0f;
+}
+
+// light on the covered area only, same scale as fog
+static inline float _frame_light(const dt_iop_filmgate_data_t *const d)
+{
+  return 0.1845f * d->light / 100.0f;
 }
 
 // nothing gets darker than the fog: no light at all lands exactly on it,
@@ -397,6 +423,7 @@ static void _place(dt_dev_pixelpipe_iop_t *piece,
   const int ow = roi_out->width;
   const int oh = roi_out->height;
   const float fog = _fog_light(piece->data);
+  const float light = _frame_light(piece->data);
 
   DT_OMP_FOR()
   for(int j = 0; j < oh; j++)
@@ -413,16 +440,17 @@ static void _place(dt_dev_pixelpipe_iop_t *piece,
       float *const op = o + (size_t)i * ch;
       if(!row_in || px < 0 || px >= pw || ix < 0 || ix >= roi_in->width)
       {
-        for(int c = 0; c < ch; c++) op[c] = gate && c < 3 ? fog : 0.0f;
+        for(int c = 0; c < ch; c++) op[c] = gate && c < 3 ? _fog_floor(light, fog) : 0.0f;
         continue;
       }
       const float *const ip = in + ((size_t)iy * roi_in->width + ix) * ch;
       const float a = gate ? _opening(&g, (px + 0.5f - cx) * to_l, y) : 1.0f;
       if(ch == 4)
       {
-        op[0] = _fog_floor(ip[0] * a, fog);
-        op[1] = _fog_floor(ip[1] * a, fog);
-        op[2] = _fog_floor(ip[2] * a, fog);
+        const float l = light * (1.0f - a);
+        op[0] = _fog_floor(ip[0] * a + l, fog);
+        op[1] = _fog_floor(ip[1] * a + l, fog);
+        op[2] = _fog_floor(ip[2] * a + l, fog);
         op[3] = ip[3];
       }
       else
@@ -483,6 +511,7 @@ int process_cl(dt_iop_module_t *self,
   const float clear = g.reach + g.corner + g.soft;
   const uint32_t seed = g.seed;
   const float fog = _fog_light(piece->data);
+  const float light = _frame_light(piece->data);
 
   return dt_opencl_enqueue_kernel_2d_args
     (devid, gd->kernel_filmgate, ow, oh,
@@ -492,7 +521,7 @@ int process_cl(dt_iop_module_t *self,
      CLARG(to_l), CLARG(cx), CLARG(cy),
      CLARG(g.cs), CLARG(g.sn), CLARG(g.ax), CLARG(g.ay),
      CLARG(g.overlap), CLARG(g.wav), CLARG(g.rough),
-     CLARG(g.corner), CLARG(g.soft), CLARG(clear), CLARG(seed), CLARG(fog));
+     CLARG(g.corner), CLARG(g.soft), CLARG(clear), CLARG(seed), CLARG(fog), CLARG(light));
 }
 #endif
 
@@ -558,6 +587,12 @@ void gui_init(dt_iop_module_t *self)
                      "picture's blacks. light well above the level is left alone.\n"
                      "100% is as much light as a middle gray. 0 is fresh film:\n"
                      "the frame stays the deepest black"));
+  g->light = _slider(self, "light", "%", 2, TRUE,
+                     _("light on the covered area only, the picture is left alone.\n"
+                       "on an instance between spektrafilm and film lab this is\n"
+                       "the film holder as a camera scan sees it: a little light\n"
+                       "on it prints as a cream band, more prints it darker.\n"
+                       "100% is as much light as a middle gray"));
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "placement")));
   g->shift_x = _slider(self, "shift_x", "%", 0, FALSE,
