@@ -104,7 +104,7 @@ int flags()
 {
   // not tileable: the canvas grows, and darktable's tiling assumes a module
   // keeps the pixel count
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_ONE_INSTANCE;
+  return IOP_FLAGS_INCLUDE_IN_STYLES;
 }
 
 int default_group()
