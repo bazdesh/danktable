@@ -17,6 +17,7 @@
 */
 
 #include "bauhaus/bauhaus.h"
+#include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "dtgtk/drawingarea.h"
@@ -97,7 +98,8 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
+         | IOP_FLAGS_MASK_STRENGTH;
 }
 
 
@@ -118,6 +120,8 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   memcpy(piece->data, p1, self->params_size);
+  // the blur that follows the mask is not there for OpenCL
+  if(dt_develop_blend_mask_sets_strength(self, piece)) piece->process_cl_ready = FALSE;
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -138,6 +142,11 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->overhead = 0;
   tiling->overlap = (p->type == DT_BLUR_GAUSSIAN) ? 0 : radius;
   tiling->align = 1;
+  if(dt_develop_blend_mask_sets_strength(self, piece))
+  {
+    tiling->factor = 5.0f;
+    tiling->overlap = 2 * radius;
+  }
 }
 
 // B spline filter
@@ -415,6 +424,314 @@ static inline void _build_pixel_kernel(float *const buffer,
   dt_free_align(kernel_1);
 }
 
+// ---- a blur that follows the mask ----
+//
+// the mask comes in the alpha channel. The picture is cut into layers by it,
+// from the most blurred one to the sharp one. Each is blurred with its own
+// radius and laid over those before it. A pixel's own layer never mixes with
+// what is sharper, so that things in front leave no halo, and the gap they
+// leave in a layer is made up from what is around it
+
+#define MASK_LAYERS 13     // at most
+#define MASK_LENS_RADIUS 8 // larger ones are worked out on a smaller picture
+#define MASK_GAUSS_SIGMA 3.0f
+
+typedef struct _layer_t
+{
+  int width, height, shrink;
+  float *color; // three colors times the coverage, and the coverage
+  float *solid; // coverage of this layer and all behind it
+  int *first, *last; // columns of a row with something in the layer
+} _layer_t;
+
+static void _free_layer(_layer_t *l)
+{
+  dt_free_align(l->color);
+  dt_free_align(l->solid);
+  g_free(l->first);
+  g_free(l->last);
+  memset(l, 0, sizeof(*l));
+}
+
+static gboolean _alloc_layer(_layer_t *l, const int width, const int height, const int shrink)
+{
+  l->shrink = shrink;
+  l->width = (width + shrink - 1) / shrink;
+  l->height = (height + shrink - 1) / shrink;
+  const size_t n = (size_t)l->width * l->height;
+  l->color = dt_alloc_align_float(4 * n);
+  l->solid = dt_alloc_align_float(n);
+  l->first = g_malloc(sizeof(int) * l->height);
+  l->last = g_malloc(sizeof(int) * l->height);
+  return l->color && l->solid;
+}
+
+// cut layer k out of the picture. FALSE if nothing is in it
+static gboolean _cut_layer(_layer_t *l,
+                           const float *const restrict in,
+                           const int width,
+                           const int height,
+                           const int k,
+                           const int layers)
+{
+  const int f = l->shrink;
+  gboolean found = FALSE;
+  DT_OMP_FOR(reduction(|| : found))
+  for(int y = 0; y < l->height; y++)
+  {
+    l->first[y] = l->width;
+    l->last[y] = -1;
+    for(int x = 0; x < l->width; x++)
+    {
+      dt_aligned_pixel_t sum = { 0.0f };
+      float solid = 0.0f;
+      int count = 0;
+      for(int j = y * f; j < MIN((y + 1) * f, height); j++)
+        for(int i = x * f; i < MIN((x + 1) * f, width); i++)
+        {
+          const float *const px = in + 4 * ((size_t)j * width + i);
+          const float q = CLIP(px[3]) * (layers - 1) + 0.5f;
+          const float s = CLIP(q - (k - 1.5f));
+          const float a = k == layers - 1 ? s : s * CLIP(k + 1.5f - q);
+          for_three_channels(c) sum[c] += a * px[c];
+          sum[3] += a;
+          solid += s;
+          count++;
+        }
+      const size_t idx = (size_t)y * l->width + x;
+      for_each_channel(c) l->color[4 * idx + c] = sum[c] / count;
+      l->solid[idx] = solid / count;
+      if(sum[3] > 0.0f)
+      {
+        l->first[y] = MIN(l->first[y], x);
+        l->last[y] = x;
+        found = TRUE;
+      }
+    }
+  }
+  return found;
+}
+
+// the columns of row y that something of the layer reaches
+static inline void _reach(const _layer_t *l, const int y, const int radius, int *x0, int *x1)
+{
+  int first = l->width, last = -1;
+  for(int j = MAX(0, y - radius); j <= MIN(l->height - 1, y + radius); j++)
+  {
+    first = MIN(first, l->first[j]);
+    last = MAX(last, l->last[j]);
+  }
+  *x0 = MAX(0, first - radius);
+  *x1 = last < 0 ? -1 : MIN(l->width - 1, last + radius);
+}
+
+static gboolean _blur_layer_gauss(_layer_t *l, const float sigma)
+{
+  // what shrinking and enlarging blur already
+  const float f2 = l->shrink * l->shrink;
+  const float s2 = sigma * sigma - (f2 - 1.0f) / 4.0f;
+  const float s = sqrtf(MAX(s2, 0.01f)) / l->shrink;
+  const int r = MAX(1, (int)ceilf(3.5f * s));
+  const int w = l->width, h = l->height;
+  float *const color = dt_alloc_align_float((size_t)4 * w * h);
+  float *const solid = dt_alloc_align_float((size_t)w * h);
+  float *const kernel = g_malloc(sizeof(float) * (2 * r + 1));
+  const gboolean ok = color && solid;
+  if(ok)
+  {
+    float norm = 0.0f;
+    for(int i = -r; i <= r; i++) norm += kernel[i + r] = expf(-0.5f * i * i / (s * s));
+    for(int i = 0; i <= 2 * r; i++) kernel[i] /= norm;
+    DT_OMP_FOR()
+    for(int y = 0; y < h; y++)
+      for(int x = 0; x < w; x++)
+      {
+        dt_aligned_pixel_t sum = { 0.0f };
+        float full = 0.0f;
+        for(int i = -r; i <= r; i++)
+        {
+          const size_t q = (size_t)y * w + CLAMP(x + i, 0, w - 1);
+          for_each_channel(c) sum[c] += kernel[i + r] * l->color[4 * q + c];
+          full += kernel[i + r] * l->solid[q];
+        }
+        const size_t k = (size_t)y * w + x;
+        for_each_channel(c) color[4 * k + c] = sum[c];
+        solid[k] = full;
+      }
+    DT_OMP_FOR()
+    for(int y = 0; y < h; y++)
+    {
+      float *const out = l->color + (size_t)4 * y * w;
+      float *const full = l->solid + (size_t)y * w;
+      memset(out, 0, sizeof(float) * 4 * w);
+      memset(full, 0, sizeof(float) * w);
+      for(int i = -r; i <= r; i++)
+      {
+        const size_t row = (size_t)CLAMP(y + i, 0, h - 1) * w;
+        const float *const from = color + 4 * row;
+        const float *const from_solid = solid + row;
+        const float t = kernel[i + r];
+        for(int x = 0; x < 4 * w; x++) out[x] += t * from[x];
+        for(int x = 0; x < w; x++) full[x] += t * from_solid[x];
+      }
+    }
+  }
+  dt_free_align(color);
+  dt_free_align(solid);
+  g_free(kernel);
+  return ok;
+}
+
+static gboolean _blur_layer_shape(_layer_t *l, const dt_iop_blurs_params_t *p, const float radius)
+{
+  // the shapes are drawn a pixel smaller than their radius
+  const int r = MAX(2, (int)roundf((radius - 1.0f) / l->shrink + 1.0f));
+  const int side = 2 * r + 1;
+  const int w = l->width, h = l->height;
+  float *color = dt_calloc_align_float((size_t)4 * w * h);
+  float *solid = dt_calloc_align_float((size_t)w * h);
+  float *const kernel = dt_alloc_align_float((size_t)side * side);
+  int *const dx = g_malloc(sizeof(int) * side * side);
+  int *const dy = g_malloc(sizeof(int) * side * side);
+  float *const value = g_malloc(sizeof(float) * side * side);
+  const gboolean ok = color && solid && kernel;
+  if(ok)
+  {
+    _build_pixel_kernel(kernel, side, side, p);
+    int n = 0;
+    for(int j = -r; j <= r; j++)
+      for(int i = -r; i <= r; i++)
+      {
+        const float t = kernel[(j + r) * side + i + r];
+        if(t <= 1e-6f) continue;
+        dx[n] = i;
+        dy[n] = j;
+        value[n++] = t;
+      }
+    const float *const from = l->color;
+    const float *const from_solid = l->solid;
+    DT_OMP_PRAGMA(parallel for default(firstprivate) schedule(dynamic, 8))
+    for(int y = 0; y < h; y++)
+    {
+      int x0, x1;
+      _reach(l, y, r, &x0, &x1);
+      for(int x = x0; x <= x1; x++)
+      {
+        dt_aligned_pixel_t sum = { 0.0f };
+        float full = 0.0f;
+        const gboolean inside = x >= r && y >= r && x < w - r && y < h - r;
+        for(int i = 0; i < n; i++)
+        {
+          const int sx = inside ? x + dx[i] : CLAMP(x + dx[i], 0, w - 1);
+          const int sy = inside ? y + dy[i] : CLAMP(y + dy[i], 0, h - 1);
+          const size_t q = (size_t)sy * w + sx;
+          for_each_channel(c) sum[c] += value[i] * from[4 * q + c];
+          full += value[i] * from_solid[q];
+        }
+        const size_t k = (size_t)y * w + x;
+        copy_pixel(color + 4 * k, sum);
+        solid[k] = full;
+      }
+    }
+    float *swap = l->color;
+    l->color = color;
+    color = swap;
+    swap = l->solid;
+    l->solid = solid;
+    solid = swap;
+  }
+  dt_free_align(color);
+  dt_free_align(solid);
+  dt_free_align(kernel);
+  g_free(dx);
+  g_free(dy);
+  g_free(value);
+  return ok;
+}
+
+// lay the blurred layer over the ones behind it
+static void _add_layer(const _layer_t *l,
+                       float *const restrict out,
+                       const dt_iop_roi_t *const roi_out,
+                       const int ox,
+                       const int oy)
+{
+  const int f = l->shrink, w = l->width, h = l->height;
+  DT_OMP_FOR()
+  for(int y = 0; y < roi_out->height; y++)
+  {
+    const float v = CLAMP((y + oy + 0.5f) / f - 0.5f, 0.0f, h - 1.0f);
+    const int y0 = (int)v, y1 = MIN(y0 + 1, h - 1);
+    const float fy = v - y0;
+    for(int x = 0; x < roi_out->width; x++)
+    {
+      const float u = CLAMP((x + ox + 0.5f) / f - 0.5f, 0.0f, w - 1.0f);
+      const int x0 = (int)u, x1 = MIN(x0 + 1, w - 1);
+      const float fx = u - x0;
+      const size_t k[4] = { (size_t)y0 * w + x0, (size_t)y0 * w + x1,
+                            (size_t)y1 * w + x0, (size_t)y1 * w + x1 };
+      const float t[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy),
+                           (1.0f - fx) * fy, fx * fy };
+      dt_aligned_pixel_t px = { 0.0f };
+      float solid = 0.0f;
+      for(int i = 0; i < 4; i++)
+      {
+        for_each_channel(c) px[c] += t[i] * l->color[4 * k[i] + c];
+        solid += t[i] * l->solid[k[i]];
+      }
+      // nothing of the layer around, or only what is in front of it
+      if(px[3] < 1e-5f || solid < 1e-4f) continue;
+      const float alpha = MIN(1.0f, px[3] / solid);
+      float *const o = out + 4 * ((size_t)y * roi_out->width + x);
+      for_three_channels(c) o[c] = o[c] * (1.0f - alpha) + px[c] / px[3] * alpha;
+    }
+  }
+}
+
+static gboolean _blur_by_mask(const dt_iop_blurs_params_t *p,
+                              const float *const restrict in,
+                              float *const restrict out,
+                              const dt_iop_roi_t *const roi_in,
+                              const dt_iop_roi_t *const roi_out,
+                              const int radius)
+{
+  const int width = roi_in->width, height = roi_in->height;
+  const int ox = roi_out->x - roi_in->x, oy = roi_out->y - roi_in->y;
+  const int layers = CLAMP(radius / 2 + 2, 3, MASK_LAYERS);
+  const gboolean gauss = p->type == DT_BLUR_GAUSSIAN;
+
+  dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
+  for(int k = layers - 1; k > 0; k--)
+  {
+    const float r = (float)radius * k / (layers - 1);
+    // as wide as the plain gaussian blur at the full radius
+    const float sigma = (radius - 1) / (2.0f * sqrtf(2.0f)) * k / (layers - 1);
+    const int shrink = gauss ? MAX(1, (int)(sigma / MASK_GAUSS_SIGMA))
+                             : MAX(1, (int)ceilf(r / MASK_LENS_RADIUS));
+    _layer_t l = { 0 };
+    gboolean ok = _alloc_layer(&l, width, height, shrink);
+    if(ok && _cut_layer(&l, in, width, height, k, layers))
+    {
+      ok = gauss ? _blur_layer_gauss(&l, sigma) : _blur_layer_shape(&l, p, r);
+      if(ok) _add_layer(&l, out, roi_out, ox, oy);
+    }
+    _free_layer(&l);
+    if(!ok) return FALSE;
+  }
+
+  // the sharp part
+  DT_OMP_FOR()
+  for(int y = 0; y < roi_out->height; y++)
+    for(int x = 0; x < roi_out->width; x++)
+    {
+      const float *const px = in + 4 * ((size_t)(y + oy) * width + x + ox);
+      float *const o = out + 4 * ((size_t)y * roi_out->width + x);
+      const float a = CLIP(1.0f - CLIP(px[3]) * (layers - 1));
+      for_three_channels(c) o[c] = o[c] * (1.0f - a) + px[c] * a;
+    }
+  return TRUE;
+}
+
 #if 0
 
 // This crashes on the FFT step - not sure why and no time to investigate opaque libs now
@@ -574,6 +891,13 @@ void process(dt_iop_module_t *self,
   float *const restrict out = DT_IS_ALIGNED(ovoid);
 
   const int radius = MAX(roundf(p->radius / scale), 2);
+
+  if(piece->input_mask && dt_develop_blend_mask_sets_strength(self, piece))
+  {
+    if(!_blur_by_mask(p, in, out, roi_in, roi_out, radius))
+      dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+    return;
+  }
 
   // ── Gaussian fast path: IIR separable filter, O(n) regardless of radius ──
   if(p->type == DT_BLUR_GAUSSIAN)

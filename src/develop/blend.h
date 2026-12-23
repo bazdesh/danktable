@@ -117,6 +117,9 @@ typedef enum dt_develop_mask_combine_mode_t
   // the mask limits what goes into the module, not where its result shows
   // (danktable only, far from the bits above so that new ones do not clash)
   DEVELOP_COMBINE_MASK_INPUT = 1 << 20,
+  // the mask sets how strong the module works at each pixel, for modules with
+  // IOP_FLAGS_MASK_STRENGTH. Goes before the one above
+  DEVELOP_COMBINE_MASK_STRENGTH = 1 << 21,
   DEVELOP_COMBINE_NORM_EXCL = (DEVELOP_COMBINE_NORM | DEVELOP_COMBINE_EXCL),
   DEVELOP_COMBINE_NORM_INCL = (DEVELOP_COMBINE_NORM | DEVELOP_COMBINE_INCL),
   DEVELOP_COMBINE_INV_EXCL = (DEVELOP_COMBINE_INV | DEVELOP_COMBINE_EXCL),
@@ -444,6 +447,7 @@ typedef struct dt_iop_gui_blend_data_t
   GtkWidget *blend_mode_parameter_slider;
   GtkWidget *opacity_slider;
   GtkWidget *mask_input_check;
+  GtkWidget *mask_strength_check;
   GtkWidget *blend_opacity_lowop_badge;
   GtkWidget *masks_feathering_guide_combo;
   GtkWidget *feathering_radius_slider;
@@ -779,6 +783,12 @@ void dt_develop_blend_process(dt_iop_module_t *self,
  *  result, which the mask no longer limits */
 gboolean dt_develop_blend_wants_input_mask(const dt_iop_module_t *self,
                                            const dt_dev_pixelpipe_iop_t *piece);
+
+/** should the mask of this piece set the strength of the module instead? Then the
+ *  module gets the whole picture with the mask in its alpha channel, and has to
+ *  do the masking itself. piece->input_mask is set while it does */
+gboolean dt_develop_blend_mask_sets_strength(const dt_iop_module_t *self,
+                                             const dt_dev_pixelpipe_iop_t *piece);
 
 /** does that mask read the pixels of the input? */
 gboolean dt_develop_blend_input_mask_reads_pixels(const dt_dev_pixelpipe_iop_t *piece);

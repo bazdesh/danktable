@@ -1832,7 +1832,8 @@ static gboolean _make_input_mask(dt_iop_module_t *module,
   return piece->input_mask != NULL;
 }
 
-// the part of the input the mask lets in. NULL if the mask is to work on the
+// the part of the input the mask lets in, or the whole input with the mask in
+// its alpha channel if the mask sets the strength. NULL if the mask is to work on the
 // output as always, for whatever reason
 static float *_mask_input(dt_iop_module_t *module,
                           dt_dev_pixelpipe_t *pipe,
@@ -1853,25 +1854,30 @@ static float *_mask_input(dt_iop_module_t *module,
     return NULL;
   }
   const float *const mask = piece->input_mask;
+  const gboolean strength = dt_develop_blend_mask_sets_strength(module, piece);
   const size_t npixels = (size_t)roi_in->width * roi_in->height;
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels; k++)
   {
-    for_three_channels(c) masked[4 * k + c] = input[4 * k + c] * mask[k];
-    masked[4 * k + 3] = input[4 * k + 3];
+    const float w = strength ? 1.0f : mask[k];
+    for_three_channels(c) masked[4 * k + c] = input[4 * k + c] * w;
+    masked[4 * k + 3] = strength ? mask[k] : input[4 * k + 3];
   }
   dt_print_pipe(DT_DEBUG_PIPE, "mask on input", pipe, module, DT_DEVICE_CPU, roi_in, roi_out);
   return masked;
 }
 
-// adds what the mask held back to the module's result
-static void _add_rest(const dt_dev_pixelpipe_iop_t *piece,
+// adds what the mask held back to the module's result, or puts the alpha
+// channel back
+static void _add_rest(const dt_iop_module_t *module,
+                      const dt_dev_pixelpipe_iop_t *piece,
                       const float *const input,
                       float *const output,
                       const dt_iop_roi_t *roi_in,
                       const dt_iop_roi_t *roi_out)
 {
   const float *const mask = piece->input_mask;
+  const gboolean strength = dt_develop_blend_mask_sets_strength(module, piece);
   const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
   DT_OMP_FOR()
   for(int y = 0; y < roi_out->height; y++)
@@ -1879,7 +1885,10 @@ static void _add_rest(const dt_dev_pixelpipe_iop_t *piece,
     {
       const size_t k = (size_t)(y + dy) * roi_in->width + x + dx;
       float *const out = output + 4 * ((size_t)y * roi_out->width + x);
-      for_three_channels(c) out[c] += input[4 * k + c] * (1.0f - mask[k]);
+      if(strength)
+        out[3] = input[4 * k + 3];
+      else
+        for_three_channels(c) out[c] += input[4 * k + c] * (1.0f - mask[k]);
     }
 }
 
@@ -2065,7 +2074,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
 
   if(masked)
   {
-    _add_rest(piece, tmp, *output, roi_in, roi_out);
+    _add_rest(module, piece, tmp, *output, roi_in, roi_out);
     dt_free_align(masked);
   }
 
@@ -3503,7 +3512,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
             err = module->process_tiling_cl(module, piece, masked ? masked : tmp,
                                             *output, &roi_in, roi_out, in_bpp);
             if(masked && err == CL_SUCCESS)
-              _add_rest(piece, tmp, *output, &roi_in, roi_out);
+              _add_rest(module, piece, tmp, *output, &roi_in, roi_out);
             dt_free_align(masked);
             if(want_bcache && (err == CL_SUCCESS))
             {

@@ -2049,17 +2049,37 @@ static void _blendop_blend_order_clicked(GtkGestureSingle *gesture,
   dt_control_queue_redraw_widget(GTK_WIDGET(button));
 }
 
+static void _set_mask_use(dt_iop_gui_blend_data_t *data,
+                          GtkToggleButton *button,
+                          const uint32_t flag,
+                          GtkWidget *other)
+{
+  dt_develop_blend_params_t *const bp = data->module->blend_params;
+  // a mask works on the input, on the strength or, as always, on the output
+  bp->mask_combine &= ~(DEVELOP_COMBINE_MASK_INPUT | DEVELOP_COMBINE_MASK_STRENGTH);
+  if(gtk_toggle_button_get_active(button))
+  {
+    bp->mask_combine |= flag;
+    DT_ENTER_GUI_UPDATE();
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(other), FALSE);
+    DT_LEAVE_GUI_UPDATE();
+  }
+  _blendop_mask_enable(data->module);
+  dt_dev_add_history_item(darktable.develop, data->module, TRUE);
+}
+
 static void _mask_input_toggled(GtkToggleButton *button,
                                 dt_iop_gui_blend_data_t *data)
 {
   DT_GUARD_GUI_UPDATE();
-  dt_develop_blend_params_t *const bp = data->module->blend_params;
-  if(gtk_toggle_button_get_active(button))
-    bp->mask_combine |= DEVELOP_COMBINE_MASK_INPUT;
-  else
-    bp->mask_combine &= ~DEVELOP_COMBINE_MASK_INPUT;
-  _blendop_mask_enable(data->module);
-  dt_dev_add_history_item(darktable.develop, data->module, TRUE);
+  _set_mask_use(data, button, DEVELOP_COMBINE_MASK_INPUT, data->mask_strength_check);
+}
+
+static void _mask_strength_toggled(GtkToggleButton *button,
+                                   dt_iop_gui_blend_data_t *data)
+{
+  DT_GUARD_GUI_UPDATE();
+  _set_mask_use(data, button, DEVELOP_COMBINE_MASK_STRENGTH, data->mask_input_check);
 }
 
 static void _blendop_masks_combine_callback(GtkWidget *combo,
@@ -19717,6 +19737,10 @@ void dt_iop_gui_update_blending(dt_iop_module_t *module)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(bd->mask_input_check),
                                bp->mask_combine & DEVELOP_COMBINE_MASK_INPUT);
   gtk_widget_set_visible(bd->mask_input_check, bd->csp != DEVELOP_BLEND_CS_RAW);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(bd->mask_strength_check),
+                               bp->mask_combine & DEVELOP_COMBINE_MASK_STRENGTH);
+  gtk_widget_set_visible(bd->mask_strength_check,
+                         module->flags() & IOP_FLAGS_MASK_STRENGTH);
   if(bd->blend_opacity_lowop_badge)
     _update_blend_opacity_badge(bd->blend_opacity_lowop_badge, bp->opacity / 100.0f);
   dt_bauhaus_combobox_set_from_value(bd->masks_feathering_guide_combo, bp->feathering_guide);
@@ -20234,6 +20258,19 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
     g_signal_connect(G_OBJECT(bd->mask_input_check), "toggled",
                      G_CALLBACK(_mask_input_toggled), bd);
 
+    bd->mask_strength_check =
+      gtk_check_button_new_with_label(_("blur follows the mask"));
+    gtk_widget_set_no_show_all(bd->mask_strength_check, TRUE);
+    gtk_widget_set_tooltip_text
+      (bd->mask_strength_check,
+       _("the mask sets the size of the blur: none where it is empty, the full"
+         " radius where it is full.\n"
+         "give a depth mask a long fade towards the far end, and things get softer"
+         " the farther away they are, like with a real lens.\n"
+         "what is blurred more counts as farther away. slower than a plain blur"));
+    g_signal_connect(G_OBJECT(bd->mask_strength_check), "toggled",
+                     G_CALLBACK(_mask_strength_toggled), bd);
+
     bd->masks_combine_combo = _combobox_new_from_list
       (module,
        N_("combine masks"),
@@ -20435,7 +20472,8 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
     GtkWidget *box = dt_gui_vbox();
     bd->blend_box = GTK_BOX(dt_gui_vbox(
       dt_gui_hbox(dt_gui_expand(bd->blend_modes_combo), bd->blend_modes_blend_order),
-      bd->blend_mode_parameter_slider, opacity_box, bd->mask_input_check));
+      bd->blend_mode_parameter_slider, opacity_box, bd->mask_input_check,
+      bd->mask_strength_check));
     dt_gui_add_class(GTK_WIDGET(bd->blend_box), "dt_masks_blend_box");
     _add_wrapped_box(box, bd->blend_box, NULL);
 
