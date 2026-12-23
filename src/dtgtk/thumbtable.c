@@ -438,10 +438,36 @@ static gboolean _compute_sizes(dt_thumbtable_t *table,
   return ret;
 }
 
+// the filmstrip scrollbar follows the image in the center: the value is
+// its row, the page is the number of thumbnails that fit in the view
+static void _filmstrip_update_adjustment(dt_thumbtable_t *table)
+{
+  GtkAdjustment *adj = table->filmstrip_adj;
+  if(!adj || table->thumb_size <= 0)
+    return;
+
+  const double count = MAX(1, dt_collection_get_collected_count());
+  const double page = table->view_width / (double)table->thumb_size;
+
+  // keep a fractional value while the slider is being dragged
+  const double current = gtk_adjustment_get_value(adj);
+  const double value = fabs(current - table->offset) < 0.5 ? current : table->offset;
+
+  const gboolean was_code_scrolling = table->code_scrolling;
+  table->code_scrolling = TRUE;
+  gtk_adjustment_configure(adj, value, 1.0, count + page, 1.0, MAX(1.0, page - 1.0), page);
+  table->code_scrolling = was_code_scrolling;
+}
+
 // update scrollbars positions and visibility
 // return their visibility state
 static gboolean _thumbtable_update_scrollbars(dt_thumbtable_t *table)
 {
+  if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
+  {
+    _filmstrip_update_adjustment(table);
+    return FALSE;
+  }
   if(table->mode != DT_THUMBTABLE_MODE_FILEMANAGER)
     return FALSE;
   if(!table->scrollbars)
@@ -2877,6 +2903,13 @@ dt_thumbtable_t *dt_thumbtable_new()
   table->sel_single_cb = 0;
   table->to_selid = NO_IMGID;
   return table;
+}
+
+void dt_thumbtable_set_filmstrip_adjustment(dt_thumbtable_t *table,
+                                            GtkAdjustment *adj)
+{
+  g_set_weak_pointer(&table->filmstrip_adj, adj);
+  _thumbtable_update_scrollbars(table);
 }
 
 void dt_thumbtable_scrollbar_changed(dt_thumbtable_t *table,

@@ -41,6 +41,13 @@
 
 DT_MODULE(1)
 
+typedef struct dt_lib_filmstrip_t
+{
+  GtkWidget *box;       // holds the thumbtable and the scrollbar under it
+  GtkWidget *scrollbar;
+  GtkAdjustment *adj;
+} dt_lib_filmstrip_t;
+
 const char *name(dt_lib_module_t *self)
 {
   return _("filmstrip");
@@ -74,16 +81,34 @@ static gboolean _lib_filmstrip_draw_callback(GtkWidget *widget,
                                              cairo_t *wcr,
                                              gpointer user_data)
 {
-  // we only ensure that the thumbtable is inside our container
-  if(!gtk_bin_get_child(GTK_BIN(widget)))
+  dt_lib_module_t *self = user_data;
+  dt_lib_filmstrip_t *d = self->data;
+
+  // we only ensure that the thumbtable is inside our box
+  dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
+  if(gtk_widget_get_parent(tt->widget) != d->box)
   {
-    dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
-    dt_thumbtable_set_parent(tt, widget, DT_THUMBTABLE_MODE_FILMSTRIP);
+    dt_thumbtable_set_parent(tt, d->box, DT_THUMBTABLE_MODE_FILMSTRIP);
+    // the thumbtable takes all the room the scrollbar leaves
+    gtk_box_set_child_packing(GTK_BOX(d->box), tt->widget, TRUE, TRUE, 0, GTK_PACK_START);
+    dt_thumbtable_set_filmstrip_adjustment(tt, d->adj);
     gtk_widget_show(widget);
+    gtk_widget_show(d->box);
+    gtk_widget_show(d->scrollbar);
     gtk_widget_show(tt->widget);
     gtk_widget_queue_draw(tt->widget);
   }
   return FALSE;
+}
+
+// the scrollbar was moved by the user: show the image at that position
+static void _scrollbar_value_changed(GtkAdjustment *adj,
+                                     gpointer user_data)
+{
+  dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
+  if(tt->code_scrolling)
+    return;
+  dt_thumbtable_set_offset(tt, lround(gtk_adjustment_get_value(adj)), TRUE);
 }
 
 static void _filmstrip_center(dt_action_t *action)
@@ -131,8 +156,22 @@ static void _filmstrip_pin_in_second_window(dt_action_t *action)
 
 void gui_init(dt_lib_module_t *self)
 {
-  /* creating container area */
+  dt_lib_filmstrip_t *d = calloc(1, sizeof(dt_lib_filmstrip_t));
+  self->data = d;
+
+  /* creating container area: the thumbtable, with a scrollbar under it */
   self->widget = gtk_event_box_new();
+  d->box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_container_add(GTK_CONTAINER(self->widget), d->box);
+
+  d->adj = gtk_adjustment_new(1.0, 1.0, 2.0, 1.0, 1.0, 1.0);
+  g_object_ref_sink(d->adj);
+  d->scrollbar = gtk_scrollbar_new(GTK_ORIENTATION_HORIZONTAL, d->adj);
+  gtk_widget_set_name(d->scrollbar, "filmstrip-scrollbar");
+  // packed at the end, so it stays under the thumbtable which is added later
+  gtk_box_pack_end(GTK_BOX(d->box), d->scrollbar, FALSE, FALSE, 0);
+  g_signal_connect(G_OBJECT(d->adj), "value-changed",
+                   G_CALLBACK(_scrollbar_value_changed), NULL);
 
   /* connect callbacks */
   g_signal_connect(G_OBJECT(self->widget), "draw",
@@ -161,6 +200,9 @@ void gui_cleanup(dt_lib_module_t *self)
   darktable.view_manager->proxy.filmstrip.module = NULL;
 
   /* cleanup */
+  // the thumbtable only holds a weak reference to the adjustment
+  dt_lib_filmstrip_t *d = self->data;
+  g_object_unref(d->adj);
   free(self->data);
   self->data = NULL;
 }

@@ -1273,6 +1273,18 @@ scrollbar
   margin: 0.07em;
 }
 
+/* scrollbar under the filmstrip thumbnails */
+#filmstrip-scrollbar
+{
+  min-height: 0.9em;
+}
+
+#filmstrip-scrollbar slider
+{
+  min-width: 4em;
+  min-height: 0.7em;
+}
+
 /* Scrollbars hover state */
 scrollbar slider:hover,
 scale contents trough slider:hover
