@@ -874,6 +874,27 @@ void dtgtk_cairo_paint_masks_raster(cairo_t *cr, const gint x, const gint y, con
   FINISH
 }
 
+void dtgtk_cairo_paint_masks_depth(cairo_t *cr, const gint x, const gint y, const gint w, const gint h, gint flags, void *data)
+{
+  PREAMBLE(1, 1, 0, 0)
+
+  // three hills, one behind the other, the nearest one solid
+  cairo_move_to(cr, 0.0, 0.42);
+  cairo_curve_to(cr, 0.25, 0.0, 0.55, 0.0, 1.0, 0.4);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 0.0, 0.62);
+  cairo_curve_to(cr, 0.4, 0.62, 0.6, 0.3, 1.0, 0.36);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 0.0, 0.7);
+  cairo_curve_to(cr, 0.35, 0.55, 0.65, 0.85, 1.0, 0.7);
+  cairo_line_to(cr, 1.0, 1.0);
+  cairo_line_to(cr, 0.0, 1.0);
+  cairo_close_path(cr);
+  cairo_fill(cr);
+
+  FINISH
+}
+
 void dtgtk_cairo_paint_masks_multi(cairo_t *cr, const gint x, const gint y, const gint w, const gint h, gint flags, void *data)
 {
   PREAMBLE(1, 1, 0, 0)

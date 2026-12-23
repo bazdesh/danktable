@@ -109,7 +109,7 @@ static size_t _point_size(const dt_masks_form_t *form)
   if(!form || !form->functions) return 0;
   // a group's "points" are dt_masks_point_group_t, which the pokes own; a
   // raster or parametric element has no geometry of its own at all
-  if(form->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_PARAMETRIC))
+  if(form->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_PARAMETRIC | DT_MASKS_DEPTH))
     return 0;
   return (size_t)form->functions->point_struct_size;
 }

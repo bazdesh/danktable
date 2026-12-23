@@ -2826,6 +2826,7 @@ void dt_cleanup()
 
 
   dt_masks_pixel_cache_cleanup();
+  dt_masks_depth_cleanup();
   dt_image_cache_cleanup();
   dt_mipmap_cache_cleanup();
 

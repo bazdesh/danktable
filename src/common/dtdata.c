@@ -825,7 +825,8 @@ void dt_dtdata_sweep(const dt_imgid_t imgid)
   // that could reference it was asked. DT_DTDATA_KIND_MASK is not forced on
   // for the masks_history query below, as src/iop/rasterfile.c references
   // mask entries too; a missing scanner leaks entries rather than losing them
-  uint32_t kinds = 0;
+  // depth maps are only ever referenced by the masks read below
+  uint32_t kinds = 1u << DT_DTDATA_KIND_DEPTH;
   for(const GList *l = _scanners; l; l = g_list_next(l))
     kinds |= ((_scanner_t *)l->data)->kinds;
 

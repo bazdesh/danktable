@@ -140,6 +140,7 @@ FILE(GLOB SOURCE_FILES
   "develop/masks/detail.c"
   "develop/masks/ellipse.c"
   "develop/masks/gradient.c"
+  "develop/masks/depth.c"
   "develop/masks/object.c"
   "develop/masks/pixel_mask.c"
   "develop/masks/group.c"
@@ -586,6 +587,7 @@ if(USE_AI)
   FILE(GLOB SOURCE_FILES_AI
     "common/ai_models.c"
     "common/ai/segmentation.c"
+    "common/ai/depth.c"
     "common/ai/restore.c"
     "common/ai/restore_rgb.c"
     "common/ai/restore_raw_bayer.c"

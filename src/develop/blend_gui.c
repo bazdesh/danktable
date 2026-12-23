@@ -755,7 +755,7 @@ static gboolean _form_is_shape(const dt_masks_form_t *f)
 {
   return f
          && !(f->type & (DT_MASKS_GROUP | DT_MASKS_CLONE | DT_MASKS_NON_CLONE
-                         | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))
+                         | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_DEPTH))
          && _form_kind(f);
 }
 
@@ -5606,6 +5606,7 @@ static void _refine_section_refresh(dt_iop_module_t *module)
 // defined with the other badge helpers (it needs the row lookups), but
 // called from _controls_row_apply below on every opacity change
 static void _refresh_lowop_badges(dt_iop_module_t *module);
+static inline dt_mask_id_t _widget_id(GtkWidget *w, const char *key);
 static void _update_blend_opacity_badge(GtkWidget *badge, const float opacity);
 static void
 _set_badge_active(GtkWidget *badge, gboolean active, const char *tooltip_when_active);
@@ -6412,7 +6413,7 @@ dt_masks_controls_target_t dt_masks_model_controls_target(const dt_iop_gui_blend
     if(!f) return t;
     if(f->type & DT_MASKS_PARAMETRIC)
       t.param = TRUE;
-    else if(!(f->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_OBJECT)))
+    else if(!(f->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_OBJECT | DT_MASKS_DEPTH)))
       t.shape = TRUE;
   }
   else if(dt_is_valid_maskid(bd->panel_selected_group_cid))
@@ -6429,6 +6430,125 @@ dt_masks_controls_target_t dt_masks_model_controls_target(const dt_iop_gui_blend
   t.opacity = TRUE;
   t.id = id;
   return t;
+}
+
+// the one point of depth mask `id`, NULL when it is none
+static dt_masks_point_depth_t *_depth_point(const dt_mask_id_t id)
+{
+  dt_masks_form_t *form =
+    dt_is_valid_maskid(id) ? dt_masks_get_from_id(darktable.develop, id) : NULL;
+  return form && (form->type & DT_MASKS_DEPTH) && form->points ? form->points->data : NULL;
+}
+
+static void _depth_slider_tooltip(GtkWidget *slider, const float range[4])
+{
+  gchar *tip = g_strdup_printf(_("the distances this mask takes, from the farthest (left)"
+                                 " to the nearest (right):\n"
+                                 "all of it between the inner two markers, fading out to the"
+                                 " outer two\n"
+                                 "%.1f / %.1f / %.1f / %.1f\n"
+                                 "double-click to reset"),
+                               range[0] * 100.0f, range[1] * 100.0f,
+                               range[2] * 100.0f, range[3] * 100.0f);
+  gtk_widget_set_tooltip_text(slider, tip);
+  g_free(tip);
+}
+
+static void _depth_range_changed(GtkDarktableGradientSlider *slider, dt_iop_module_t *module)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_masks_point_depth_t *p = _depth_point(_widget_id(GTK_WIDGET(slider), "formid"));
+  if(!p) return;
+  for(int k = 0; k < 4; k++)
+    p->range[k] = dtgtk_gradient_slider_multivalue_get_value(slider, k);
+  _depth_slider_tooltip(GTK_WIDGET(slider), p->range);
+  // the map on the canvas follows at once, the picture when it is ready
+  dt_control_queue_redraw_center();
+  _controls_commit(module);
+  _refresh_lowop_badges(module);
+}
+
+static void _depth_view_toggled(GtkToggleButton *button, dt_iop_module_t *module)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_masks_depth_view_set(gtk_toggle_button_get_active(button)
+                          ? _widget_id(GTK_WIDGET(button), "formid") : INVALID_MASKID);
+}
+
+#ifdef HAVE_AI
+// a new map: every depth mask of the image takes it, keeping its range
+static void _depth_map_updated(dt_iop_module_t *module, const dt_dtdata_ref_t *ref)
+{
+  dt_develop_t *dev = darktable.develop;
+  for(GList *l = dev->forms; l; l = g_list_next(l))
+  {
+    dt_masks_form_t *form = l->data;
+    if((form->type & DT_MASKS_DEPTH) && form->points)
+      ((dt_masks_point_depth_t *)form->points->data)->ref = *ref;
+  }
+  dt_dev_add_masks_history_item(dev, module, TRUE);
+  _refresh_lowop_badges(module);
+  dt_control_queue_redraw_center();
+}
+
+static void _depth_again_clicked(GtkButton *button, dt_iop_module_t *module)
+{
+  dt_masks_depth_request(module, _depth_map_updated);
+}
+#endif
+
+// the controls of depth mask `id`: its range on a slider from black (far) to
+// white (near), a button showing the map on the canvas and one making the map
+// again. NULL when `id` is no depth mask
+static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_t id)
+{
+  const dt_masks_point_depth_t *p = _depth_point(id);
+  if(!p) return NULL;
+
+  GtkWidget *slider = dtgtk_gradient_slider_multivalue_new(4);
+  GtkDarktableGradientSlider *gs = DTGTK_GRADIENT_SLIDER(slider);
+  dt_gui_add_class(slider, "dt_masks_range_slider");
+  dtgtk_gradient_slider_multivalue_clear_stops(gs);
+  dtgtk_gradient_slider_multivalue_set_stop(gs, 0.0f, (GdkRGBA){ 0.0, 0.0, 0.0, 1.0 });
+  dtgtk_gradient_slider_multivalue_set_stop(gs, 1.0f, (GdkRGBA){ 1.0, 1.0, 1.0, 1.0 });
+  dtgtk_gradient_slider_multivalue_set_increment(gs, 0.005);
+  DT_ENTER_GUI_UPDATE();
+  for(int k = 0; k < 4; k++)
+  {
+    dtgtk_gradient_slider_multivalue_set_marker(
+      gs, k == 0 || k == 3 ? GRADIENT_SLIDER_MARKER_LOWER_OPEN_BIG
+                           : GRADIENT_SLIDER_MARKER_UPPER_FILLED_BIG, k);
+    dtgtk_gradient_slider_multivalue_set_value(gs, p->range[k], k);
+    dtgtk_gradient_slider_multivalue_set_resetvalue(gs, k < 2 ? 0.0 : 1.0, k);
+  }
+  DT_LEAVE_GUI_UPDATE();
+  _depth_slider_tooltip(slider, p->range);
+  g_object_set_data(G_OBJECT(slider), "formid", GINT_TO_POINTER(id));
+  g_signal_connect(G_OBJECT(slider), "value-changed", G_CALLBACK(_depth_range_changed), module);
+
+  GtkWidget *view = gtk_toggle_button_new_with_label(_("show depth"));
+  gtk_widget_set_tooltip_text(view, _("show the depth map over the image, black (far) to"
+                                      " white (near), with the chosen distances in yellow"));
+  // following the selection from one depth mask to another
+  const dt_mask_id_t viewed = dt_masks_depth_view_get();
+  if(dt_is_valid_maskid(viewed)) dt_masks_depth_view_set(id);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(view), dt_is_valid_maskid(viewed));
+  g_object_set_data(G_OBJECT(view), "formid", GINT_TO_POINTER(id));
+  g_signal_connect(G_OBJECT(view), "toggled", G_CALLBACK(_depth_view_toggled), module);
+
+  GtkWidget *buttons = dt_gui_hbox(dt_gui_expand(view));
+#ifdef HAVE_AI
+  GtkWidget *again = gtk_button_new_with_label(_("work out again"));
+  gtk_widget_set_tooltip_text(again, _("run the model again on the image as it is now, for every"
+                                       " depth mask of it.\n"
+                                       "for a mask pasted from another image, after a big"
+                                       " change of the edit, or to try another model"));
+  g_signal_connect(G_OBJECT(again), "clicked", G_CALLBACK(_depth_again_clicked), module);
+  dt_gui_box_add(buttons, dt_gui_expand(again));
+#endif
+  GtkWidget *box = dt_gui_vbox(slider, buttons);
+  gtk_widget_show_all(box);
+  return box;
 }
 
 // the editor for a target (see dt_masks_model_controls_target): the opacity,
@@ -6449,6 +6569,7 @@ static GtkWidget *_build_controls_panel_editor(dt_iop_module_t *module,
     return group_op;
   }
   if(t->param) return NULL;
+  *extras = _build_depth_editor(module, t->id);
   return _build_controls_row_editor(module, t->id, !t->shape, t->shape ? extras : NULL);
 }
 
@@ -6552,7 +6673,9 @@ static void _controls_panel_sync(dt_iop_module_t *module, const gboolean force)
     return;
   }
   if(_controls_panel_popup_open(module, bd)) return;
-  bd->controls_panel_kind = t.param ? DT_MASKS_CONTROLS_PARAMETRIC : DT_MASKS_CONTROLS_SHAPE;
+  // a depth mask is a range of values too
+  bd->controls_panel_kind =
+    t.param || _depth_point(t.id) ? DT_MASKS_CONTROLS_PARAMETRIC : DT_MASKS_CONTROLS_SHAPE;
 
   GtkWidget *const contents[] = { bd->controls_panel_content, bd->controls_plain_content };
   for(size_t i = 0; i < G_N_ELEMENTS(contents); i++)
@@ -7833,6 +7956,16 @@ static gchar *_element_badge_tip(dt_iop_module_t *module,
   if(dt_masks_parametric_is_noop(f, (pt->state & DT_MASKS_STATE_INVERSE) != 0))
     return g_strdup(_("this channel's range still covers its whole span, so it does\n"
                       "not restrict the mask yet: narrow the range to have an effect"));
+  if((f->type & DT_MASKS_DEPTH) && f->points)
+  {
+    if(!dt_masks_depth_readable(darktable.develop->image_storage.id, f))
+      return g_strdup(_("the depth map of this mask is missing, so the mask is left out.\n"
+                        "select it and work out the depth again"));
+    const dt_masks_point_depth_t *p = f->points->data;
+    if(!(pt->state & DT_MASKS_STATE_INVERSE) && dt_masks_depth_is_full_range(p->range))
+      return g_strdup(_("this mask takes every distance, so it does not restrict\n"
+                        "anything yet: narrow the range to have an effect"));
+  }
   *noop = FALSE;
   if(opacity >= MASK_LOW_OPACITY_WARN) return NULL;
   return opacity <= 0.0f
@@ -8022,7 +8155,8 @@ static GList *_soloedit_formids(dt_iop_module_t *module)
   if(pt && dt_masks_point_is_marker(pt))
     return dt_masks_model_group_members(grp, bd->soloedit_formid);
   const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, bd->soloedit_formid);
-  if(form && (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))) return NULL;
+  if(form && (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_DEPTH)))
+    return NULL;
   return g_list_prepend(NULL, GINT_TO_POINTER(bd->soloedit_formid));
 }
 
@@ -9576,7 +9710,8 @@ gboolean dt_masks_model_rename_form(dt_masks_form_t *form, const char *txt)
 // selects something else in another module's pixels
 gboolean dt_masks_model_form_is_linked(const dt_masks_form_t *form)
 {
-  if(!form || (form->type & (DT_MASKS_RASTER | DT_MASKS_PARAMETRIC))) return FALSE;
+  if(!form || (form->type & (DT_MASKS_RASTER | DT_MASKS_PARAMETRIC | DT_MASKS_DEPTH)))
+    return FALSE;
   GList *users = dt_masks_model_form_users(form->formid);
   const gboolean linked = !g_list_shorter_than(users, 2);
   g_list_free(users);
@@ -11017,7 +11152,8 @@ static void _soloedit_hover_scope(dt_iop_module_t *module, const GList *hovered)
   {
     if(g_list_find(solo, l->data)) continue;
     const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, GPOINTER_TO_INT(l->data));
-    if(!form || (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))) continue;
+    if(!form || (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_DEPTH)))
+      continue;
     extra = g_list_append(extra, l->data);
   }
 
@@ -12081,7 +12217,8 @@ static guint _form_kind(const dt_masks_form_t *form)
 {
   return form->type
          & (DT_MASKS_CIRCLE | DT_MASKS_PATH | DT_MASKS_GRADIENT | DT_MASKS_ELLIPSE
-            | DT_MASKS_BRUSH | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_OBJECT);
+            | DT_MASKS_BRUSH | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_OBJECT
+            | DT_MASKS_DEPTH);
 }
 
 /* detach every listed member from the module's mask group, and nothing else.
@@ -13985,6 +14122,7 @@ static const char *_kind_name(const guint kind, const gboolean plural)
   case DT_MASKS_PARAMETRIC: return plural ? _("parametric masks") : _("parametric mask");
   case DT_MASKS_RASTER: return plural ? _("raster masks") : _("raster mask");
   case DT_MASKS_OBJECT: return plural ? _("AI objects") : _("AI object");
+  case DT_MASKS_DEPTH: return plural ? _("depth masks") : _("depth mask");
   default: return plural ? _("shapes") : _("shape");
   }
 }
@@ -14003,6 +14141,7 @@ static DTGTKCairoPaintIconFunc _kind_icon_paint(const guint kind)
   case DT_MASKS_PARAMETRIC: return dtgtk_cairo_paint_masks_parametric;
   case DT_MASKS_RASTER: return dtgtk_cairo_paint_masks_raster;
   case DT_MASKS_OBJECT: return dtgtk_cairo_paint_masks_object;
+  case DT_MASKS_DEPTH: return dtgtk_cairo_paint_masks_depth;
   default: return NULL;
   }
 }
@@ -18294,6 +18433,50 @@ static void _add_raster_mask(dt_iop_module_t *self,
   if(reprocess) dt_dev_reprocess_all(self->dev);
 }
 
+#ifdef HAVE_AI
+// add a depth mask with the map `ref`, taking every distance, and show the
+// map: the range is set by looking at it
+static void _add_depth_mask(dt_iop_module_t *self, const dt_dtdata_ref_t *ref)
+{
+  const dt_iop_gui_blend_data_t *bd = self->blend_data;
+  // the mask can have been locked while the map was made
+  if(!bd || !bd->masks_support || dt_iop_gui_blend_unusable(self)
+     || dt_develop_blend_mask_locked(self->blend_params))
+    return;
+  if(!(self->blend_params->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI)))
+    _blendop_mask_enable(self);
+
+  dt_masks_form_t *form = dt_masks_create(DT_MASKS_DEPTH);
+  dt_masks_point_depth_t *p = calloc(1, sizeof(dt_masks_point_depth_t));
+  p->ref = *ref;
+  p->range[2] = p->range[3] = 1.0f;
+  form->points = g_list_append(form->points, p);
+  dt_masks_gui_form_save_creation(darktable.develop, self, form, NULL);
+  dt_masks_depth_view_set(form->formid);
+  dt_masks_gui_build_list(self);
+  dt_control_queue_redraw_center();
+}
+
+// the model runs once per image: a second depth mask, in any module, takes
+// the map the first one has
+static void _depth_add_pressed(GtkGestureSingle *gesture,
+                               gint n_press,
+                               gdouble x,
+                               gdouble y,
+                               dt_iop_module_t *self)
+{
+  const dt_iop_gui_blend_data_t *bd = self->blend_data;
+  if(!bd->masks_support || dt_iop_gui_blend_unusable(self)) return;
+  if(_swallow_unregistered_modifier(gesture, 0)) return;
+  dt_dtdata_ref_t ref;
+  const gboolean known = dt_masks_depth_find_map(darktable.develop, &ref);
+  if(!known && !dt_masks_depth_request(self, _add_depth_mask)) return;
+  dt_iop_request_focus(self);
+  if(dt_dev_gui_module() == self) dt_iop_gui_blend_masks_panel_show();
+  if(known) _add_depth_mask(self, &ref);
+}
+#endif
+
 // ---- shortcut actions on "whatever is currently selected in the panel" -----
 // They act on the focused module's panel selection, so they have no widget of
 // their own to bind to, and each calls the helper its click handler calls
@@ -19134,6 +19317,15 @@ void dt_iop_gui_init_masks(GtkWidget *blendw, dt_iop_module_t *module)
       dt_gui_box_add(shapes_box, bd->masks_shapes[n]);
       _stash_base_tooltip(bd->masks_shapes[n]);
     }
+#ifdef HAVE_AI
+    GtkWidget *add_depth = dt_iop_togglebutton_new(
+      module, "blend`shapes", N_("add depth mask"), NULL, G_CALLBACK(_depth_add_pressed),
+      FALSE, 0, 0, dtgtk_cairo_paint_masks_depth, NULL);
+    gtk_widget_set_tooltip_text(add_depth, _("add depth mask: a range of distances, worked out"
+                                             " by an AI model"));
+    gtk_widget_show(add_depth);
+    dt_gui_box_add(shapes_box, add_depth);
+#endif
 
     bd->panel_selected_formid = INVALID_MASKID;
     bd->panel_selected_group_cid = INVALID_MASKID;

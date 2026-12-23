@@ -49,12 +49,15 @@ typedef enum dt_masks_type_t
   DT_MASKS_OBJECT = 1 << 8,
   DT_MASKS_PARAMETRIC = 1 << 9, // a parametric (blendif) mask as an element of a group
   DT_MASKS_RASTER = 1 << 10,    // another module's raster mask as an element of a group
+  // a range of distances. well away from the bits above: this fork's own
+  // type must not take the next one darktable gives out
+  DT_MASKS_DEPTH = 1 << 20,
 } dt_masks_type_t;
 
 // the pixel forms, whose first point starts with a dt_dtdata_ref_t to their
 // pixels in the .dtdata sidecar (masks/pixel_mask.c). a new one goes here
 // too, or the sidecar sweep would delete what it references
-#define DT_MASKS_PIXEL_FORMS (DT_MASKS_OBJECT)
+#define DT_MASKS_PIXEL_FORMS (DT_MASKS_OBJECT | DT_MASKS_DEPTH)
 
 /**masts states */
 typedef enum dt_masks_state_t
@@ -697,6 +700,39 @@ struct dt_iop_module_t *dt_masks_raster_source(const dt_masks_form_t *form);
 gboolean dt_masks_raster_is_unresolved(const dt_iop_module_t *module,
                                        const dt_dev_pixelpipe_iop_t *piece,
                                        const dt_masks_form_t *form);
+/** structure used to store the one point of a depth mask. the reference comes
+    first, as in every form with pixels in the sidecar */
+typedef struct dt_masks_point_depth_t
+{
+  dt_dtdata_ref_t ref; // the depth map, shared by the depth masks of an image
+  // the distances taken, 0 the farthest and 1 the nearest: all of it between
+  // the inner two, fading out to the outer two
+  float range[4];
+} dt_masks_point_depth_t;
+
+extern const dt_masks_functions_t dt_masks_functions_depth;
+/** does the range take every distance, so that the mask restricts nothing */
+gboolean dt_masks_depth_is_full_range(const float range[4]);
+/** can the depth map of a depth mask be read */
+gboolean dt_masks_depth_readable(const dt_imgid_t imgid, const dt_masks_form_t *form);
+/** the map another depth mask of the image in the darkroom uses */
+gboolean dt_masks_depth_find_map(const dt_develop_t *dev, dt_dtdata_ref_t *ref);
+/** the depth mask whose map is shown on the canvas, INVALID_MASKID for none.
+    it shows while that mask is the one selected in the panel */
+void dt_masks_depth_view_set(const dt_mask_id_t formid);
+dt_mask_id_t dt_masks_depth_view_get(void);
+void dt_masks_depth_view_expose(const dt_iop_module_t *module, cairo_t *cr);
+void dt_masks_depth_cleanup(void);
+#ifdef HAVE_AI
+/** is a depth model installed and AI switched on */
+gboolean dt_masks_depth_available(void);
+/** work out the depth of the image in the darkroom, in the background, then
+    hand the map to ready() on the gui thread. FALSE, with a message, when it
+    cannot be started */
+typedef void (*dt_masks_depth_ready_t)(dt_iop_module_t *module, const dt_dtdata_ref_t *ref);
+gboolean dt_masks_depth_request(dt_iop_module_t *module, dt_masks_depth_ready_t ready);
+#endif
+
 extern const dt_masks_functions_t dt_masks_functions_object;
 #ifdef HAVE_AI
 /** check if AI object mask model is downloaded and AI is enabled */

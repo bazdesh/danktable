@@ -80,7 +80,8 @@ typedef struct _blob_form_t
 // the form kinds; a stored type holds exactly one of them
 static const uint32_t _kinds = DT_MASKS_CIRCLE | DT_MASKS_PATH | DT_MASKS_GROUP
                                | DT_MASKS_GRADIENT | DT_MASKS_ELLIPSE | DT_MASKS_BRUSH
-                               | DT_MASKS_OBJECT | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER;
+                               | DT_MASKS_OBJECT | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER
+                               | DT_MASKS_DEPTH;
 
 static void _collect_tree(GList *forms,
                           const dt_mask_id_t id,

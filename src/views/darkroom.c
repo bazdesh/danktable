@@ -1148,6 +1148,17 @@ void expose(dt_view_t *self,
   const gboolean display_masks =
     dmod && dmod->enabled && dt_dev_modulegroups_test_activated(darktable.develop);
 
+  // the depth map of the depth mask being set up
+  if(display_masks)
+  {
+    // shifted onto the image as the masks below are
+    cairo_save(cri);
+    cairo_translate(cri, CLAMP((zoom_x - zoom_x_vp) * wd, -1.5f, 1.5f),
+                    CLAMP((zoom_y - zoom_y_vp) * ht, -1.5f, 1.5f));
+    dt_masks_depth_view_expose(dmod, cri);
+    cairo_restore(cri);
+  }
+
   // the import menu's preview shows even while this module's mask is hidden
   if((dev->form_visible && display_masks)
      || (dmod && dev->form_gui && dev->form_gui->import_preview))
