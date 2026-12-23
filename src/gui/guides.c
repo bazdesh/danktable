@@ -37,6 +37,7 @@ static const char *_guide_names[]
       N_("diagonal method"),
       N_("harmonious triangles"),
       N_("golden sections"),
+      N_("golden sections with center"),
       N_("golden spiral"),
       N_("golden spiral sections"),
       N_("golden mean (all guides)"),
@@ -47,7 +48,8 @@ typedef enum dt_golden_type_t
   GOLDEN_SECTION = 0,
   GOLDEN_SPIRAL,
   GOLDEN_SPIRAL_SECTION,
-  GOLDEN_ALL
+  GOLDEN_ALL,
+  GOLDEN_SECTION_CENTER
 } dt_golden_type_t;
 
 typedef struct dt_QRect_t
@@ -612,9 +614,16 @@ static void _guides_draw_golden_mean(cairo_t *cr,
 
   dt_guides_draw_golden_mean
     (cr, &R1, &R2, &R3, &R4, &R5, &R6, &R7,
-     (extra == GOLDEN_SECTION || extra == GOLDEN_ALL), FALSE,
+     (extra == GOLDEN_SECTION || extra == GOLDEN_SECTION_CENTER
+      || extra == GOLDEN_ALL), FALSE,
      (extra == GOLDEN_SPIRAL_SECTION || extra == GOLDEN_ALL),
      (extra == GOLDEN_SPIRAL || extra == GOLDEN_ALL));
+
+  if(extra == GOLDEN_SECTION_CENTER)
+  {
+    dt_draw_line(cr, -w_2, 0.0f, w_2, 0.0f);
+    dt_draw_line(cr, 0.0f, -h_2, 0.0f, h_2);
+  }
 }
 
 static void _guides_add_guide(GList **list,
@@ -681,6 +690,9 @@ GList *dt_guides_init()
   _guides_add_guide(&guides, *names++,
                     _guides_draw_golden_mean, NULL,
                     GINT_TO_POINTER(GOLDEN_SECTION), NULL, TRUE);
+  _guides_add_guide(&guides, *names++,
+                    _guides_draw_golden_mean, NULL,
+                    GINT_TO_POINTER(GOLDEN_SECTION_CENTER), NULL, TRUE);
   _guides_add_guide(&guides, *names++,
                     _guides_draw_golden_mean, NULL,
                     GINT_TO_POINTER(GOLDEN_SPIRAL), NULL, TRUE);
