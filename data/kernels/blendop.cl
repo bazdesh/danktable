@@ -1424,6 +1424,43 @@ blendop_rgb_jzczhz(__read_only image2d_t in_a, __read_only image2d_t in_b, __rea
 }
 
 
+// what a mask lets into a module...
+__kernel void
+blendop_mask_input(__read_only image2d_t in,
+                   __read_only image2d_t mask,
+                   __write_only image2d_t out,
+                   const int width,
+                   const int height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+
+  float4 pixel = Areadpixel(in, x, y);
+  pixel.xyz *= Areadsingle(mask, x, y);
+  write_imagef(out, (int2)(x, y), pixel);
+}
+
+// ... and what it held back, added to the module's result
+__kernel void
+blendop_add_rest(__read_only image2d_t result,
+                 __read_only image2d_t in,
+                 __read_only image2d_t mask,
+                 __write_only image2d_t out,
+                 const int width,
+                 const int height,
+                 const int2 offs)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+
+  float4 pixel = Areadpixel(result, x, y);
+  pixel.xyz += readpixel(in, x + offs.x, y + offs.y).xyz
+               * (1.0f - readsingle(mask, x + offs.x, y + offs.y));
+  write_imagef(out, (int2)(x, y), pixel);
+}
+
 __kernel void
 blendop_mask_tone_curve(__read_only image2d_t mask_in,
                         __write_only image2d_t mask_out,

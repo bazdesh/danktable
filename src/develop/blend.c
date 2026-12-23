@@ -1003,14 +1003,40 @@ static gboolean _render_drawn_mask_cached(dt_iop_module_t *self,
 }
 
 /* we test in pixelpipe processing if this required */
-void dt_develop_blend_process(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              const void *const ivoid,
-                              void *const ovoid,
-                              const dt_iop_roi_t *const roi_in,
-                              const dt_iop_roi_t *const roi_out)
+// the mask of the module's input, cut to its output and with the opacity, as
+// what the module's mask looks like to others
+static void _copy_input_mask(const dt_dev_pixelpipe_iop_t *const piece,
+                             const float opacity,
+                             const dt_iop_roi_t *const roi_in,
+                             const dt_iop_roi_t *const roi_out,
+                             float *const restrict mask)
 {
-  dt_develop_blend_params_t *const d = piece->blendop_data;
+  const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+  DT_OMP_FOR()
+  for(int y = 0; y < roi_out->height; y++)
+    for(int x = 0; x < roi_out->width; x++)
+      mask[(size_t)y * roi_out->width + x] =
+        opacity * piece->input_mask[(size_t)(y + dy) * roi_in->width + x + dx];
+}
+
+// with mask_only set, the mask is written there, before opacity, and nothing
+// is blended
+static void _blend_process(dt_iop_module_t *self,
+                           dt_dev_pixelpipe_iop_t *piece,
+                           const void *const ivoid,
+                           void *const ovoid,
+                           const dt_iop_roi_t *const roi_in,
+                           const dt_iop_roi_t *const roi_out,
+                           float *const mask_only)
+{
+  dt_develop_blend_params_t full_opacity;
+  const dt_develop_blend_params_t *d = piece->blendop_data;
+  if(mask_only)
+  {
+    full_opacity = *d;
+    full_opacity.opacity = 100.0f;
+    d = &full_opacity;
+  }
   const dt_develop_mask_mode_t mask_mode = d->mask_mode;
 
   const gboolean raster = mask_mode & DEVELOP_MASK_RASTER;
@@ -1072,7 +1098,12 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   const gboolean suppress_mask = self->suppress_mask
                                  && valid_request
                                  && (mask_mode & ~DEVELOP_MASK_ENABLED);
-  const gboolean uniform = mask_mode == DEVELOP_MASK_ENABLED || suppress_mask;
+  // the mask has done its work on the input already. While it is shown it is
+  // rendered as always, for the display
+  const gboolean input_masked = !mask_only && piece->input_mask
+                                && request_mask_display == DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  const gboolean uniform =
+    mask_mode == DEVELOP_MASK_ENABLED || suppress_mask || input_masked;
 
   // obtaining the list of mask operations to perform. Previewing the whole
   // mask's refinement as off skips them and the details threshold
@@ -1110,7 +1141,7 @@ void dt_develop_blend_process(dt_iop_module_t *self,
     // the details threshold carves the image's detail out of the flat mask,
     // as in the raster and drawn branches below; not for suppress_mask, which
     // shows the unrefined result
-    if(!suppress_mask)
+    if(!suppress_mask && !input_masked)
       _refine_with_detail_mask(self, piece, mask, roi_in, roi_out,
                                global_refine_bypass ? 0.0f : d->details);
   }
@@ -1340,6 +1371,13 @@ void dt_develop_blend_process(dt_iop_module_t *self,
     }
   }
 
+  if(mask_only)
+  {
+    dt_iop_image_copy(mask_only, mask, obuffsize);
+    dt_free_align(_mask);
+    return;
+  }
+
   // now apply blending with per-pixel opacity value as defined in mask
   // select the blend operator
   switch(blend_csp)
@@ -1394,10 +1432,66 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   }
 
   // check if we should store the mask for export or use in subsequent modules
+  if(input_masked) _copy_input_mask(piece, opacity, roi_in, roi_out, mask);
   if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
     dt_iop_piece_set_raster(piece, _mask, roi_in, roi_out);
   else
     dt_iop_piece_clear_raster(piece, _mask);
+}
+
+void dt_develop_blend_process(dt_iop_module_t *self,
+                              dt_dev_pixelpipe_iop_t *piece,
+                              const void *const ivoid,
+                              void *const ovoid,
+                              const dt_iop_roi_t *const roi_in,
+                              const dt_iop_roi_t *const roi_out)
+{
+  _blend_process(self, piece, ivoid, ovoid, roi_in, roi_out, NULL);
+}
+
+gboolean dt_develop_blend_wants_input_mask(const dt_iop_module_t *self,
+                                           const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  if(!d
+     || !(self->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
+     || !(d->mask_combine & DEVELOP_COMBINE_MASK_INPUT)
+     || !(d->mask_mode & DEVELOP_MASK_ENABLED)
+     || !(d->mask_mode & DEVELOP_MASK_FLEXI)
+     || (d->mask_mode & DEVELOP_MASK_RASTER)
+     || d->blend_cst == DEVELOP_BLEND_CS_RAW
+     || piece->colors != 4)
+    return FALSE;
+  // the mask is switched off for a look at the image
+  return !(self->suppress_mask && dt_iop_has_focus(self)
+           && piece->pipe == self->dev->full.pipe);
+}
+
+gboolean dt_develop_blend_input_mask_reads_pixels(const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  if(d->feathering_radius > 0.1f || (d->mask_mode & DEVELOP_MASK_CONDITIONAL)) return TRUE;
+  const dt_masks_form_t *form =
+    dt_masks_get_from_id_ext(piece->pipe->forms, dt_develop_blend_mask_group_id(piece->module, d));
+  return form && _group_reads_pixels(form, piece);
+}
+
+float *dt_develop_blend_input_mask(dt_iop_module_t *self,
+                                   dt_dev_pixelpipe_iop_t *piece,
+                                   const float *input,
+                                   const dt_iop_roi_t *roi_in)
+{
+  float *mask = dt_alloc_align_float((size_t)roi_in->width * roi_in->height);
+  if(!mask) return NULL;
+  dt_iop_image_fill(mask, 1.0f, roi_in->width, roi_in->height, 1);
+  // raster masks and the details threshold are cut to the piece's output, and
+  // here the whole input is needed. There is no output to look at yet: what
+  // would read it reads the input
+  const dt_iop_roi_t roi_out = piece->processed_roi_out;
+  piece->processed_roi_out = *roi_in;
+  _blend_process(self, piece, input, (void *)input, roi_in, roi_in, mask);
+  piece->processed_roi_out = roi_out;
+  return mask;
 }
 
 #ifdef HAVE_OPENCL
@@ -1648,7 +1742,12 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
                                  && valid_request
                                  && (mask_mode & ~DEVELOP_MASK_ENABLED);
 
-  const gboolean uniform = mask_mode == DEVELOP_MASK_ENABLED || suppress_mask;
+  // the mask has done its work on the input already. While it is shown it is
+  // rendered as always, for the display
+  const gboolean input_masked = piece->input_mask
+                                && request_mask_display == DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  const gboolean uniform =
+    mask_mode == DEVELOP_MASK_ENABLED || suppress_mask || input_masked;
 
   // obtaining the list of mask operations to perform. Previewing the whole
   // mask's refinement as off skips them and the details threshold
@@ -1763,7 +1862,7 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
     // suppress_mask. It has no GPU kernel, so the mask is built on the host
     // and uploaded, as in the raster branch below. Without it the fill kernel
     // does the job on the GPU
-    if(!suppress_mask && !global_refine_bypass && d->details != 0.0f)
+    if(!suppress_mask && !input_masked && !global_refine_bypass && d->details != 0.0f)
     {
       dt_iop_image_fill(mask, opacity, owidth, oheight, 1);
       _refine_with_detail_mask_cl(self, piece, mask, roi_in, roi_out, d->details, devid);
@@ -2160,7 +2259,10 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
     //
     // This must be done unconditionally to avoid presenting downstream a different
     // mask than the CPU one in the presence of refinements.
-    err = dt_opencl_copy_image_to_host(devid, mask, dev_mask, owidth, oheight, sizeof(float));
+    if(input_masked)
+      _copy_input_mask(piece, opacity, roi_in, roi_out, mask);
+    else
+      err = dt_opencl_copy_image_to_host(devid, mask, dev_mask, owidth, oheight, sizeof(float));
     if(err != CL_SUCCESS)
     {
       dt_iop_piece_clear_raster(piece, _mask);
@@ -2236,6 +2338,10 @@ dt_blendop_cl_global_t *dt_develop_blend_init_cl_global(void)
     dt_opencl_create_kernel(program, "calc_scharr_mask");
   b->kernel_calc_blend =
     dt_opencl_create_kernel(program, "calc_detail_blend");
+  b->kernel_mask_input =
+    dt_opencl_create_kernel(program, "blendop_mask_input");
+  b->kernel_add_rest =
+    dt_opencl_create_kernel(program, "blendop_add_rest");
 
   return b;
 #else
@@ -2263,6 +2369,8 @@ void dt_develop_blend_free_cl_global(dt_blendop_cl_global_t *b)
   dt_opencl_free_kernel(b->kernel_calc_Y0_mask);
   dt_opencl_free_kernel(b->kernel_calc_scharr_mask);
   dt_opencl_free_kernel(b->kernel_calc_blend);
+  dt_opencl_free_kernel(b->kernel_mask_input);
+  dt_opencl_free_kernel(b->kernel_add_rest);
   free(b);
 #endif
 }

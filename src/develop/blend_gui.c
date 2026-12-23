@@ -2049,6 +2049,19 @@ static void _blendop_blend_order_clicked(GtkGestureSingle *gesture,
   dt_control_queue_redraw_widget(GTK_WIDGET(button));
 }
 
+static void _mask_input_toggled(GtkToggleButton *button,
+                                dt_iop_gui_blend_data_t *data)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_develop_blend_params_t *const bp = data->module->blend_params;
+  if(gtk_toggle_button_get_active(button))
+    bp->mask_combine |= DEVELOP_COMBINE_MASK_INPUT;
+  else
+    bp->mask_combine &= ~DEVELOP_COMBINE_MASK_INPUT;
+  _blendop_mask_enable(data->module);
+  dt_dev_add_history_item(darktable.develop, data->module, TRUE);
+}
+
 static void _blendop_masks_combine_callback(GtkWidget *combo,
                                             dt_iop_gui_blend_data_t *data)
 {
@@ -19701,6 +19714,9 @@ void dt_iop_gui_update_blending(dt_iop_module_t *module)
   dt_bauhaus_combobox_set_from_value(bd->masks_combine_combo,
     bp->mask_combine & (DEVELOP_COMBINE_INV | DEVELOP_COMBINE_INCL));
   dt_bauhaus_slider_set(bd->opacity_slider, bp->opacity);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(bd->mask_input_check),
+                               bp->mask_combine & DEVELOP_COMBINE_MASK_INPUT);
+  gtk_widget_set_visible(bd->mask_input_check, bd->csp != DEVELOP_BLEND_CS_RAW);
   if(bd->blend_opacity_lowop_badge)
     _update_blend_opacity_badge(bd->blend_opacity_lowop_badge, bp->opacity / 100.0f);
   dt_bauhaus_combobox_set_from_value(bd->masks_feathering_guide_combo, bp->feathering_guide);
@@ -20206,6 +20222,18 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
     g_signal_connect(G_OBJECT(opacity_box), "get-child-position",
                      G_CALLBACK(_blend_opacity_badge_position), bd->opacity_slider);
 
+    bd->mask_input_check = gtk_check_button_new_with_label(_("mask the input"));
+    gtk_widget_set_tooltip_text
+      (bd->mask_input_check,
+       _("only what is inside the mask goes into the module, and its result is not"
+         " masked: light from a masked background can spread over what is in front"
+         " of it.\n"
+         "made for modules that spread light, like glow and blurs. a strong blur"
+         " leaves a dark edge, lower its opacity.\n"
+         "a mask that looks at the output of the module looks at its input instead"));
+    g_signal_connect(G_OBJECT(bd->mask_input_check), "toggled",
+                     G_CALLBACK(_mask_input_toggled), bd);
+
     bd->masks_combine_combo = _combobox_new_from_list
       (module,
        N_("combine masks"),
@@ -20407,7 +20435,7 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
     GtkWidget *box = dt_gui_vbox();
     bd->blend_box = GTK_BOX(dt_gui_vbox(
       dt_gui_hbox(dt_gui_expand(bd->blend_modes_combo), bd->blend_modes_blend_order),
-      bd->blend_mode_parameter_slider, opacity_box));
+      bd->blend_mode_parameter_slider, opacity_box, bd->mask_input_check));
     dt_gui_add_class(GTK_WIDGET(bd->blend_box), "dt_masks_blend_box");
     _add_wrapped_box(box, bd->blend_box, NULL);
 

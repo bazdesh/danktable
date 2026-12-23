@@ -121,6 +121,10 @@ typedef struct dt_dev_pixelpipe_iop_t
   // group's parametric members or feathering read the module's pixels
   dt_dev_distorted_mask_cache_t drawn_mask_cache;
 
+  // set while the mask limits the module's input: that mask, over
+  // processed_roi_in and before opacity. The blend then only applies the opacity
+  float *input_mask;
+
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise

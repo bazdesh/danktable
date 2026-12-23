@@ -114,6 +114,9 @@ typedef enum dt_develop_mask_combine_mode_t
   DEVELOP_COMBINE_EXCL = 0x00,
   DEVELOP_COMBINE_INCL = 0x02,
   DEVELOP_COMBINE_MASKS_POS = 0x04,
+  // the mask limits what goes into the module, not where its result shows
+  // (danktable only, far from the bits above so that new ones do not clash)
+  DEVELOP_COMBINE_MASK_INPUT = 1 << 20,
   DEVELOP_COMBINE_NORM_EXCL = (DEVELOP_COMBINE_NORM | DEVELOP_COMBINE_EXCL),
   DEVELOP_COMBINE_NORM_INCL = (DEVELOP_COMBINE_NORM | DEVELOP_COMBINE_INCL),
   DEVELOP_COMBINE_INV_EXCL = (DEVELOP_COMBINE_INV | DEVELOP_COMBINE_EXCL),
@@ -303,6 +306,8 @@ typedef struct dt_blendop_cl_global_t
   int kernel_calc_Y0_mask;
   int kernel_calc_scharr_mask;
   int kernel_calc_blend;
+  int kernel_mask_input;
+  int kernel_add_rest;
 } dt_blendop_cl_global_t;
 
 
@@ -438,6 +443,7 @@ typedef struct dt_iop_gui_blend_data_t
   GtkWidget *blend_modes_blend_order;
   GtkWidget *blend_mode_parameter_slider;
   GtkWidget *opacity_slider;
+  GtkWidget *mask_input_check;
   GtkWidget *blend_opacity_lowop_badge;
   GtkWidget *masks_feathering_guide_combo;
   GtkWidget *feathering_radius_slider;
@@ -767,6 +773,23 @@ void dt_develop_blend_process(dt_iop_module_t *self,
                               void *const o,
                               const dt_iop_roi_t *const roi_in,
                               const dt_iop_roi_t *const roi_out);
+
+/** should the mask of this piece limit the module's input? Then only the masked
+ *  part of the picture goes through the module, and the rest is added to the
+ *  result, which the mask no longer limits */
+gboolean dt_develop_blend_wants_input_mask(const dt_iop_module_t *self,
+                                           const dt_dev_pixelpipe_iop_t *piece);
+
+/** does that mask read the pixels of the input? */
+gboolean dt_develop_blend_input_mask_reads_pixels(const dt_dev_pixelpipe_iop_t *piece);
+
+/** the mask over roi_in, before opacity. `input` is in the blending color space
+ *  and may be NULL if the mask does not read it. NULL on failure, free with
+ *  dt_free_align() */
+float *dt_develop_blend_input_mask(dt_iop_module_t *self,
+                                   dt_dev_pixelpipe_iop_t *piece,
+                                   const float *input,
+                                   const dt_iop_roi_t *roi_in);
 
 /** get blend version */
 int dt_develop_blend_version(void);

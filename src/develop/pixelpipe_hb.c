@@ -491,6 +491,8 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
     piece->histogram = NULL;
     g_hash_table_destroy(piece->raster_masks);
     piece->raster_masks = NULL;
+    dt_free_align(piece->input_mask);
+    piece->input_mask = NULL;
     _clear_piece_mask_caches(piece);
     dt_masks_refine_bypass_cleanup(&piece->refine_bypass);
     free(piece);
@@ -1569,6 +1571,8 @@ static inline gboolean _piece_fast_blend(const dt_dev_pixelpipe_iop_t *piece)
          // inside process(), so the cached output depends on shape geometry that
          // the fast-blend hash ignores. Skip the fast path for them.
          && !(module->flags() & IOP_FLAGS_NO_MASKS)
+         // and with a masked input the output depends on the mask as well
+         && !dt_develop_blend_wants_input_mask(module, piece)
          && _transform_for_blend(module, piece);
 }
 
@@ -1768,6 +1772,117 @@ static float *_blend_transform_buffer(const dt_dev_pixelpipe_t *pipe,
   return copy;
 }
 
+// ---- a mask on the module's input ----
+//
+// the picture is split by the mask: only the masked part goes through the
+// module, and the rest is added to what comes out. Light that the module
+// spreads can so reach the parts which the mask leaves out. For a module that
+// spreads nothing it is the same as a mask on the output
+
+static void _free_input_mask(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_free_align(piece->input_mask);
+  piece->input_mask = NULL;
+}
+
+// the module and its buffers allow it, and it is switched on
+static gboolean _splits_input(dt_iop_module_t *module,
+                              dt_dev_pixelpipe_t *pipe,
+                              dt_dev_pixelpipe_iop_t *piece,
+                              const dt_iop_roi_t *roi_in,
+                              const dt_iop_roi_t *roi_out)
+{
+  const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+  return dt_develop_blend_wants_input_mask(module, piece)
+         && piece->dsc_in.channels == 4 && piece->dsc_in.datatype == TYPE_FLOAT
+         && piece->dsc_out.channels == 4 && piece->dsc_out.datatype == TYPE_FLOAT
+         && module->input_colorspace(module, pipe, piece)
+            == module->output_colorspace(module, pipe, piece)
+         && feqf(roi_in->scale, roi_out->scale, 1e-6f)
+         && dx >= 0 && dy >= 0
+         && roi_in->width - dx >= roi_out->width
+         && roi_in->height - dy >= roi_out->height;
+}
+
+// makes piece->input_mask from the module's input, which may be NULL if the
+// mask does not read it
+static gboolean _make_input_mask(dt_iop_module_t *module,
+                                 dt_dev_pixelpipe_t *pipe,
+                                 dt_dev_pixelpipe_iop_t *piece,
+                                 float *input,
+                                 const dt_iop_colorspace_type_t cst,
+                                 const dt_iop_roi_t *roi_in,
+                                 const dt_iop_order_iccprofile_info_t *work_profile)
+{
+  _free_input_mask(piece);
+  float *guide = input, *converted = NULL;
+  const dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, cst);
+  if(input && blend_cst != cst && dt_develop_blend_input_mask_reads_pixels(piece))
+  {
+    converted = dt_iop_image_alloc(roi_in->width, roi_in->height, 4);
+    if(!converted) return FALSE;
+    dt_iop_colorspace_type_t cst_tmp = cst;
+    dt_ioppr_transform_image_colorspace(module, input, converted,
+                                        roi_in->width, roi_in->height,
+                                        cst, blend_cst, &cst_tmp, work_profile);
+    guide = converted;
+  }
+  piece->input_mask = dt_develop_blend_input_mask(module, piece, guide, roi_in);
+  dt_free_align(converted);
+  return piece->input_mask != NULL;
+}
+
+// the part of the input the mask lets in. NULL if the mask is to work on the
+// output as always, for whatever reason
+static float *_mask_input(dt_iop_module_t *module,
+                          dt_dev_pixelpipe_t *pipe,
+                          dt_dev_pixelpipe_iop_t *piece,
+                          float *input,
+                          const dt_iop_colorspace_type_t cst,
+                          const dt_iop_roi_t *roi_in,
+                          const dt_iop_roi_t *roi_out,
+                          const dt_iop_order_iccprofile_info_t *work_profile)
+{
+  _free_input_mask(piece);
+  if(!_splits_input(module, pipe, piece, roi_in, roi_out)) return NULL;
+  float *masked = dt_iop_image_alloc(roi_in->width, roi_in->height, 4);
+  if(!masked) return NULL;
+  if(!_make_input_mask(module, pipe, piece, input, cst, roi_in, work_profile))
+  {
+    dt_free_align(masked);
+    return NULL;
+  }
+  const float *const mask = piece->input_mask;
+  const size_t npixels = (size_t)roi_in->width * roi_in->height;
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+  {
+    for_three_channels(c) masked[4 * k + c] = input[4 * k + c] * mask[k];
+    masked[4 * k + 3] = input[4 * k + 3];
+  }
+  dt_print_pipe(DT_DEBUG_PIPE, "mask on input", pipe, module, DT_DEVICE_CPU, roi_in, roi_out);
+  return masked;
+}
+
+// adds what the mask held back to the module's result
+static void _add_rest(const dt_dev_pixelpipe_iop_t *piece,
+                      const float *const input,
+                      float *const output,
+                      const dt_iop_roi_t *roi_in,
+                      const dt_iop_roi_t *roi_out)
+{
+  const float *const mask = piece->input_mask;
+  const int dx = roi_out->x - roi_in->x, dy = roi_out->y - roi_in->y;
+  DT_OMP_FOR()
+  for(int y = 0; y < roi_out->height; y++)
+    for(int x = 0; x < roi_out->width; x++)
+    {
+      const size_t k = (size_t)(y + dy) * roi_in->width + x + dx;
+      float *const out = output + 4 * ((size_t)y * roi_out->width + x);
+      for_three_channels(c) out[c] += input[4 * k + c] * (1.0f - mask[k]);
+    }
+}
+
 static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
                                           dt_develop_t *dev,
                                           float *input,
@@ -1873,6 +1988,10 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     ? pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH
     : FALSE;
 
+  float *const masked =
+    _mask_input(module, pipe, piece, tmp, cst_tmp, roi_in, roi_out, work_profile);
+  float *const mod_in = masked ? masked : tmp;
+
   if(!fitting && _piece_may_tile(piece))
   {
     dt_print_pipe(DT_DEBUG_PIPE,
@@ -1888,7 +2007,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     }
     else
     {
-      module->process_tiling(module, piece, tmp, *output, roi_in, roi_out, in_bpp);
+      module->process_tiling(module, piece, mod_in, *output, roi_in, roi_out, in_bpp);
       if(want_bcache)
       {
         if(dt_pipe_no_mask_display(pipe))
@@ -1924,9 +2043,9 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     else
     {
       if(darktable.bench_module && _is_debug_pipe(pipe) && dt_str_commasubstring(darktable.bench_module, module->op))
-        _cpu_benchmark(pipe, module, piece, tmp, *output, roi_out, roi_in);
+        _cpu_benchmark(pipe, module, piece, mod_in, *output, roi_out, roi_in);
 
-      module->process(module, piece, tmp, *output, roi_in, roi_out);
+      module->process(module, piece, mod_in, *output, roi_in, roi_out);
       if(want_bcache)
       {
         if(dt_pipe_no_mask_display(pipe))
@@ -1942,6 +2061,12 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     *pixelpipe_flow |= (PIXELPIPE_FLOW_PROCESSED_ON_CPU);
     *pixelpipe_flow &= ~(PIXELPIPE_FLOW_PROCESSED_ON_GPU
                          | PIXELPIPE_FLOW_PROCESSED_WITH_TILING);
+  }
+
+  if(masked)
+  {
+    _add_rest(piece, tmp, *output, roi_in, roi_out);
+    dt_free_align(masked);
   }
 
   if(_module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
@@ -2029,6 +2154,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     *pixelpipe_flow |= PIXELPIPE_FLOW_BLENDED_ON_CPU;
     *pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_GPU;
   }
+  _free_input_mask(piece);
   if(tmp != input)
   {
     dt_free_align(tmp);
@@ -2044,6 +2170,86 @@ static inline gboolean _opencl_pipe_isok(const dt_dev_pixelpipe_t *pipe)
          && !darktable.opencl->stopped
          && pipe->opencl_enabled
           && (pipe->devid > DT_DEVICE_CPU);
+}
+
+// _mask_input() for an input on the device. *masked stays NULL if the mask is
+// to work on the output as always
+static cl_int _mask_input_cl(dt_iop_module_t *module,
+                             dt_dev_pixelpipe_t *pipe,
+                             dt_dev_pixelpipe_iop_t *piece,
+                             cl_mem input,
+                             const dt_iop_colorspace_type_t cst,
+                             const dt_iop_roi_t *roi_in,
+                             const dt_iop_roi_t *roi_out,
+                             const dt_iop_order_iccprofile_info_t *work_profile,
+                             cl_mem *masked,
+                             cl_mem *mask)
+{
+  *masked = *mask = NULL;
+  _free_input_mask(piece);
+  if(!_splits_input(module, pipe, piece, roi_in, roi_out)) return CL_SUCCESS;
+
+  const int devid = pipe->devid;
+  const int width = roi_in->width, height = roi_in->height;
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  float *host = NULL;
+  // masks are rendered on the host, and few of them look at the image
+  if(dt_develop_blend_input_mask_reads_pixels(piece))
+  {
+    host = dt_iop_image_alloc(width, height, 4);
+    if(!host) goto error;
+    err = dt_opencl_copy_image_to_host(devid, host, input, width, height, 4 * sizeof(float));
+    if(err != CL_SUCCESS) goto error;
+    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  }
+  if(!_make_input_mask(module, pipe, piece, host, cst, roi_in, work_profile)) goto error;
+  dt_free_align(host);
+  host = NULL;
+
+  *mask = dt_opencl_copy_host_to_image(devid, piece->input_mask, width, height, sizeof(float));
+  *masked = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
+  if(!*mask || !*masked) goto error;
+  err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_mask_input,
+                                         width, height, CLARG(input), CLARG(*mask),
+                                         CLARG(*masked), CLARG(width), CLARG(height));
+  if(err != CL_SUCCESS) goto error;
+  dt_print_pipe(DT_DEBUG_PIPE, "mask on input", pipe, module, devid, roi_in, roi_out);
+  return CL_SUCCESS;
+
+error:
+  dt_free_align(host);
+  dt_opencl_release_mem_object(*mask);
+  dt_opencl_release_mem_object(*masked);
+  *masked = *mask = NULL;
+  _free_input_mask(piece);
+  return err;
+}
+
+// _add_rest() on the device. A new image takes the place of *output
+static cl_int _add_rest_cl(const int devid,
+                           cl_mem input,
+                           cl_mem mask,
+                           cl_mem *output,
+                           const dt_iop_roi_t *roi_in,
+                           const dt_iop_roi_t *roi_out)
+{
+  const int width = roi_out->width, height = roi_out->height;
+  const int offs[2] = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
+  cl_mem sum = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
+  if(!sum) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  const cl_int err =
+    dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_add_rest,
+                                     width, height, CLARG(*output), CLARG(input),
+                                     CLARG(mask), CLARG(sum), CLARG(width), CLARG(height),
+                                     CLARRAY(2, offs));
+  if(err != CL_SUCCESS)
+  {
+    dt_opencl_release_mem_object(sum);
+    return err;
+  }
+  dt_opencl_release_mem_object(*output);
+  *output = sum;
+  return CL_SUCCESS;
 }
 
 static cl_int _opencl_benchmark(dt_dev_pixelpipe_t *pipe,
@@ -2711,6 +2917,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
      never require tiling in cpu path, because memory requirements
      will still be low enough. */
 
+  // the masked input and the mask, and on the device a second output
+  if(_splits_input(module, pipe, piece, &roi_in, roi_out))
+  {
+    tiling.factor += 1.25f;
+    tiling.factor_cl += 2.25f;
+  }
+
   assert(tiling.factor > 0.0f);
   assert(tiling.factor_cl > 0.0f);
 
@@ -3051,13 +3264,31 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           }
           else
           {
-            *cl_mem_output = dt_opencl_alloc_device(pipe->devid, roi_out->width, roi_out->height, bpp);
+            cl_mem masked = NULL;
+            cl_mem input_mask = NULL;
+            err = _mask_input_cl(module, pipe, piece, cl_mem_input, cst_tmp, &roi_in, roi_out,
+                                 work_profile, &masked, &input_mask);
+            cl_mem mod_in = masked ? masked : cl_mem_input;
+
+            *cl_mem_output = err == CL_SUCCESS
+              ? dt_opencl_alloc_device(pipe->devid, roi_out->width, roi_out->height, bpp)
+              : NULL;
             if(*cl_mem_output && no_tiling)
-              err = module->process_cl(module, piece, cl_mem_input, *cl_mem_output, &roi_in, roi_out);
+              err = module->process_cl(module, piece, mod_in, *cl_mem_output, &roi_in, roi_out);
             else if(*cl_mem_output && fast_tiling)
-              err = process_tiling_cl_fast(piece, cl_mem_input, *cl_mem_output, &roi_in, in_bpp, bpp, &tiling);
+              err = process_tiling_cl_fast(piece, mod_in, *cl_mem_output, &roi_in, in_bpp, bpp, &tiling);
             else
               err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
+            if(masked && err == CL_SUCCESS)
+            {
+              cl_mem result = *cl_mem_output;
+              err = _add_rest_cl(pipe->devid, cl_mem_input, input_mask, &result,
+                                 &roi_in, roi_out);
+              *cl_mem_output = result;
+            }
+            dt_opencl_release_mem_object(masked);
+            dt_opencl_release_mem_object(input_mask);
 
             if(want_bcache && (err == CL_SUCCESS))
             {
@@ -3231,6 +3462,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           pixelpipe_flow |= PIXELPIPE_FLOW_BLENDED_ON_GPU;
           pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_CPU;
         }
+        _free_input_mask(piece);
 
         /* synchronization point for opencl pipe */
         if(success_opencl)
@@ -3266,8 +3498,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           }
           else
           {
-            err = module->process_tiling_cl(module, piece, tmp,
+            float *const masked =
+              _mask_input(module, pipe, piece, tmp, cst_tmp, &roi_in, roi_out, work_profile);
+            err = module->process_tiling_cl(module, piece, masked ? masked : tmp,
                                             *output, &roi_in, roi_out, in_bpp);
+            if(masked && err == CL_SUCCESS)
+              _add_rest(piece, tmp, *output, &roi_in, roi_out);
+            dt_free_align(masked);
             if(want_bcache && (err == CL_SUCCESS))
             {
               if(dt_pipe_no_mask_display(pipe))
@@ -3399,6 +3636,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           pixelpipe_flow |= PIXELPIPE_FLOW_BLENDED_ON_CPU;
           pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_GPU;
         }
+        _free_input_mask(piece);
         if(tmp != input)
         {
           dt_free_align(tmp);
