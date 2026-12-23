@@ -119,7 +119,7 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_MASK_STRENGTH;
 }
 
 int default_group()
@@ -217,6 +217,8 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   memcpy(piece->data, p1, self->params_size);
+  // the glow that follows the mask is not there for OpenCL
+  if(dt_develop_blend_mask_sets_strength(self, piece)) piece->process_cl_ready = FALSE;
 }
 
 // geometry of the glow at the current pipe scale, all lengths in
@@ -349,6 +351,8 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->overhead = 0;
   tiling->overlap = 0;
   tiling->align = 1;
+  // one more work buffer for each size of the glow
+  if(dt_develop_blend_mask_sets_strength(self, piece)) tiling->factor = 3.5f;
 }
 
 static void _luminance_coeffs(const dt_iop_module_t *self,
@@ -1189,6 +1193,120 @@ static float _glow_gain(const dt_iop_glow_data_t *d)
   }
 }
 
+// ---- a glow that follows the mask ----
+//
+// the mask comes in the alpha channel and says how much haze there is up to
+// each pixel, as a depth mask does. Haze does two things. It spreads a light
+// more the more of it there is on the way, so the glow of each light grows
+// with the mask at the light. And only the haze in front of a thing can cover
+// it, so the glow of a far light hardly reaches over what is near.
+//
+// the lights are split over a few sizes, and one between two of them goes to
+// both. For each of these steps of the mask there is also a picture of the
+// glow as it looks over things at that step
+
+#define GLOW_STEPS 6
+static const float _glow_step[GLOW_STEPS + 1] = { 0.f, 0.15f, 0.3f, 0.45f, 0.6f, 0.8f, 1.f };
+
+// the step below a mask value, and how far it is to the next one
+static inline int _glow_step_of(const float mask, float *const restrict part)
+{
+  const float m = CLAMPF(mask, 0.f, 1.f);
+  int k = 0;
+  while(k < GLOW_STEPS - 1 && m >= _glow_step[k + 1]) k++;
+  *part = (m - _glow_step[k]) / (_glow_step[k + 1] - _glow_step[k]);
+  return k;
+}
+
+// how the light of each pixel of the work buffer is split over the steps
+static void _glow_shares(const float *const restrict in,
+                         float *const restrict shares,
+                         const int width,
+                         const int height,
+                         const int ww,
+                         const int wh,
+                         const int factor,
+                         const float threshold,
+                         const float boost,
+                         const dt_aligned_pixel_t lum)
+{
+  const float knee = 0.5f * threshold;
+  DT_OMP_FOR(collapse(2))
+  for(int j = 0; j < wh; j++)
+    for(int i = 0; i < ww; i++)
+    {
+      float acc[GLOW_STEPS + 1] = { 0.f };
+      float sum = 0.f;
+      for(int y = j * factor; y < MIN((j + 1) * factor, height); y++)
+        for(int x = i * factor; x < MIN((i + 1) * factor, width); x++)
+        {
+          const float *const px = in + 4 * ((size_t)y * width + x);
+          const float l = lum[0] * fmaxf(px[0], 0.f) + lum[1] * fmaxf(px[1], 0.f)
+                          + lum[2] * fmaxf(px[2], 0.f);
+          const float light = l * _glow_weight(l, threshold, knee, boost);
+          if(light <= 0.f) continue;
+          float part;
+          const int k = _glow_step_of(px[3], &part);
+          acc[k] += light * (1.f - part);
+          acc[k + 1] += light * part;
+          sum += light;
+        }
+      float *const o = shares + GLOW_STEPS * ((size_t)j * ww + i);
+      // the first step is an empty mask, which has no glow
+      for(int k = 0; k < GLOW_STEPS; k++) o[k] = sum > 0.f ? acc[k + 1] / sum : 0.f;
+    }
+}
+
+// turns the lights in work into the glow over things at each step, one
+// picture after the other in over
+static gboolean _glow_spread_by_mask(float *const restrict work,
+                                     const float *const restrict shares,
+                                     float *const restrict over,
+                                     const int ww,
+                                     const int wh,
+                                     const dt_iop_glow_data_t *d,
+                                     const _glow_geometry_t *g)
+{
+  const size_t npix = (size_t)ww * wh;
+  float *const restrict lights = dt_alloc_align_float(4 * npix);
+  if(!lights) return FALSE;
+  memcpy(lights, work, sizeof(float) * 4 * npix);
+  memset(over, 0, sizeof(float) * 4 * npix * GLOW_STEPS);
+
+  const gboolean round = d->style == DT_GLOW_HALATION || d->style == DT_GLOW_BLOOM;
+  for(int k = 0; k < GLOW_STEPS; k++)
+  {
+    float most = 0.f;
+    DT_OMP_FOR(reduction(max : most))
+    for(size_t i = 0; i < npix; i++)
+    {
+      const float share = shares[GLOW_STEPS * i + k];
+      for(int c = 0; c < 4; c++) work[4 * i + c] = lights[4 * i + c] * share;
+      most = fmaxf(most, share);
+    }
+    if(most <= 0.f) continue; // no light that far away
+
+    const float size = _glow_step[k + 1];
+    _glow_geometry_t gk = *g;
+    gk.length *= size;
+    gk.sigma_iso *= size;
+    _glow_spread(work, ww, wh, d, &gk);
+
+    // as _glow_gain() has it for the smaller spread, and dimmer on top of
+    // that, or a small glow would be brighter than a big one
+    const float gain = size * (round ? size : sqrtf(size));
+    for(int o = 0; o < GLOW_STEPS; o++)
+    {
+      const float w = gain * fminf(1.f, _glow_step[o + 1] / size);
+      float *const restrict to = over + 4 * npix * o;
+      DT_OMP_FOR_SIMD()
+      for(size_t i = 0; i < 4 * npix; i++) to[i] += w * work[i];
+    }
+  }
+  dt_free_align(lights);
+  return TRUE;
+}
+
 // gain and warmth combined into one color matrix for the glow. Warmth
 // tilts red against blue in the working profile and keeps the luminance of
 // the glow there. Where the module runs before the input profile, the
@@ -1271,7 +1389,31 @@ void process(dt_iop_module_t *self,
       dt_free_align(rim);
     }
   }
-  _glow_spread(work, ww, wh, d, &g);
+
+  // with the mask in the alpha channel, a glow for each step of it
+  float *restrict over = NULL;
+  if(piece->input_mask && dt_develop_blend_mask_sets_strength(self, piece))
+  {
+    float *const restrict shares = dt_alloc_align_float((size_t)GLOW_STEPS * ww * wh);
+    over = dt_alloc_align_float((size_t)4 * GLOW_STEPS * ww * wh);
+    gboolean ok = shares && over;
+    if(ok)
+    {
+      _glow_shares(in, shares, roi_in->width, roi_in->height, ww, wh, g.factor, threshold, d->boost, lum);
+      ok = _glow_spread_by_mask(work, shares, over, ww, wh, d, &g);
+    }
+    dt_free_align(shares);
+    if(!ok)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[glow] out of memory");
+      dt_free_align(over);
+      dt_free_align(work);
+      dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
+      return;
+    }
+  }
+  else
+    _glow_spread(work, ww, wh, d, &g);
 
   // bilinear upscale, clamped to the edge as the OpenCL sampler does
   const float inv = 1.f / g.factor;
@@ -1281,15 +1423,27 @@ void process(dt_iop_module_t *self,
     {
       const float wx = CLAMPF((i + ox + 0.5f) * inv - 0.5f, 0.f, ww - 1.f);
       const float wy = CLAMPF((j + oy + 0.5f) * inv - 0.5f, 0.f, wh - 1.f);
-      dt_aligned_pixel_t glow;
-      _bilinear_zero(work, ww, wh, wx, wy, glow);
       const float *const px = in + 4 * ((size_t)(j + oy) * roi_in->width + i + ox);
+      dt_aligned_pixel_t glow = { 0.f, 0.f, 0.f, 0.f };
+      if(over)
+      {
+        const size_t step = (size_t)4 * ww * wh;
+        float part;
+        const int k = _glow_step_of(px[3], &part);
+        dt_aligned_pixel_t below = { 0.f, 0.f, 0.f, 0.f };
+        if(k > 0) _bilinear_zero(over + step * (k - 1), ww, wh, wx, wy, below);
+        _bilinear_zero(over + step * k, ww, wh, wx, wy, glow);
+        for_three_channels(c) glow[c] = below[c] + part * (glow[c] - below[c]);
+      }
+      else
+        _bilinear_zero(work, ww, wh, wx, wy, glow);
       float *const o = out + 4 * ((size_t)j * roi_out->width + i);
       for_three_channels(c)
         o[c] = px[c] + tint[c][0] * glow[0] + tint[c][1] * glow[1] + tint[c][2] * glow[2];
       o[3] = px[3];
     }
 
+  dt_free_align(over);
   dt_free_align(work);
 }
 

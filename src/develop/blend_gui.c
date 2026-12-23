@@ -20259,15 +20259,17 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
                      G_CALLBACK(_mask_input_toggled), bd);
 
     bd->mask_strength_check =
-      gtk_check_button_new_with_label(_("blur follows the mask"));
+      gtk_check_button_new_with_label(_("amount follows the mask"));
     gtk_widget_set_no_show_all(bd->mask_strength_check, TRUE);
     gtk_widget_set_tooltip_text
       (bd->mask_strength_check,
-       _("the mask sets the size of the blur: none where it is empty, the full"
-         " radius where it is full.\n"
-         "give a depth mask a long fade towards the far end, and things get softer"
-         " the farther away they are, like with a real lens.\n"
-         "what is blurred more counts as farther away. slower than a plain blur"));
+       _("the mask sets how much the module does at each spot: nothing where it is"
+         " empty, everything where it is full.\n"
+         "give a depth mask a long fade towards the far end, and it works like"
+         " distance does.\n"
+         "blurs and bokeh: things get softer the farther away they are.\n"
+         "glow: far lights get a bigger glow, and it stays behind what is near.\n"
+         "slower than with a plain mask"));
     g_signal_connect(G_OBJECT(bd->mask_strength_check), "toggled",
                      G_CALLBACK(_mask_strength_toggled), bd);
 
