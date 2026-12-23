@@ -6476,14 +6476,31 @@ static dt_masks_point_depth_t *_depth_point(const dt_mask_id_t id)
   return form && (form->type & DT_MASKS_DEPTH) && form->points ? form->points->data : NULL;
 }
 
-static void _depth_slider_tooltip(GtkWidget *slider, const float range[4])
+// is depth mask `id` inverted in the mask of `module`?
+static gboolean _depth_inverted(dt_iop_module_t *module, const dt_mask_id_t id)
 {
-  gchar *tip = g_strdup_printf(_("the distances this mask takes, from the farthest (left)"
-                                 " to the nearest (right):\n"
-                                 "all of it between the inner two markers, fading out to the"
-                                 " outer two\n"
-                                 "%.1f / %.1f / %.1f / %.1f\n"
-                                 "double-click to reset"),
+  dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
+  const dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, id) : NULL;
+  return pt && (pt->state & DT_MASKS_STATE_INVERSE);
+}
+
+static void _depth_slider_tooltip(GtkWidget *slider,
+                                  const float range[4],
+                                  const gboolean inverted)
+{
+  gchar *tip = g_strdup_printf(inverted
+                               ? _("the distances this inverted mask leaves out, from the"
+                                   " farthest (left) to the nearest (right):\n"
+                                   "all of it between the inner two markers, fading in to the"
+                                   " outer two\n"
+                                   "%.1f / %.1f / %.1f / %.1f\n"
+                                   "double-click to reset")
+                               : _("the distances this mask takes, from the farthest (left)"
+                                   " to the nearest (right):\n"
+                                   "all of it between the inner two markers, fading out to the"
+                                   " outer two\n"
+                                   "%.1f / %.1f / %.1f / %.1f\n"
+                                   "double-click to reset"),
                                range[0] * 100.0f, range[1] * 100.0f,
                                range[2] * 100.0f, range[3] * 100.0f);
   gtk_widget_set_tooltip_text(slider, tip);
@@ -6493,11 +6510,12 @@ static void _depth_slider_tooltip(GtkWidget *slider, const float range[4])
 static void _depth_range_changed(GtkDarktableGradientSlider *slider, dt_iop_module_t *module)
 {
   DT_GUARD_GUI_UPDATE();
-  dt_masks_point_depth_t *p = _depth_point(_widget_id(GTK_WIDGET(slider), "formid"));
+  const dt_mask_id_t id = _widget_id(GTK_WIDGET(slider), "formid");
+  dt_masks_point_depth_t *p = _depth_point(id);
   if(!p) return;
   for(int k = 0; k < 4; k++)
     p->range[k] = dtgtk_gradient_slider_multivalue_get_value(slider, k);
-  _depth_slider_tooltip(GTK_WIDGET(slider), p->range);
+  _depth_slider_tooltip(GTK_WIDGET(slider), p->range, _depth_inverted(module, id));
   // the map on the canvas follows at once, the picture when it is ready
   dt_control_queue_redraw_center();
   _controls_commit(module);
@@ -6579,14 +6597,6 @@ static void _depth_model_destroyed(GtkWidget *combo, gpointer user_data)
 }
 #endif
 
-// is depth mask `id` inverted in the mask of `module`?
-static gboolean _depth_inverted(dt_iop_module_t *module, const dt_mask_id_t id)
-{
-  dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
-  const dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, id) : NULL;
-  return pt && (pt->state & DT_MASKS_STATE_INVERSE);
-}
-
 // the markers of the range, on the other side when the mask is inverted, as
 // those of a parametric mask are
 static void _depth_slider_markers(GtkDarktableGradientSlider *slider, const gboolean inverted)
@@ -6611,6 +6621,8 @@ static void _depth_polarity_update(dt_iop_gui_blend_data_t *bd,
     GtkWidget *slider = g_object_get_data(G_OBJECT(k->data), "depth-range");
     if(!slider || _widget_id(slider, "formid") != id) continue;
     _depth_slider_markers(DTGTK_GRADIENT_SLIDER(slider), inverted);
+    const dt_masks_point_depth_t *p = _depth_point(id);
+    if(p) _depth_slider_tooltip(slider, p->range, inverted);
     gtk_widget_queue_draw(slider);
     // the chosen distances in yellow, if they show
     dt_control_queue_redraw_center();
@@ -6639,9 +6651,10 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
     dtgtk_gradient_slider_multivalue_set_value(gs, p->range[k], k);
     dtgtk_gradient_slider_multivalue_set_resetvalue(gs, k < 2 ? 0.0 : 1.0, k);
   }
-  _depth_slider_markers(gs, _depth_inverted(module, id));
+  const gboolean inverted = _depth_inverted(module, id);
+  _depth_slider_markers(gs, inverted);
   DT_LEAVE_GUI_UPDATE();
-  _depth_slider_tooltip(slider, p->range);
+  _depth_slider_tooltip(slider, p->range, inverted);
   g_object_set_data(G_OBJECT(slider), "formid", GINT_TO_POINTER(id));
   g_signal_connect(G_OBJECT(slider), "value-changed", G_CALLBACK(_depth_range_changed), module);
 
