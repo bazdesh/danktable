@@ -94,6 +94,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {11.0f }, "tonemap", 0},
   { {11.9f }, "filminversion", 0},
   { {12.0f }, "exposure", 0},
+  { {12.05f }, "filmhighlights", 0}, // blown lights get the color of their surroundings, after exposure
   { {13.0f }, "spots", 0},
   { {14.0f }, "retouch", 0},
   { {15.0f }, "lens", 0},
@@ -214,6 +215,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {20.9f }, "filminversion", 0},   // scene-referred film inversion, right before exposure
   { {21.0f }, "exposure", 0},
   { {21.02f }, "glow", 0},          // creative streaks, halation and bloom on scene light
+  { {21.05f }, "filmhighlights", 0}, // blown lights get the color of their surroundings, after exposure
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
@@ -339,6 +341,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {20.9f }, "filminversion", 0},   // scene-referred film inversion, right before exposure
   { {21.0f }, "exposure", 0},
   { {21.02f }, "glow", 0},          // creative streaks, halation and bloom on scene light
+  { {21.05f }, "filmhighlights", 0}, // blown lights get the color of their surroundings, after exposure
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
@@ -466,6 +469,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "filminversion", 0 }, // scene-referred film inversion, right before exposure
   { { 28.0f }, "exposure", 0},
   { { 28.0f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
+  { { 28.0f }, "filmhighlights", 0 }, // blown lights get the color of their surroundings, after exposure
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
@@ -594,6 +598,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "filminversion", 0 }, // scene-referred film inversion, right before exposure
   { { 28.0f }, "exposure", 0},
   { { 28.0f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
+  { { 28.0f }, "filmhighlights", 0 }, // blown lights get the color of their surroundings, after exposure
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
@@ -758,6 +763,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   //                iop-order list kind.
   _insert_before_after(iop_order_list, "nlmeans", "negadoctor", TRUE);
   _insert_before_after(iop_order_list, "exposure", "filminversion", TRUE);
+  _insert_before_after(iop_order_list, "exposure", "filmhighlights", FALSE);
   _insert_before_after(iop_order_list, "negadoctor", "channelmixerrgb", TRUE);
   _insert_before_after(iop_order_list, "negadoctor", "contrastntexture", TRUE);
   _insert_before_after(iop_order_list, "negadoctor", "censorize", TRUE);
