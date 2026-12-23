@@ -22,6 +22,7 @@
 #include "develop/imageop_gui.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/gtk.h"
+#include "iop/blur_layers.h"
 #include "iop/iop_api.h"
 
 // #include <fftw3.h> // one day, include FFT convolution
@@ -424,96 +425,13 @@ static inline void _build_pixel_kernel(float *const buffer,
   dt_free_align(kernel_1);
 }
 
-// ---- a blur that follows the mask ----
-//
-// the mask comes in the alpha channel. The picture is cut into layers by it,
-// from the most blurred one to the sharp one. Each is blurred with its own
-// radius and laid over those before it. A pixel's own layer never mixes with
-// what is sharper, so that things in front leave no halo, and the gap they
-// leave in a layer is made up from what is around it
+// ---- a blur that follows the mask, see blur_layers.h ----
 
-#define MASK_LAYERS 13     // at most
 #define MASK_LENS_RADIUS 8 // larger ones are worked out on a smaller picture
 #define MASK_GAUSS_SIGMA 3.0f
 
-typedef struct _layer_t
-{
-  int width, height, shrink;
-  float *color; // three colors times the coverage, and the coverage
-  float *solid; // coverage of this layer and all behind it
-  int *first, *last; // columns of a row with something in the layer
-} _layer_t;
-
-static void _free_layer(_layer_t *l)
-{
-  dt_free_align(l->color);
-  dt_free_align(l->solid);
-  g_free(l->first);
-  g_free(l->last);
-  memset(l, 0, sizeof(*l));
-}
-
-static gboolean _alloc_layer(_layer_t *l, const int width, const int height, const int shrink)
-{
-  l->shrink = shrink;
-  l->width = (width + shrink - 1) / shrink;
-  l->height = (height + shrink - 1) / shrink;
-  const size_t n = (size_t)l->width * l->height;
-  l->color = dt_alloc_align_float(4 * n);
-  l->solid = dt_alloc_align_float(n);
-  l->first = g_malloc(sizeof(int) * l->height);
-  l->last = g_malloc(sizeof(int) * l->height);
-  return l->color && l->solid;
-}
-
-// cut layer k out of the picture. FALSE if nothing is in it
-static gboolean _cut_layer(_layer_t *l,
-                           const float *const restrict in,
-                           const int width,
-                           const int height,
-                           const int k,
-                           const int layers)
-{
-  const int f = l->shrink;
-  gboolean found = FALSE;
-  DT_OMP_FOR(reduction(|| : found))
-  for(int y = 0; y < l->height; y++)
-  {
-    l->first[y] = l->width;
-    l->last[y] = -1;
-    for(int x = 0; x < l->width; x++)
-    {
-      dt_aligned_pixel_t sum = { 0.0f };
-      float solid = 0.0f;
-      int count = 0;
-      for(int j = y * f; j < MIN((y + 1) * f, height); j++)
-        for(int i = x * f; i < MIN((x + 1) * f, width); i++)
-        {
-          const float *const px = in + 4 * ((size_t)j * width + i);
-          const float q = CLIP(px[3]) * (layers - 1) + 0.5f;
-          const float s = CLIP(q - (k - 1.5f));
-          const float a = k == layers - 1 ? s : s * CLIP(k + 1.5f - q);
-          for_three_channels(c) sum[c] += a * px[c];
-          sum[3] += a;
-          solid += s;
-          count++;
-        }
-      const size_t idx = (size_t)y * l->width + x;
-      for_each_channel(c) l->color[4 * idx + c] = sum[c] / count;
-      l->solid[idx] = solid / count;
-      if(sum[3] > 0.0f)
-      {
-        l->first[y] = MIN(l->first[y], x);
-        l->last[y] = x;
-        found = TRUE;
-      }
-    }
-  }
-  return found;
-}
-
 // the columns of row y that something of the layer reaches
-static inline void _reach(const _layer_t *l, const int y, const int radius, int *x0, int *x1)
+static inline void _reach(const dt_blur_layer_t *l, const int y, const int radius, int *x0, int *x1)
 {
   int first = l->width, last = -1;
   for(int j = MAX(0, y - radius); j <= MIN(l->height - 1, y + radius); j++)
@@ -525,7 +443,7 @@ static inline void _reach(const _layer_t *l, const int y, const int radius, int 
   *x1 = last < 0 ? -1 : MIN(l->width - 1, last + radius);
 }
 
-static gboolean _blur_layer_gauss(_layer_t *l, const float sigma)
+static gboolean _blur_layer_gauss(dt_blur_layer_t *l, const float sigma)
 {
   // what shrinking and enlarging blur already
   const float f2 = l->shrink * l->shrink;
@@ -582,7 +500,7 @@ static gboolean _blur_layer_gauss(_layer_t *l, const float sigma)
   return ok;
 }
 
-static gboolean _blur_layer_shape(_layer_t *l, const dt_iop_blurs_params_t *p, const float radius)
+static gboolean _blur_layer_shape(dt_blur_layer_t *l, const dt_iop_blurs_params_t *p, const float radius)
 {
   // the shapes are drawn a pixel smaller than their radius
   const int r = MAX(2, (int)roundf((radius - 1.0f) / l->shrink + 1.0f));
@@ -649,45 +567,6 @@ static gboolean _blur_layer_shape(_layer_t *l, const dt_iop_blurs_params_t *p, c
   return ok;
 }
 
-// lay the blurred layer over the ones behind it
-static void _add_layer(const _layer_t *l,
-                       float *const restrict out,
-                       const dt_iop_roi_t *const roi_out,
-                       const int ox,
-                       const int oy)
-{
-  const int f = l->shrink, w = l->width, h = l->height;
-  DT_OMP_FOR()
-  for(int y = 0; y < roi_out->height; y++)
-  {
-    const float v = CLAMP((y + oy + 0.5f) / f - 0.5f, 0.0f, h - 1.0f);
-    const int y0 = (int)v, y1 = MIN(y0 + 1, h - 1);
-    const float fy = v - y0;
-    for(int x = 0; x < roi_out->width; x++)
-    {
-      const float u = CLAMP((x + ox + 0.5f) / f - 0.5f, 0.0f, w - 1.0f);
-      const int x0 = (int)u, x1 = MIN(x0 + 1, w - 1);
-      const float fx = u - x0;
-      const size_t k[4] = { (size_t)y0 * w + x0, (size_t)y0 * w + x1,
-                            (size_t)y1 * w + x0, (size_t)y1 * w + x1 };
-      const float t[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy),
-                           (1.0f - fx) * fy, fx * fy };
-      dt_aligned_pixel_t px = { 0.0f };
-      float solid = 0.0f;
-      for(int i = 0; i < 4; i++)
-      {
-        for_each_channel(c) px[c] += t[i] * l->color[4 * k[i] + c];
-        solid += t[i] * l->solid[k[i]];
-      }
-      // nothing of the layer around, or only what is in front of it
-      if(px[3] < 1e-5f || solid < 1e-4f) continue;
-      const float alpha = MIN(1.0f, px[3] / solid);
-      float *const o = out + 4 * ((size_t)y * roi_out->width + x);
-      for_three_channels(c) o[c] = o[c] * (1.0f - alpha) + px[c] / px[3] * alpha;
-    }
-  }
-}
-
 static gboolean _blur_by_mask(const dt_iop_blurs_params_t *p,
                               const float *const restrict in,
                               float *const restrict out,
@@ -697,7 +576,7 @@ static gboolean _blur_by_mask(const dt_iop_blurs_params_t *p,
 {
   const int width = roi_in->width, height = roi_in->height;
   const int ox = roi_out->x - roi_in->x, oy = roi_out->y - roi_in->y;
-  const int layers = CLAMP(radius / 2 + 2, 3, MASK_LAYERS);
+  const int layers = dt_blur_layers(radius);
   const gboolean gauss = p->type == DT_BLUR_GAUSSIAN;
 
   dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
@@ -708,27 +587,18 @@ static gboolean _blur_by_mask(const dt_iop_blurs_params_t *p,
     const float sigma = (radius - 1) / (2.0f * sqrtf(2.0f)) * k / (layers - 1);
     const int shrink = gauss ? MAX(1, (int)(sigma / MASK_GAUSS_SIGMA))
                              : MAX(1, (int)ceilf(r / MASK_LENS_RADIUS));
-    _layer_t l = { 0 };
-    gboolean ok = _alloc_layer(&l, width, height, shrink);
-    if(ok && _cut_layer(&l, in, width, height, k, layers))
+    dt_blur_layer_t l = { 0 };
+    gboolean ok = dt_blur_layer_alloc(&l, width, height, shrink, 0, 0);
+    if(ok && dt_blur_layer_cut(&l, in, width, height, k, layers, 0.0f, 0.0f))
     {
       ok = gauss ? _blur_layer_gauss(&l, sigma) : _blur_layer_shape(&l, p, r);
-      if(ok) _add_layer(&l, out, roi_out, ox, oy);
+      if(ok) dt_blur_layer_add(&l, out, roi_out, ox, oy);
     }
-    _free_layer(&l);
+    dt_blur_layer_free(&l);
     if(!ok) return FALSE;
   }
 
-  // the sharp part
-  DT_OMP_FOR()
-  for(int y = 0; y < roi_out->height; y++)
-    for(int x = 0; x < roi_out->width; x++)
-    {
-      const float *const px = in + 4 * ((size_t)(y + oy) * width + x + ox);
-      float *const o = out + 4 * ((size_t)y * roi_out->width + x);
-      const float a = CLIP(1.0f - CLIP(px[3]) * (layers - 1));
-      for_three_channels(c) o[c] = o[c] * (1.0f - a) + px[c] * a;
-    }
+  dt_blur_layer_add_sharp(in, out, roi_in, roi_out, layers);
   return TRUE;
 }
 
