@@ -20,6 +20,9 @@
 #include "develop/blend.h"
 #include "develop/blend_gui_internal.h"
 #include "bauhaus/bauhaus.h"
+#ifdef HAVE_AI
+#include "common/ai_models.h"
+#endif
 #include "common/database.h"
 #include "common/debug.h"
 #include "common/dtpthread.h"
@@ -6528,11 +6531,96 @@ static void _depth_again_clicked(GtkButton *button, dt_iop_module_t *module)
 {
   dt_masks_depth_request(module, _depth_map_updated);
 }
+
+// list the installed depth models, with the one in use picked
+static void _depth_model_fill(gpointer instance, GtkWidget *combo)
+{
+  char *active = dt_ai_models_get_active_for_task("depth");
+  int pos = -1, n = 0;
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_combobox_clear(combo);
+  const int count = dt_ai_models_get_count();
+  for(int i = 0; i < count; i++)
+  {
+    dt_ai_model_t *m = dt_ai_models_get_by_index(i);
+    if(!m) continue;
+    if(!g_strcmp0(m->task, "depth")
+       && (m->status == DT_AI_MODEL_DOWNLOADED || m->status == DT_AI_MODEL_UPDATE_AVAILABLE))
+    {
+      dt_bauhaus_combobox_add_full(combo, m->name && m->name[0] ? m->name : m->id,
+                                   DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, g_strdup(m->id), g_free,
+                                   TRUE);
+      if(!g_strcmp0(m->id, active)) pos = n;
+      n++;
+    }
+    dt_ai_model_free(m);
+  }
+  dt_bauhaus_combobox_set(combo, pos);
+  DT_LEAVE_GUI_UPDATE();
+  gtk_widget_set_visible(combo, n > 0);
+  g_free(active);
+}
+
+// the same choice as in the preferences. The map stays until it is worked out
+// again
+static void _depth_model_changed(GtkWidget *combo, gpointer user_data)
+{
+  DT_GUARD_GUI_UPDATE();
+  const char *id = dt_bauhaus_combobox_get_data(combo);
+  if(!id) return;
+  dt_ai_models_set_active_for_task("depth", id);
+  // the menus of the other modules and the preferences follow
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_AI_MODELS_CHANGED);
+}
+
+static void _depth_model_destroyed(GtkWidget *combo, gpointer user_data)
+{
+  DT_CONTROL_SIGNAL_DISCONNECT(_depth_model_fill, combo);
+}
 #endif
 
+// is depth mask `id` inverted in the mask of `module`?
+static gboolean _depth_inverted(dt_iop_module_t *module, const dt_mask_id_t id)
+{
+  dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
+  const dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, id) : NULL;
+  return pt && (pt->state & DT_MASKS_STATE_INVERSE);
+}
+
+// the markers of the range, on the other side when the mask is inverted, as
+// those of a parametric mask are
+static void _depth_slider_markers(GtkDarktableGradientSlider *slider, const gboolean inverted)
+{
+  const int open = inverted ? GRADIENT_SLIDER_MARKER_UPPER_OPEN_BIG
+                            : GRADIENT_SLIDER_MARKER_LOWER_OPEN_BIG;
+  const int filled = inverted ? GRADIENT_SLIDER_MARKER_LOWER_FILLED_BIG
+                              : GRADIENT_SLIDER_MARKER_UPPER_FILLED_BIG;
+  for(int k = 0; k < 4; k++)
+    dtgtk_gradient_slider_multivalue_set_marker(slider, k == 0 || k == 3 ? open : filled, k);
+}
+
+// depth mask `id` was inverted or not: show it where its controls are
+static void _depth_polarity_update(dt_iop_gui_blend_data_t *bd,
+                                   const dt_mask_id_t id,
+                                   const gboolean inverted)
+{
+  if(!bd->controls_panel_content) return;
+  GList *kids = gtk_container_get_children(GTK_CONTAINER(bd->controls_panel_content));
+  for(GList *k = kids; k; k = g_list_next(k))
+  {
+    GtkWidget *slider = g_object_get_data(G_OBJECT(k->data), "depth-range");
+    if(!slider || _widget_id(slider, "formid") != id) continue;
+    _depth_slider_markers(DTGTK_GRADIENT_SLIDER(slider), inverted);
+    gtk_widget_queue_draw(slider);
+    // the chosen distances in yellow, if they show
+    dt_control_queue_redraw_center();
+  }
+  g_list_free(kids);
+}
+
 // the controls of depth mask `id`: its range on a slider from black (far) to
-// white (near), a button showing the map on the canvas and one making the map
-// again. NULL when `id` is no depth mask
+// white (near), the model, a button showing the map on the canvas and one
+// making the map again. NULL when `id` is no depth mask
 static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_t id)
 {
   const dt_masks_point_depth_t *p = _depth_point(id);
@@ -6548,12 +6636,10 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
   DT_ENTER_GUI_UPDATE();
   for(int k = 0; k < 4; k++)
   {
-    dtgtk_gradient_slider_multivalue_set_marker(
-      gs, k == 0 || k == 3 ? GRADIENT_SLIDER_MARKER_LOWER_OPEN_BIG
-                           : GRADIENT_SLIDER_MARKER_UPPER_FILLED_BIG, k);
     dtgtk_gradient_slider_multivalue_set_value(gs, p->range[k], k);
     dtgtk_gradient_slider_multivalue_set_resetvalue(gs, k < 2 ? 0.0 : 1.0, k);
   }
+  _depth_slider_markers(gs, _depth_inverted(module, id));
   DT_LEAVE_GUI_UPDATE();
   _depth_slider_tooltip(slider, p->range);
   g_object_set_data(G_OBJECT(slider), "formid", GINT_TO_POINTER(id));
@@ -6575,11 +6661,26 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
   gtk_widget_set_tooltip_text(again, _("run the model again on the image as it is now, for every"
                                        " depth mask of it.\n"
                                        "for a mask pasted from another image, after a big"
-                                       " change of the edit, or to try another model"));
+                                       " change of the edit, or after picking another model"));
   g_signal_connect(G_OBJECT(again), "clicked", G_CALLBACK(_depth_again_clicked), module);
   dt_gui_box_add(buttons, dt_gui_expand(again));
 #endif
-  GtkWidget *box = dt_gui_vbox(slider, buttons);
+  GtkWidget *box = dt_gui_vbox(slider);
+#ifdef HAVE_AI
+  GtkWidget *model = dt_bauhaus_combobox_new(NULL);
+  dt_bauhaus_widget_set_label_text(model, _("model"));
+  gtk_widget_set_tooltip_text(model, _("the model for new depth maps, the same choice as in"
+                                       " preferences > AI.\n"
+                                       "this image keeps its map until \"work out again\""));
+  gtk_widget_set_no_show_all(model, TRUE);
+  _depth_model_fill(NULL, model);
+  g_signal_connect(G_OBJECT(model), "value-changed", G_CALLBACK(_depth_model_changed), NULL);
+  g_signal_connect(G_OBJECT(model), "destroy", G_CALLBACK(_depth_model_destroyed), NULL);
+  DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_AI_MODELS_CHANGED, _depth_model_fill, model);
+  dt_gui_box_add(box, model);
+#endif
+  dt_gui_box_add(box, buttons);
+  g_object_set_data(G_OBJECT(box), "depth-range", slider);
   gtk_widget_show_all(box);
   return box;
 }
@@ -7884,6 +7985,7 @@ static void _update_shape_row_state(dt_iop_gui_blend_data_t *bd,
   dt_masks_param_row_editor_t *param_ed =
     param_box ? g_object_get_data(G_OBJECT(param_box), "param-editor") : NULL;
   if(param_ed) _update_param_row_display(param_ed);
+  _depth_polarity_update(bd, pt->formid, (pt->state & DT_MASKS_STATE_INVERSE) != 0);
 }
 
 // defined below (it needs the per-row/-header selection appliers); declared

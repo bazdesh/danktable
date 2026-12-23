@@ -37,6 +37,7 @@
 #include "control/control.h"
 #include "control/jobs.h"
 #include "develop/blend.h"
+#include "develop/blend_gui_internal.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/masks.h"
@@ -375,8 +376,9 @@ static struct
   char entry[DT_DTDATA_ENTRY_LEN];
   _view_place_t place;
   float *depth; // VIEW_SAMPLES a pixel, negative off the picture
-  // painted for this range
+  // painted for this range and polarity
   float range[4];
+  gboolean inverted;
   cairo_surface_t *surface;
 } _view;
 
@@ -526,15 +528,19 @@ static gboolean _view_read(dt_develop_t *dev, cairo_t *cr, const dt_dtdata_ref_t
 }
 
 // black (far) to white (near), with what the range takes tinted yellow, as
-// darktable shows masks. The full range takes everything: no tint then
-static void _view_paint(const float range[4])
+// darktable shows masks. The full range takes everything: no tint then,
+// inverted or not. An inverted mask has the rest tinted
+static void _view_paint(const float range[4], const gboolean inverted)
 {
-  if(_view.surface && !memcmp(_view.range, range, sizeof(_view.range))) return;
+  if(_view.surface && _view.inverted == inverted
+     && !memcmp(_view.range, range, sizeof(_view.range)))
+    return;
   const int width = _view.place.width, height = _view.place.height;
   if(!_view.surface)
     _view.surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
   if(cairo_surface_status(_view.surface) != CAIRO_STATUS_SUCCESS) return;
   memcpy(_view.range, range, sizeof(_view.range));
+  _view.inverted = inverted;
   cairo_surface_flush(_view.surface);
   unsigned char *const data = cairo_image_surface_get_data(_view.surface);
   const int stride = cairo_image_surface_get_stride(_view.surface);
@@ -552,7 +558,8 @@ static void _view_paint(const float range[4])
       {
         const float d = depth[((size_t)y * width + x) * VIEW_SAMPLES + s];
         if(d < 0.0f) continue;
-        const float t = full ? 0.0f : 0.6f * _in_range(d, range);
+        const float in = _in_range(d, range);
+        const float t = full ? 0.0f : 0.6f * (inverted ? 1.0f - in : in);
         gray += d * (1.0f - t);
         tint += t;
         alpha += 1.0f;
@@ -567,7 +574,7 @@ static void _view_paint(const float range[4])
   cairo_surface_mark_dirty(_view.surface);
 }
 
-void dt_masks_depth_view_expose(const dt_iop_module_t *module, cairo_t *cr)
+void dt_masks_depth_view_expose(dt_iop_module_t *module, cairo_t *cr)
 {
   if(!dt_is_valid_maskid(_view_formid) || !module || !module->blend_data) return;
   const dt_iop_gui_blend_data_t *bd = module->blend_data;
@@ -577,7 +584,9 @@ void dt_masks_depth_view_expose(const dt_iop_module_t *module, cairo_t *cr)
   if(!form || !(form->type & DT_MASKS_DEPTH) || !form->points) return;
   const dt_masks_point_depth_t *p = form->points->data;
   if(!_view_read(dev, cr, &p->ref)) return;
-  _view_paint(p->range);
+  dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
+  const dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, _view_formid) : NULL;
+  _view_paint(p->range, pt && (pt->state & DT_MASKS_STATE_INVERSE));
 
   // pixel for pixel, whatever the scale of the canvas
   double sx = 1.0, sy = 1.0;

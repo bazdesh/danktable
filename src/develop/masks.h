@@ -721,7 +721,7 @@ gboolean dt_masks_depth_find_map(const dt_develop_t *dev, dt_dtdata_ref_t *ref);
     it shows while that mask is the one selected in the panel */
 void dt_masks_depth_view_set(const dt_mask_id_t formid);
 dt_mask_id_t dt_masks_depth_view_get(void);
-void dt_masks_depth_view_expose(const dt_iop_module_t *module, cairo_t *cr);
+void dt_masks_depth_view_expose(dt_iop_module_t *module, cairo_t *cr);
 void dt_masks_depth_cleanup(void);
 #ifdef HAVE_AI
 /** is a depth model installed and AI switched on */
