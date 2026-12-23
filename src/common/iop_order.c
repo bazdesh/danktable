@@ -213,6 +213,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {20.0f }, "retouch", 0},
   { {20.9f }, "filminversion", 0},   // scene-referred film inversion, right before exposure
   { {21.0f }, "exposure", 0},
+  { {21.02f }, "glow", 0},          // creative streaks, halation and bloom on scene light
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
@@ -337,6 +338,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {20.0f }, "retouch", 0},
   { {20.9f }, "filminversion", 0},   // scene-referred film inversion, right before exposure
   { {21.0f }, "exposure", 0},
+  { {21.02f }, "glow", 0},          // creative streaks, halation and bloom on scene light
   { {22.0f }, "mask_manager", 0},
   { {23.0f }, "tonemap", 0},
   { {24.0f }, "toneequal", 0},       // last module that need enlarged
@@ -463,6 +465,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "retouch", 0},
   { { 28.0f }, "filminversion", 0 }, // scene-referred film inversion, right before exposure
   { { 28.0f }, "exposure", 0},
+  { { 28.0f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
@@ -590,6 +593,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "retouch", 0},
   { { 28.0f }, "filminversion", 0 }, // scene-referred film inversion, right before exposure
   { { 28.0f }, "exposure", 0},
+  { { 28.0f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
   { { 28.0f }, "mask_manager", 0},
   { { 28.0f }, "tonemap", 0},
   { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
@@ -773,6 +777,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "highlights", "rasterfile", TRUE);
   _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
+  _insert_before_after(iop_order_list, "exposure", "glow", FALSE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)
