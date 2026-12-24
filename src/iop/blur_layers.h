@@ -27,6 +27,10 @@
 // radius and laid over those before it. A pixel's own layer never mixes with
 // what is sharper, so that things in front leave no halo, and the gap they
 // leave in a layer is made up from what is around it. Used by blurs and bokeh
+//
+// where the mask is negative, a pixel is in front of the sharp part. These get
+// layers of their own on top, the most blurred one last, and spread over what
+// is behind them. What they hide is made up first, see dt_blur_layers_behind()
 
 #define BLUR_LAYERS 13 // at most
 
@@ -87,13 +91,15 @@ static inline float dt_blur_layer_boost(const float *const px,
 }
 
 // cut layer k out of the picture. FALSE if nothing is in it. With one layer
-// the mask is not looked at and all is in it
+// the mask is not looked at and all is in it. `front` takes the layer from what
+// is in front of the sharp part
 static inline gboolean dt_blur_layer_cut(dt_blur_layer_t *l,
                                          const float *const restrict in,
                                          const int width,
                                          const int height,
                                          const int k,
                                          const int layers,
+                                         const gboolean front,
                                          const float boost,
                                          const float threshold)
 {
@@ -116,7 +122,14 @@ static inline gboolean dt_blur_layer_cut(dt_blur_layer_t *l,
         {
           const float *const px = in + 4 * ((size_t)j * width + i);
           float a = 1.0f, s = 1.0f;
-          if(layers > 1)
+          if(front)
+          {
+            // all in one layer, and fading in the next one over it. solid
+            // stays 1: nothing is cut off here but by the border
+            const float t = CLIP(-px[3]) * (layers - 1) - (k - 1);
+            a = t <= 0.0f || t >= 2.0f ? 0.0f : MIN(t, 1.0f);
+          }
+          else if(layers > 1)
           {
             const float q = CLIP(px[3]) * (layers - 1) + 0.5f;
             s = CLIP(q - (k - 1.5f));
@@ -180,7 +193,127 @@ static inline void dt_blur_layer_add(const dt_blur_layer_t *l,
   }
 }
 
-// the sharp part comes last
+// the picture without what is blurred in front: the gaps are filled from what is
+// around them, so that something shows through the soft edges there. NULL if
+// nothing is in front, or if there is no memory, then *failed is set. left and top
+// are the place of the picture in the whole one, so that tiles fit together
+static inline float *dt_blur_layers_behind(const float *const restrict in,
+                                           const int width,
+                                           const int height,
+                                           const int left,
+                                           const int top,
+                                           const int layers,
+                                           gboolean *failed)
+{
+  *failed = FALSE;
+  const size_t n = (size_t)width * height;
+  int any = 0;
+  DT_OMP_FOR(reduction(| : any))
+  for(size_t k = 0; k < n; k++) any |= in[4 * k + 3] < 0.0f;
+  if(!any) return NULL;
+
+  // smaller and smaller copies: colors and mask times the weight, the weight
+  float *level[24] = { NULL };
+  int w[24], h[24], levels = 0;
+  for(; levels < 24; levels++)
+  {
+    w[levels] = ((left + width - 1) >> levels) - (left >> levels) + 1;
+    h[levels] = ((top + height - 1) >> levels) - (top >> levels) + 1;
+    level[levels] = dt_alloc_align_float((size_t)5 * w[levels] * h[levels]);
+    if(!level[levels])
+    {
+      *failed = TRUE;
+      break;
+    }
+    if(w[levels] == 1 && h[levels] == 1)
+    {
+      levels++;
+      break;
+    }
+  }
+  float *out = *failed ? NULL : dt_alloc_align_float(4 * n);
+  if(!out)
+  {
+    *failed = TRUE;
+    for(int l = 0; l < 24; l++) dt_free_align(level[l]);
+    return NULL;
+  }
+
+  // what is only a little out of focus stays, and what is next to something in
+  // front has some of its color and goes too
+  const float steps = layers - 1;
+  DT_OMP_FOR()
+  for(int y = 0; y < height; y++)
+    for(int x = 0; x < width; x++)
+    {
+      const size_t k = (size_t)y * width + x;
+      const float *const px = in + 4 * k;
+      float most = 0.0f;
+      for(int j = MAX(y - 2, 0); j <= MIN(y + 2, height - 1); j++)
+        for(int i = MAX(x - 2, 0); i <= MIN(x + 2, width - 1); i++)
+          most = MAX(most, -in[4 * ((size_t)j * width + i) + 3]);
+      const float keep = CLIP(2.0f - most * steps);
+      float *const o = level[0] + 5 * k;
+      for_three_channels(c) o[c] = px[c] * keep;
+      o[3] = MAX(px[3], 0.0f) * keep;
+      o[4] = keep;
+    }
+  for(int l = 1; l < levels; l++)
+  {
+    const int dx = 2 * (left >> l) - (left >> (l - 1)), dy = 2 * (top >> l) - (top >> (l - 1));
+    DT_OMP_FOR()
+    for(int y = 0; y < h[l]; y++)
+      for(int x = 0; x < w[l]; x++)
+      {
+        float sum[5] = { 0.0f };
+        for(int j = MAX(2 * y + dy, 0); j < MIN(2 * y + dy + 2, h[l - 1]); j++)
+          for(int i = MAX(2 * x + dx, 0); i < MIN(2 * x + dx + 2, w[l - 1]); i++)
+            for(int c = 0; c < 5; c++)
+              sum[c] += level[l - 1][5 * ((size_t)j * w[l - 1] + i) + c];
+        const float scale = sum[4] > 1.0f ? 1.0f / sum[4] : 1.0f;
+        for(int c = 0; c < 5; c++)
+          level[l][5 * ((size_t)y * w[l] + x) + c] = sum[c] * scale;
+      }
+  }
+  // and back: each copy fills the gaps of the next larger one
+  for(int l = levels - 2; l >= 0; l--)
+  {
+    const float dx = 0.5f * ((left >> l) & 1) - 0.25f, dy = 0.5f * ((top >> l) & 1) - 0.25f;
+    DT_OMP_FOR()
+    for(int y = 0; y < h[l]; y++)
+    {
+      const float v = CLAMP(0.5f * y + dy, 0.0f, h[l + 1] - 1.0f);
+      const int y0 = (int)v, y1 = MIN(y0 + 1, h[l + 1] - 1);
+      const float fy = v - y0;
+      for(int x = 0; x < w[l]; x++)
+      {
+        float *const o = level[l] + 5 * ((size_t)y * w[l] + x);
+        if(o[4] >= 1.0f) continue;
+        const float u = CLAMP(0.5f * x + dx, 0.0f, w[l + 1] - 1.0f);
+        const int x0 = (int)u, x1 = MIN(x0 + 1, w[l + 1] - 1);
+        const float fx = u - x0, gap = 1.0f - o[4];
+        const float *const row0 = level[l + 1] + 5 * (size_t)y0 * w[l + 1];
+        const float *const row1 = level[l + 1] + 5 * (size_t)y1 * w[l + 1];
+        for(int c = 0; c < 5; c++)
+          o[c] += gap * ((1.0f - fy) * ((1.0f - fx) * row0[5 * x0 + c] + fx * row0[5 * x1 + c])
+                         + fy * ((1.0f - fx) * row1[5 * x0 + c] + fx * row1[5 * x1 + c]));
+      }
+    }
+  }
+  DT_OMP_FOR()
+  for(size_t k = 0; k < n; k++)
+  {
+    const float *const o = level[0] + 5 * k;
+    // nothing but what is in front anywhere: it has to do
+    const float scale = o[4] > 1e-6f ? 1.0f / o[4] : 0.0f;
+    for(int c = 0; c < 4; c++)
+      out[4 * k + c] = scale > 0.0f ? o[c] * scale : c < 3 ? in[4 * k + c] : 0.0f;
+  }
+  for(int l = 0; l < levels; l++) dt_free_align(level[l]);
+  return out;
+}
+
+// the sharp part comes last, but for what is in front of it
 static inline void dt_blur_layer_add_sharp(const float *const restrict in,
                                            float *const restrict out,
                                            const dt_iop_roi_t *const roi_in,

@@ -2805,12 +2805,19 @@ static void _blendop_masks_show_and_edit(GtkGestureSingle *gesture,
   DT_LEAVE_GUI_UPDATE();
 }
 
-// a blend-level color pick: every one belongs to a parametric row's own editor
+static gboolean _depth_picker_apply(dt_iop_module_t *module, GtkWidget *picker);
+static void _update_shape_row_state(dt_iop_gui_blend_data_t *bd,
+                                    GtkWidget *row,
+                                    const dt_masks_point_group_t *pt);
+static GtkWidget *_masks_row_widget(dt_iop_gui_blend_data_t *bd, const dt_mask_id_t formid);
+
+// a blend-level color pick: it belongs to a parametric row's own editor, or to
+// that of a depth mask
 gboolean blend_color_picker_apply(dt_iop_module_t *module,
                                   GtkWidget *picker,
                                   dt_dev_pixelpipe_t *pipe)
 {
-  return _param_row_picker_apply(module, picker, pipe);
+  return _depth_picker_apply(module, picker) || _param_row_picker_apply(module, picker, pipe);
 }
 
 // a parametric element of the module's mask, which a blend colorspace change
@@ -6630,6 +6637,78 @@ static void _depth_polarity_update(dt_iop_gui_blend_data_t *bd,
   g_list_free(kids);
 }
 
+// do the picked distances stay sharp, or are they what the mask takes? The first
+// in a blur that the mask sets the amount of
+static gboolean _depth_pick_is_focus(dt_iop_module_t *module)
+{
+  return (module->flags() & IOP_FLAGS_MASK_SIDES)
+         && (module->blend_params->mask_combine & DEVELOP_COMBINE_MASK_STRENGTH);
+}
+
+// no picker stays on without its button
+static void _depth_picker_destroyed(GtkWidget *picker, dt_iop_module_t *module)
+{
+  if(darktable.lib && dt_iop_color_picker_is_active(picker))
+    dt_iop_color_picker_reset(module, FALSE);
+}
+
+// a box was drawn with the picker of a depth mask: set the range to the
+// distances in it
+static gboolean _depth_picker_apply(dt_iop_module_t *module, GtkWidget *picker)
+{
+  const dt_mask_id_t id = _widget_id(picker, "depth-formid");
+  dt_masks_point_depth_t *p = _depth_point(id);
+  if(!p) return FALSE;
+  DT_GUARD_GUI_UPDATE(TRUE);
+
+  const dt_iop_color_picker_t *inst =
+    g_object_get_data(G_OBJECT(picker), DT_COLOR_PICKER_INSTANCE_KEY);
+  static const dt_pickerbox_t blank = { 0 };
+  float farthest, nearest;
+  if(!inst || !memcmp(inst->pick_box, blank, sizeof(blank))
+     || !dt_masks_depth_pick(darktable.develop->image_storage.id,
+                             dt_masks_get_from_id(darktable.develop, id), inst->pick_box,
+                             &farthest, &nearest))
+    return TRUE;
+
+  const float margin = 0.02f, fade = 0.05f;
+  const float inner[2] = { MAX(0.0f, farthest - margin), MIN(1.0f, nearest + margin) };
+  const gboolean focus = _depth_pick_is_focus(module);
+  // the blur grows all the way to both ends, unless they were set by hand
+  float outer[2] = { focus ? p->range[0] : inner[0] - fade,
+                     focus ? p->range[3] : inner[1] + fade };
+  if(focus && outer[0] >= inner[0]) outer[0] = 0.0f;
+  if(focus && outer[1] <= inner[1]) outer[1] = 1.0f;
+  const float range[4] = { MAX(0.0f, outer[0]), inner[0], inner[1], MIN(1.0f, outer[1]) };
+  const gboolean invert = focus && !_depth_inverted(module, id);
+  if(!memcmp(p->range, range, sizeof(range)) && !invert) return TRUE;
+  memcpy(p->range, range, sizeof(range));
+
+  GtkWidget *slider = g_object_get_data(G_OBJECT(picker), "depth-range");
+  if(slider)
+  {
+    DT_ENTER_GUI_UPDATE();
+    for(int k = 0; k < 4; k++)
+      dtgtk_gradient_slider_multivalue_set_value(DTGTK_GRADIENT_SLIDER(slider), range[k], k);
+    DT_LEAVE_GUI_UPDATE();
+    _depth_slider_tooltip(slider, p->range, _depth_inverted(module, id));
+  }
+  dt_control_queue_redraw_center();
+  // not _invert_element(): its commit rebuilds the panel, and the picker is to
+  // stay on for the next pick
+  dt_masks_form_t *grp = invert ? dt_masks_gui_module_mask_group(module) : NULL;
+  dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, id) : NULL;
+  if(pt) pt->state |= DT_MASKS_STATE_INVERSE;
+  _controls_commit(module);
+  if(pt)
+  {
+    dt_iop_gui_blend_data_t *bd = module->blend_data;
+    _update_shape_row_state(bd, _masks_row_widget(bd, id), pt);
+  }
+  _refresh_lowop_badges(module);
+  return TRUE;
+}
+
 // the controls of depth mask `id`: its range on a slider from black (far) to
 // white (near), the model, a button showing the map on the canvas and one
 // making the map again. NULL when `id` is no depth mask
@@ -6678,7 +6757,23 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
   g_signal_connect(G_OBJECT(again), "clicked", G_CALLBACK(_depth_again_clicked), module);
   dt_gui_box_add(buttons, dt_gui_expand(again));
 #endif
-  GtkWidget *box = dt_gui_vbox(slider);
+  // drawn on the canvas like a color picker's box, but what it reads is the map
+  GtkWidget *row = dt_gui_hbox(dt_gui_expand(slider));
+  GtkWidget *picker =
+    dt_color_picker_new(module, DT_COLOR_PICKER_AREA | DT_COLOR_PICKER_DEFERRED_AREA, row);
+  dt_gui_add_class(picker, "dt_masks_picker");
+  gtk_widget_set_name(picker, "keep-active");
+  gtk_widget_set_valign(picker, GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text(
+    picker, _("click on something in the image or draw a box over it to pick its distance.\n"
+              "with \"amount follows the mask\" in bokeh and blurs it is the focus: what"
+              " you pick stays sharp, and the blur grows in front of it and behind it"
+              " (the mask gets inverted for that).\n"
+              "everywhere else the mask takes what you pick"));
+  g_object_set_data(G_OBJECT(picker), "depth-formid", GINT_TO_POINTER(id));
+  g_object_set_data(G_OBJECT(picker), "depth-range", slider);
+  g_signal_connect(G_OBJECT(picker), "destroy", G_CALLBACK(_depth_picker_destroyed), module);
+  GtkWidget *box = dt_gui_vbox(row);
 #ifdef HAVE_AI
   GtkWidget *model = dt_bauhaus_combobox_new(NULL);
   dt_bauhaus_widget_set_label_text(model, _("model"));
@@ -20382,7 +20477,9 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
          " empty, everything where it is full.\n"
          "give a depth mask a long fade towards the far end, and it works like"
          " distance does.\n"
-         "blurs and bokeh: things get softer the farther away they are.\n"
+         "blurs and bokeh: things get softer the farther they are from what is sharp."
+         " a depth mask can blur in front of it and behind it at once, its picker sets"
+         " the focus.\n"
          "glow: far lights get a bigger glow, and it stays behind what is near.\n"
          "slower than with a plain mask"));
     g_signal_connect(G_OBJECT(bd->mask_strength_check), "toggled",

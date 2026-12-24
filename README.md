@@ -22,6 +22,7 @@ now it also comes with new features/sliders - *luma grain and sparkle* (allows y
 <img width="346" height="470" alt="image" src="https://github.com/user-attachments/assets/291db4bc-95ff-4f6e-8438-d5de89a08951" /><img width="346" height="652" alt="image" src="https://github.com/user-attachments/assets/b622ba13-d081-46f4-a776-8921d820ab99" />
 
 ### depth mask
++ *picker* next to the range slider - click on something and the mask takes its distance. in blurs and bokeh with *amount follows the mask* its a click to focus - what you click stays sharp, everything in front and behind gets blurred
 + *mask the input* checkbox in the masks panel - the mask limits what goes into the module instead of what comes out, so a glow or blur from the background can spill over whats in front of it (works great with the depth mask for haze)
 + *amount follows the mask* checkbox in the masks panel - makes it so that the mask dictates the amount for blurs, bokeh and glow modules, to make it much much more natural. in glow the far lights get a bigger glow and it stays behind whats near. (its one or the other; both options also work with other masks, not just the depth ones - good for blurs/bokeh/glow)
 <img width="1276" height="1054" alt="image" src="https://github.com/user-attachments/assets/72239b5f-3da8-4fe2-a546-c9d0c622bade" />

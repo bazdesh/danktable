@@ -96,6 +96,7 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_INPUT_SPECIFIC_COPY = 1 << 22, // copy as part of history only between non-raws, or raws of one camera model
   IOP_FLAGS_MASK_STRENGTH = 1 << 28,     // a mask can set how strong the module works at each pixel (danktable only)
   IOP_FLAGS_MASK_STRENGTH_ON = 1 << 29,  // ... and does unless switched off
+  IOP_FLAGS_MASK_SIDES = 1 << 30,        // ... and it wants to know what is in front of the sharp part
 } dt_iop_flags_t;
 
 /** status of a module*/

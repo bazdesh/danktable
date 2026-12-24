@@ -274,14 +274,13 @@ static int _depth_get_points_border(dt_develop_t *const dev,
   return 0;
 }
 
-static int _depth_get_mask_roi(const dt_iop_module_t *const module,
-                               const dt_dev_pixelpipe_iop_t *const piece,
-                               dt_masks_form_t *const form,
-                               const dt_iop_roi_t *const roi,
-                               float *const buffer,
-                               dt_masks_extent_t *const extent)
+static int _depth_range_roi(const dt_iop_module_t *const module,
+                            const dt_dev_pixelpipe_iop_t *const piece,
+                            const dt_masks_form_t *const form,
+                            const float range[4],
+                            const dt_iop_roi_t *const roi,
+                            float *const buffer)
 {
-  if(!form->points) return 0;
   const dt_masks_point_depth_t p = *(dt_masks_point_depth_t *)form->points->data;
 
   _depth_map_t *m = _map_get(piece->pipe->image.id, &p.ref);
@@ -344,13 +343,144 @@ static int _depth_get_mask_roi(const dt_iop_module_t *const module,
       const float w01 = (grid - ii) * jj * norm, w11 = ii * jj * norm;
       const float x = a[0] * w00 + a[2] * w10 + b[0] * w01 + b[2] * w11;
       const float y = a[1] * w00 + a[3] * w10 + b[1] * w01 + b[3] * w11;
-      buffer[(size_t)j * w + i] = _sample_range(m, x / wd, y / ht, mu, mv, p.range);
+      buffer[(size_t)j * w + i] = _sample_range(m, x / wd, y / ht, mu, mv, range);
     }
   }
 
   _map_release(m);
   dt_free_align(points);
   return 1;
+}
+
+static int _depth_get_mask_roi(const dt_iop_module_t *const module,
+                               const dt_dev_pixelpipe_iop_t *const piece,
+                               dt_masks_form_t *const form,
+                               const dt_iop_roi_t *const roi,
+                               float *const buffer,
+                               dt_masks_extent_t *const extent)
+{
+  if(!form->points) return 0;
+  const dt_masks_point_depth_t *p = form->points->data;
+  const float range[4] = { p->range[0], p->range[1], p->range[2], p->range[3] };
+  return _depth_range_roi(module, piece, form, range, roi, buffer);
+}
+
+// ---- what is in front ----
+
+// the first depth mask in use in a group or the groups in it, and whether it
+// is inverted in the end
+static const dt_masks_form_t *_find_depth(GList *forms,
+                                          const dt_masks_form_t *grp,
+                                          gboolean *inverted,
+                                          const int level)
+{
+  if(!grp || level > 8) return NULL;
+  const gboolean outer = *inverted;
+  gboolean own = outer;
+  for(const GList *l = grp->points; l; l = g_list_next(l))
+  {
+    const dt_masks_point_group_t *pt = l->data;
+    if(dt_masks_point_is_marker(pt))
+    {
+      if(pt->state & (DT_MASKS_STATE_OP_DISABLE | DT_MASKS_STATE_DISABLE)) return NULL;
+      if(pt->state & DT_MASKS_STATE_OP_INVERT) own = !own;
+      continue;
+    }
+    if(pt->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
+    const dt_masks_form_t *form = dt_masks_get_from_id_ext(forms, pt->formid);
+    if(!form || form == grp) continue;
+    *inverted = (pt->state & DT_MASKS_STATE_INVERSE) ? !own : own;
+    if((form->type & DT_MASKS_DEPTH) && form->points) return form;
+    if(form->type & DT_MASKS_GROUP)
+    {
+      const dt_masks_form_t *found = _find_depth(forms, form, inverted, level + 1);
+      if(found) return found;
+    }
+  }
+  *inverted = outer;
+  return NULL;
+}
+
+float *dt_masks_depth_in_front(const dt_iop_module_t *module,
+                               const dt_dev_pixelpipe_iop_t *piece,
+                               const dt_masks_form_t *grp,
+                               const gboolean inverted,
+                               const dt_iop_roi_t *roi)
+{
+  gboolean inv = inverted;
+  const dt_masks_form_t *form = _find_depth(piece->pipe->forms, grp, &inv, 0);
+  if(!form) return NULL;
+  const float *const r = ((dt_masks_point_depth_t *)form->points->data)->range;
+
+  // the distance in the middle of what the mask leaves out
+  float middle = 2.0f;
+  if(inv)
+    middle = 0.5f * (r[1] + r[2]);
+  else if(r[1] > 0.0f && r[2] >= 1.0f)
+    middle = -1.0f; // only far things are left out: all else is in front
+  if(middle > 1.0f) return NULL;
+
+  float *front = dt_alloc_align_float((size_t)roi->width * roi->height);
+  if(!front) return NULL;
+  const float nearer[4] = { middle, middle, 1.0f, 1.0f };
+  if(_depth_range_roi(module, piece, form, nearer, roi, front)) return front;
+  dt_free_align(front);
+  return NULL;
+}
+
+static int _compare_depth(const void *a, const void *b)
+{
+  return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b;
+}
+
+gboolean dt_masks_depth_pick(const dt_imgid_t imgid,
+                             const dt_masks_form_t *form,
+                             const dt_pickerbox_t box,
+                             float *farthest,
+                             float *nearest)
+{
+  if(!form || !(form->type & DT_MASKS_DEPTH) || !form->points) return FALSE;
+  _depth_map_t *m = _map_get(imgid, &((dt_masks_point_depth_t *)form->points->data)->ref);
+  if(!m) return FALSE;
+
+  float x0 = 1.0f, y0 = 1.0f, x1 = 0.0f, y1 = 0.0f;
+  for(int k = 0; k < 8; k += 2)
+  {
+    x0 = MIN(x0, box[k]);
+    x1 = MAX(x1, box[k]);
+    y0 = MIN(y0, box[k + 1]);
+    y1 = MAX(y1, box[k + 1]);
+  }
+  // a click makes a small box. It is meant for what is under the pointer, not for
+  // what is next to it too
+  const gboolean click =
+    MAX((x1 - x0) * m->width, (y1 - y0) * m->height) < 0.045f * MAX(m->width, m->height);
+  if(click)
+  {
+    const float dx = 0.4f * (x1 - x0), dy = 0.4f * (y1 - y0);
+    x0 += dx;
+    x1 -= dx;
+    y0 += dy;
+    y1 -= dy;
+  }
+  // the middles of 32 x 32 fields are plenty
+  uint16_t v[32 * 32];
+  int n = 0;
+  for(int j = 0; j < 32; j++)
+    for(int i = 0; i < 32; i++)
+    {
+      float x, y;
+      if(_map_position(m, x0 + (x1 - x0) * (i + 0.5f) / 32, y0 + (y1 - y0) * (j + 0.5f) / 32,
+                       0.0f, 0.0f, &x, &y))
+        v[n++] = m->pixels[(size_t)(y + 0.5f) * m->width + (size_t)(x + 0.5f)];
+    }
+  _map_release(m);
+  if(n == 0) return FALSE;
+  qsort(v, n, sizeof(uint16_t), _compare_depth);
+  const int cut = click ? n / 2 : n / 10;
+  *farthest = v[cut] / 65535.0f;
+  *nearest = v[MAX(cut, n - 1 - cut)] / 65535.0f;
+  return TRUE;
 }
 
 // ---- the map shown on the canvas ----

@@ -100,7 +100,7 @@ const char **description(dt_iop_module_t *self)
 int flags()
 {
   return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
-         | IOP_FLAGS_MASK_STRENGTH;
+         | IOP_FLAGS_MASK_STRENGTH | IOP_FLAGS_MASK_SIDES;
 }
 
 
@@ -145,7 +145,7 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->align = 1;
   if(dt_develop_blend_mask_sets_strength(self, piece))
   {
-    tiling->factor = 5.0f;
+    tiling->factor = 8.0f;
     tiling->overlap = 2 * radius;
   }
 }
@@ -580,26 +580,37 @@ static gboolean _blur_by_mask(const dt_iop_blurs_params_t *p,
   const gboolean gauss = p->type == DT_BLUR_GAUSSIAN;
 
   dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
-  for(int k = layers - 1; k > 0; k--)
-  {
-    const float r = (float)radius * k / (layers - 1);
-    // as wide as the plain gaussian blur at the full radius
-    const float sigma = (radius - 1) / (2.0f * sqrtf(2.0f)) * k / (layers - 1);
-    const int shrink = gauss ? MAX(1, (int)(sigma / MASK_GAUSS_SIGMA))
-                             : MAX(1, (int)ceilf(r / MASK_LENS_RADIUS));
-    dt_blur_layer_t l = { 0 };
-    gboolean ok = dt_blur_layer_alloc(&l, width, height, shrink, 0, 0);
-    if(ok && dt_blur_layer_cut(&l, in, width, height, k, layers, 0.0f, 0.0f))
-    {
-      ok = gauss ? _blur_layer_gauss(&l, sigma) : _blur_layer_shape(&l, p, r);
-      if(ok) dt_blur_layer_add(&l, out, roi_out, ox, oy);
-    }
-    dt_blur_layer_free(&l);
-    if(!ok) return FALSE;
-  }
+  gboolean failed = FALSE;
+  float *const behind = dt_blur_layers_behind(in, width, height, roi_in->x, roi_in->y, layers, &failed);
+  const float *const from = behind ? behind : in;
 
-  dt_blur_layer_add_sharp(in, out, roi_in, roi_out, layers);
-  return TRUE;
+  // from the back to the front: what is behind the sharp part, that part, and
+  // what is in front of it
+  for(int step = 0; step < (behind ? 2 : 1) && !failed; step++)
+  {
+    for(int n = 1; n < layers && !failed; n++)
+    {
+      const int k = step ? n : layers - n;
+      const float r = (float)radius * k / (layers - 1);
+      // as wide as the plain gaussian blur at the full radius
+      const float sigma = (radius - 1) / (2.0f * sqrtf(2.0f)) * k / (layers - 1);
+      const int shrink = gauss ? MAX(1, (int)(sigma / MASK_GAUSS_SIGMA))
+                               : MAX(1, (int)ceilf(r / MASK_LENS_RADIUS));
+      dt_blur_layer_t l = { 0 };
+      failed = !dt_blur_layer_alloc(&l, width, height, shrink, 0, 0);
+      if(!failed
+         && dt_blur_layer_cut(&l, step ? in : from, width, height, k, layers, step == 1,
+                              0.0f, 0.0f))
+      {
+        failed = !(gauss ? _blur_layer_gauss(&l, sigma) : _blur_layer_shape(&l, p, r));
+        if(!failed) dt_blur_layer_add(&l, out, roi_out, ox, oy);
+      }
+      dt_blur_layer_free(&l);
+    }
+    if(step == 0 && !failed) dt_blur_layer_add_sharp(from, out, roi_in, roi_out, layers);
+  }
+  dt_free_align(behind);
+  return !failed;
 }
 
 #if 0

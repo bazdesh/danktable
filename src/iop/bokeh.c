@@ -90,7 +90,7 @@ const char **description(dt_iop_module_t *self)
 int flags()
 {
   return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
-         | IOP_FLAGS_MASK_STRENGTH | IOP_FLAGS_MASK_STRENGTH_ON;
+         | IOP_FLAGS_MASK_STRENGTH | IOP_FLAGS_MASK_STRENGTH_ON | IOP_FLAGS_MASK_SIDES;
 }
 
 int default_group()
@@ -175,7 +175,8 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  tiling->factor = 5.0f;
+  // the last three only if something is in front of the sharp part
+  tiling->factor = 8.0f;
   tiling->maxbuf = 1.0f;
   tiling->overhead = 0;
   tiling->overlap = 2 * _extent(piece->data, piece, roi_in->scale);
@@ -559,38 +560,51 @@ void process(dt_iop_module_t *self,
   const int layers = follow ? dt_blur_layers((int)roundf(radius)) : 1;
 
   dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
-  for(int k = layers - 1; k > (follow ? 0 : -1); k--)
+  gboolean failed = FALSE;
+  float *const behind = follow
+    ? dt_blur_layers_behind(in, roi_in->width, roi_in->height, roi_in->x, roi_in->y, layers, &failed)
+    : NULL;
+  const float *const from = behind ? behind : in;
+
+  // from the back to the front: what is behind the sharp part, that part, and
+  // what is in front of it
+  const int least = follow ? 1 : 0;
+  for(int step = 0; step < (behind ? 2 : 1) && !failed; step++)
   {
-    const float part = follow ? (float)k / (layers - 1) : 1.0f;
-    const float r = MAX(0.7f, radius * part);
-    const int most = k == layers - 1 ? BOKEH_RADIUS : BOKEH_RADIUS_NEAR;
-    const int shrink = MAX(1, (int)ceilf(r / most));
-    // the same pixels of the photo go together in any view of it
-    const int phase_x = roi_in->x % shrink, phase_y = roi_in->y % shrink;
-    const _place_t place = { .x0 = (roi_in->x - phase_x - half_width) / corner,
-                             .y0 = (roi_in->y - phase_y - half_height) / corner,
-                             .step = shrink / corner,
-                             .column = roi_in->x / shrink,
-                             .row = roi_in->y / shrink };
-    dt_blur_layer_t l = { 0 };
-    gboolean ok =
-      dt_blur_layer_alloc(&l, roi_in->width, roi_in->height, shrink, phase_x, phase_y);
-    if(ok
-       && dt_blur_layer_cut(&l, in, roi_in->width, roi_in->height, k, layers,
-                            d->boost * part, d->threshold))
+    for(int n = least; n < layers && !failed; n++)
     {
-      ok = _spread_layer(&l, d, r, &place, !follow);
-      if(ok) dt_blur_layer_add(&l, out, roi_out, ox, oy);
+      const int k = step ? n : layers - 1 - (n - least);
+      const float part = follow ? (float)k / (layers - 1) : 1.0f;
+      const float r = MAX(0.7f, radius * part);
+      const int most = k == layers - 1 ? BOKEH_RADIUS : BOKEH_RADIUS_NEAR;
+      const int shrink = MAX(1, (int)ceilf(r / most));
+      // the same pixels of the photo go together in any view of it
+      const int phase_x = roi_in->x % shrink, phase_y = roi_in->y % shrink;
+      const _place_t place = { .x0 = (roi_in->x - phase_x - half_width) / corner,
+                               .y0 = (roi_in->y - phase_y - half_height) / corner,
+                               .step = shrink / corner,
+                               .column = roi_in->x / shrink,
+                               .row = roi_in->y / shrink };
+      dt_blur_layer_t l = { 0 };
+      failed = !dt_blur_layer_alloc(&l, roi_in->width, roi_in->height, shrink, phase_x, phase_y);
+      if(!failed
+         && dt_blur_layer_cut(&l, step ? in : from, roi_in->width, roi_in->height, k, layers,
+                              step == 1, d->boost * part, d->threshold))
+      {
+        failed = !_spread_layer(&l, d, r, &place, !follow);
+        if(!failed) dt_blur_layer_add(&l, out, roi_out, ox, oy);
+      }
+      dt_blur_layer_free(&l);
     }
-    dt_blur_layer_free(&l);
-    if(!ok)
-    {
-      dt_print(DT_DEBUG_ALWAYS, "[bokeh] out of memory");
-      dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
-      return;
-    }
+    if(follow && step == 0 && !failed)
+      dt_blur_layer_add_sharp(from, out, roi_in, roi_out, layers);
   }
-  if(follow) dt_blur_layer_add_sharp(in, out, roi_in, roi_out, layers);
+  dt_free_align(behind);
+  if(failed)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[bokeh] out of memory");
+    dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
+  }
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
