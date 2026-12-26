@@ -1110,6 +1110,24 @@ void expose(dt_view_t *self,
   cairo_save(cri);
   cairo_clip(cri);
 
+  dt_iop_module_t *dmod = dev->gui_module;
+
+  // display mask if we have a current module activated
+  const gboolean display_masks =
+    dmod && dmod->enabled && dt_dev_modulegroups_test_activated(darktable.develop);
+
+  // the depth map of the depth mask being set up, below the boxes of the pickers:
+  // one of them picks from it
+  if(display_masks)
+  {
+    // shifted onto the image as the masks below are
+    cairo_save(cri);
+    cairo_translate(cri, CLAMP((zoom_x - zoom_x_vp) * wd, -1.5f, 1.5f),
+                    CLAMP((zoom_y - zoom_y_vp) * ht, -1.5f, 1.5f));
+    dt_masks_depth_view_expose(dmod, cri);
+    cairo_restore(cri);
+  }
+
   // Displaying sample areas if enabled
   if(darktable.lib->proxy.colorpicker.live_samples
      && (darktable.lib->proxy.colorpicker.display_samples
@@ -1141,23 +1159,6 @@ void expose(dt_view_t *self,
   }
 
   cairo_restore(cri);
-
-  dt_iop_module_t *dmod = dev->gui_module;
-
-  // display mask if we have a current module activated
-  const gboolean display_masks =
-    dmod && dmod->enabled && dt_dev_modulegroups_test_activated(darktable.develop);
-
-  // the depth map of the depth mask being set up
-  if(display_masks)
-  {
-    // shifted onto the image as the masks below are
-    cairo_save(cri);
-    cairo_translate(cri, CLAMP((zoom_x - zoom_x_vp) * wd, -1.5f, 1.5f),
-                    CLAMP((zoom_y - zoom_y_vp) * ht, -1.5f, 1.5f));
-    dt_masks_depth_view_expose(dmod, cri);
-    cairo_restore(cri);
-  }
 
   // the import menu's preview shows even while this module's mask is hidden
   if((dev->form_visible && display_masks)

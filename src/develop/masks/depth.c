@@ -202,28 +202,42 @@ static inline void _weights(const float t, float w[5])
 // the range is applied to the map's own pixels and only its result is
 // blended. The other way round, the edge of something near would pass through
 // every distance behind it, and show up as an outline in a range back there
+//
+// `step` is how far apart the pixels read are, for a picture smaller than the
+// map. `gray` gets the distance itself, for the view
 static inline float _sample_range(const _depth_map_t *const m,
-                                  const float u,
-                                  const float v,
-                                  const float mu,
-                                  const float mv,
-                                  const float r[4])
+                                  const float x,
+                                  const float y,
+                                  const int step,
+                                  const float r[4],
+                                  float *const gray)
 {
-  float x, y, wx[5], wy[5];
-  if(!_map_position(m, u, v, mu, mv, &x, &y)) return 0.0f;
+  float wx[5], wy[5];
   const int cx = (int)(x + 0.5f), cy = (int)(y + 0.5f);
-  _weights(x - cx, wx);
-  _weights(y - cy, wy);
-  float sum = 0.0f;
+  _weights((x - cx) / step, wx);
+  _weights((y - cy) / step, wy);
+  float sum = 0.0f, mean = 0.0f;
   for(int j = 0; j < 5; j++)
   {
     const uint16_t *const row =
-      m->pixels + (size_t)CLAMP(cy + j - 2, 0, m->height - 1) * m->width;
+      m->pixels + (size_t)CLAMP(cy + (j - 2) * step, 0, m->height - 1) * m->width;
     for(int i = 0; i < 5; i++)
-      sum += wy[j] * wx[i]
-             * _in_range(row[CLAMP(cx + i - 2, 0, m->width - 1)] / 65535.0f, r);
+    {
+      const float d = row[CLAMP(cx + (i - 2) * step, 0, m->width - 1)] / 65535.0f;
+      const float part = wy[j] * wx[i], in = _in_range(d, r);
+      sum += part * in;
+      mean += part * d;
+    }
   }
+  if(gray) *gray = mean;
   return CLIP(sum);
+}
+
+// the pixels to read for a picture that has `ratio` of the map's pixels to one
+// of its own
+static inline int _sample_step(const float ratio)
+{
+  return CLAMP((int)ceilf(ratio / 2.5f), 1, 64);
 }
 
 // ---- the form ----
@@ -329,6 +343,7 @@ static int _depth_range_roi(const dt_iop_module_t *const module,
   const float wd = piece->pipe->iwidth, ht = piece->pipe->iheight;
   const float mu = grid * iscale / wd, mv = grid * iscale / ht;
   const float norm = 1.0f / (grid * grid);
+  const int step = _sample_step(m->width * iscale / wd);
 
   DT_OMP_FOR()
   for(int j = 0; j < h; j++)
@@ -343,7 +358,10 @@ static int _depth_range_roi(const dt_iop_module_t *const module,
       const float w01 = (grid - ii) * jj * norm, w11 = ii * jj * norm;
       const float x = a[0] * w00 + a[2] * w10 + b[0] * w01 + b[2] * w11;
       const float y = a[1] * w00 + a[3] * w10 + b[1] * w01 + b[3] * w11;
-      buffer[(size_t)j * w + i] = _sample_range(m, x / wd, y / ht, mu, mv, range);
+      float mx, my;
+      buffer[(size_t)j * w + i] = _map_position(m, x / wd, y / ht, mu, mv, &mx, &my)
+        ? _sample_range(m, mx, my, step, range, NULL)
+        : 0.0f;
     }
   }
 
@@ -488,11 +506,11 @@ gboolean dt_masks_depth_pick(const dt_imgid_t imgid,
 // the form whose map the panel asked to see
 static dt_mask_id_t _view_formid = INVALID_MASKID;
 
-// the part of the map in view, read at the pixels of the screen, so that it is
-// as sharp as the image at any zoom. Kept while the view and the geometry stay,
-// so a drag of the range only paints it again. gui thread only
-#define VIEW_SAMPLES 4 // per pixel, averaged for smooth edges
-#define VIEW_GRID 8    // positions are worked out this far apart
+// the map in view, read as the mask reads it, so that its edges look as they are
+// in the mask. Where each pixel of the screen lies in it is kept while the view
+// and the geometry stay, so a drag of the range only paints it again. gui thread
+// only
+#define VIEW_GRID 8 // positions are worked out this far apart
 
 typedef struct _view_place_t
 {
@@ -505,7 +523,9 @@ static struct
 {
   char entry[DT_DTDATA_ENTRY_LEN];
   _view_place_t place;
-  float *depth; // VIEW_SAMPLES a pixel, negative off the picture
+  _depth_map_t *map;
+  float *position; // in the map, two a pixel, negative off the picture
+  int step;        // see _sample_range()
   // painted for this range and polarity
   float range[4];
   gboolean inverted;
@@ -527,7 +547,8 @@ dt_mask_id_t dt_masks_depth_view_get(void)
 static void _view_clear(void)
 {
   if(_view.surface) cairo_surface_destroy(_view.surface);
-  dt_free_align(_view.depth);
+  dt_free_align(_view.position);
+  if(_view.map) _map_release(_view.map);
   memset(&_view, 0, sizeof(_view));
 }
 
@@ -591,7 +612,7 @@ static gboolean _view_read(dt_develop_t *dev, cairo_t *cr, const dt_dtdata_ref_t
 {
   _view_place_t p;
   if(!_view_place(dev, cr, &p)) return FALSE;
-  if(_view.depth && !memcmp(&_view.place, &p, sizeof(p)) && !strcmp(_view.entry, ref->entry))
+  if(_view.position && !memcmp(&_view.place, &p, sizeof(p)) && !strcmp(_view.entry, ref->entry))
     return TRUE;
 
   _view_clear();
@@ -602,8 +623,8 @@ static gboolean _view_read(dt_develop_t *dev, cairo_t *cr, const dt_dtdata_ref_t
   const int w = p.width, h = p.height;
   const int gw = w / VIEW_GRID + 2, gh = h / VIEW_GRID + 2;
   float *points = dt_alloc_align_float((size_t)2 * gw * gh);
-  float *depth = dt_alloc_align_float((size_t)VIEW_SAMPLES * w * h);
-  gboolean ok = points && depth;
+  float *position = dt_alloc_align_float((size_t)2 * w * h);
+  gboolean ok = points && position;
   if(ok)
   {
     DT_OMP_FOR(collapse(2))
@@ -621,40 +642,38 @@ static gboolean _view_read(dt_develop_t *dev, cairo_t *cr, const dt_dtdata_ref_t
   const float iw = dev->preview_pipe->iwidth, ih = dev->preview_pipe->iheight;
   if(ok && iw > 0 && ih > 0)
   {
-    static const float ox[VIEW_SAMPLES] = { 0.25f, 0.75f, 0.25f, 0.75f };
-    static const float oy[VIEW_SAMPLES] = { 0.25f, 0.25f, 0.75f, 0.75f };
     DT_OMP_FOR()
     for(int y = 0; y < h; y++)
       for(int x = 0; x < w; x++)
-        for(int s = 0; s < VIEW_SAMPLES; s++)
-        {
-          float *const out = depth + ((size_t)y * w + x) * VIEW_SAMPLES + s;
-          *out = -1.0f;
-          // off the picture, on the last pixels around it
-          const double px = (p.x + x + ox[s] - p.x0) / p.scale;
-          const double py = (p.y + y + oy[s] - p.y0) / p.scale;
-          if(px < 0.0 || py < 0.0 || px >= wd || py >= ht) continue;
-          const float *const a = points + 2 * ((size_t)(y / VIEW_GRID) * gw + x / VIEW_GRID);
-          const float *const b = a + 2 * (size_t)gw;
-          const float fx = (x % VIEW_GRID + ox[s]) / VIEW_GRID;
-          const float fy = (y % VIEW_GRID + oy[s]) / VIEW_GRID;
-          const float u = (a[0] * (1.0f - fx) + a[2] * fx) * (1.0f - fy)
-                          + (b[0] * (1.0f - fx) + b[2] * fx) * fy;
-          const float v = (a[1] * (1.0f - fx) + a[3] * fx) * (1.0f - fy)
-                          + (b[1] * (1.0f - fx) + b[3] * fx) * fy;
-          float mx, my;
-          if(_map_position(m, u / iw, v / ih, 0.0f, 0.0f, &mx, &my))
-            *out = m->pixels[(size_t)(my + 0.5f) * m->width + (size_t)(mx + 0.5f)] / 65535.0f;
-        }
-    _view.depth = depth;
+      {
+        float *const out = position + 2 * ((size_t)y * w + x);
+        out[0] = out[1] = -1.0f;
+        // off the picture, on the last pixels around it
+        const double px = (p.x + x + 0.5 - p.x0) / p.scale;
+        const double py = (p.y + y + 0.5 - p.y0) / p.scale;
+        if(px < 0.0 || py < 0.0 || px >= wd || py >= ht) continue;
+        const float *const a = points + 2 * ((size_t)(y / VIEW_GRID) * gw + x / VIEW_GRID);
+        const float *const b = a + 2 * (size_t)gw;
+        const float fx = (x % VIEW_GRID + 0.5f) / VIEW_GRID;
+        const float fy = (y % VIEW_GRID + 0.5f) / VIEW_GRID;
+        const float u = (a[0] * (1.0f - fx) + a[2] * fx) * (1.0f - fy)
+                        + (b[0] * (1.0f - fx) + b[2] * fx) * fy;
+        const float v = (a[1] * (1.0f - fx) + a[3] * fx) * (1.0f - fy)
+                        + (b[1] * (1.0f - fx) + b[3] * fx) * fy;
+        _map_position(m, u / iw, v / ih, 0.0f, 0.0f, &out[0], &out[1]);
+      }
+    _view.position = position;
+    _view.map = m;
+    _view.step = _sample_step(m->width / (iw * p.scale));
     _view.place = p;
     g_strlcpy(_view.entry, ref->entry, sizeof(_view.entry));
-    depth = NULL;
+    position = NULL;
+    m = NULL;
   }
   dt_free_align(points);
-  dt_free_align(depth);
-  _map_release(m);
-  return _view.depth != NULL;
+  dt_free_align(position);
+  if(m) _map_release(m);
+  return _view.position != NULL;
 }
 
 // black (far) to white (near), with what the range takes tinted yellow, as
@@ -675,7 +694,9 @@ static void _view_paint(const float range[4], const gboolean inverted)
   unsigned char *const data = cairo_image_surface_get_data(_view.surface);
   const int stride = cairo_image_surface_get_stride(_view.surface);
   const gboolean full = dt_masks_depth_is_full_range(range);
-  const float *const depth = _view.depth;
+  const _depth_map_t *const m = _view.map;
+  const float *const position = _view.position;
+  const int step = _view.step;
 
   DT_OMP_FOR()
   for(int y = 0; y < height; y++)
@@ -683,22 +704,19 @@ static void _view_paint(const float range[4], const gboolean inverted)
     unsigned char *const row = data + (size_t)y * stride;
     for(int x = 0; x < width; x++)
     {
+      const float *const at = position + 2 * ((size_t)y * width + x);
       float gray = 0.0f, tint = 0.0f, alpha = 0.0f;
-      for(int s = 0; s < VIEW_SAMPLES; s++)
+      if(at[0] >= 0.0f)
       {
-        const float d = depth[((size_t)y * width + x) * VIEW_SAMPLES + s];
-        if(d < 0.0f) continue;
-        const float in = _in_range(d, range);
-        const float t = full ? 0.0f : 0.6f * (inverted ? 1.0f - in : in);
-        gray += d * (1.0f - t);
-        tint += t;
-        alpha += 1.0f;
+        const float in = _sample_range(m, at[0], at[1], step, range, &gray);
+        tint = full ? 0.0f : 0.6f * (inverted ? 1.0f - in : in);
+        gray *= 1.0f - tint;
+        alpha = 1.0f;
       }
-      const float n = 255.0f / VIEW_SAMPLES;
-      row[x * 4 + 0] = (unsigned char)(n * gray + 0.5f);                  // B
-      row[x * 4 + 1] = (unsigned char)(n * (gray + 0.85f * tint) + 0.5f); // G
-      row[x * 4 + 2] = (unsigned char)(n * (gray + tint) + 0.5f);         // R
-      row[x * 4 + 3] = (unsigned char)(n * alpha + 0.5f);
+      row[x * 4 + 0] = (unsigned char)(255.0f * gray + 0.5f);                  // B
+      row[x * 4 + 1] = (unsigned char)(255.0f * (gray + 0.85f * tint) + 0.5f); // G
+      row[x * 4 + 2] = (unsigned char)(255.0f * (gray + tint) + 0.5f);         // R
+      row[x * 4 + 3] = (unsigned char)(255.0f * alpha);
     }
   }
   cairo_surface_mark_dirty(_view.surface);

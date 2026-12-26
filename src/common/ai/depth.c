@@ -120,13 +120,15 @@ static float *_prepare(const uint8_t *const restrict rgb,
   return out;
 }
 
-// the weights of the four pixels around a position (Catmull-Rom)
+// the weights of the four pixels around a position (Mitchell). A bit softer than
+// others, or slanted edges get stairs as large as the model's pixels
 static inline void _cubic(const float t, float w[4])
 {
-  w[0] = ((-0.5f * t + 1.0f) * t - 0.5f) * t;
-  w[1] = (1.5f * t - 2.5f) * t * t + 1.0f;
-  w[2] = ((-1.5f * t + 2.0f) * t + 0.5f) * t;
-  w[3] = (0.5f * t - 0.5f) * t * t;
+  const float s = 1.0f - t;
+  w[0] = (7.0f * s - 6.0f) * s * s / 18.0f;
+  w[1] = ((21.0f * t - 36.0f) * t * t + 16.0f) / 18.0f;
+  w[2] = ((21.0f * s - 36.0f) * s * s + 16.0f) / 18.0f;
+  w[3] = (7.0f * t - 6.0f) * t * t / 18.0f;
 }
 
 // the model's map at the size of the picture, still with its soft edges
@@ -209,10 +211,39 @@ static gboolean _harden_edges(float *const restrict d,
   return TRUE;
 }
 
+// how much more alike the other side has to look before a pixel goes there. A
+// pixel in the middle of a fade between near and far can go easily. One that the
+// model clearly put on a side stays, or thin things like wires would go
+static void _certainty(const float *const restrict d,
+                       float *const restrict sure,
+                       const int w,
+                       const int h,
+                       const int radius)
+{
+  DT_OMP_FOR()
+  for(int y = 0; y < h; y++)
+    for(int x = 0; x < w; x++)
+    {
+      const float v = d[(size_t)y * w + x];
+      float lo = v, hi = v;
+      for(int j = MAX(y - radius, 0); j <= MIN(y + radius, h - 1); j++)
+        for(int i = MAX(x - radius, 0); i <= MIN(x + radius, w - 1); i++)
+        {
+          const float t = d[(size_t)j * w + i];
+          lo = fminf(lo, t);
+          hi = fmaxf(hi, t);
+        }
+      // 0 in the middle, 1 at either side
+      const float t = hi - lo > 1e-6f ? 2.0f * (v - lo) / (hi - lo) - 1.0f : 1.0f;
+      sure[(size_t)y * w + x] = expf(4.0f * t * t);
+    }
+}
+
 // put the edges of the map where the picture has them: a pixel close to one
 // goes to the side whose pixels nearby look more like it. Where both look the
 // same it stays where the model put it
 static gboolean _fit_edges(float *const restrict d,
+                           const float *const restrict sure,
                            const uint8_t *const restrict rgb,
                            const int w,
                            const int h,
@@ -262,7 +293,7 @@ static gboolean _fit_edges(float *const restrict d,
             sum[side] += t * tmp[q];
           }
         const int side = tmp[k] > mid;
-        if(weight[1 - side] > 1.15f * weight[side]) d[k] = sum[1 - side] / weight[1 - side];
+        if(weight[1 - side] > 1.15f * sure[k] * weight[side]) d[k] = sum[1 - side] / weight[1 - side];
       }
   }
 
@@ -297,7 +328,7 @@ static gboolean _fit_edges(float *const restrict d,
           sum[v > mid] += v;
         }
       const int side = tmp[k] > mid;
-      if(count[1 - side] > count[side]) d[k] = sum[1 - side] / count[1 - side];
+      if(count[1 - side] > sure[k] * count[side]) d[k] = sum[1 - side] / count[1 - side];
     }
   g_free(tmp);
   return TRUE;
@@ -395,9 +426,13 @@ float *dt_depth_run(const uint8_t *rgb,
       const double start = dt_get_wtime();
       // how many pixels of the picture one of the model's covers
       const float ratio = MAX(1.0f, (float)width / w);
+      const int radius = CLAMP((int)roundf(3.0f * ratio), 3, 24);
       map = _enlarge(output, w, h, width, height);
-      ok = map && _harden_edges(map, width, height, (int)ceilf(2.5f * ratio))
-           && _fit_edges(map, rgb, width, height, CLAMP((int)roundf(3.0f * ratio), 3, 24));
+      float *sure = map ? g_try_malloc(sizeof(float) * width * height) : NULL;
+      if(sure) _certainty(map, sure, width, height, (radius + 1) / 2);
+      ok = sure && _harden_edges(map, width, height, (int)ceilf(2.5f * ratio))
+           && _fit_edges(map, sure, rgb, width, height, radius);
+      g_free(sure);
       dt_print(DT_DEBUG_AI, "[depth] edges fitted at %dx%d, %.1fs", width, height,
                dt_get_wtime() - start);
       g_snprintf(producer, producer_len, "%s %s", id, dt_ai_model_get_version(id));
