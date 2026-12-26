@@ -1058,11 +1058,14 @@ static void _compute_curve_shape(const float base_slope, dt_iop_filminversion_fr
   frame->anchor_scale = 0.18f / _density_to_linear(HD_ANCHOR_TARGET_DENSITY);
 
   // normalized to paper white: the white end of the black point compensation, so
-  // paper white maps to 1 as paper black maps to 0. A plain scale, so the
-  // middle gray rises with it (to about 0.2 at the default paper white)
+  // the lightest the paper prints maps to 1 as paper black maps to 0. That
+  // is d_min_eff, where the curve's shoulder ends, not the paper white
+  // setting: harder grades end the shoulder a little denser, and scaling to
+  // the setting left the whitest print at 0.92 to 0.99. A plain scale, so
+  // the middle gray rises with it (to about 0.2 at the default paper white)
   if(t->paper_white_at_one)
     frame->anchor_scale = (1.0f - frame->bpc_black)
-                          / fmaxf(_density_to_linear(t->paper_white) - frame->bpc_black, 1e-6f);
+                          / fmaxf(_density_to_linear(frame->d_min_eff) - frame->bpc_black, 1e-6f);
 }
 
 // In-place quickselect (Lomuto, iterative, median-of-three): returns the
