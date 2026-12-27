@@ -2265,14 +2265,7 @@ int dt_init(int argc,
       dt_gui_presets_init(); // init preset db schema.
   }
 
-  // import default styles from shared directory
-  gchar *styledir = g_build_filename(sharedir, "darktable/styles", NULL);
-  if(styledir)
-  {
-    dt_splash_screen_set_progress(_("importing default styles"));
-    dt_import_default_styles(styledir);
-    g_free(styledir);
-  }
+  // local: the default styles from the shared directory are not imported
 
   // we initialize grouping early because it's needed for collection init
   // idem for folder reachability
