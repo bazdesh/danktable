@@ -1449,13 +1449,22 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   _blend_process(self, piece, ivoid, ovoid, roi_in, roi_out, NULL);
 }
 
+gboolean dt_develop_blend_mask_sets_strength(const dt_iop_module_t *self,
+                                             const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  return d && (d->mask_combine & DEVELOP_COMBINE_MASK_STRENGTH)
+         && (self->flags() & IOP_FLAGS_MASK_STRENGTH);
+}
+
 gboolean dt_develop_blend_wants_input_mask(const dt_iop_module_t *self,
                                            const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_develop_blend_params_t *const d = piece->blendop_data;
   if(!d
      || !(self->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
-     || !(d->mask_combine & DEVELOP_COMBINE_MASK_INPUT)
+     || !((d->mask_combine & DEVELOP_COMBINE_MASK_INPUT)
+          || dt_develop_blend_mask_sets_strength(self, piece))
      || !(d->mask_mode & DEVELOP_MASK_ENABLED)
      || !(d->mask_mode & DEVELOP_MASK_FLEXI)
      || (d->mask_mode & DEVELOP_MASK_RASTER)
