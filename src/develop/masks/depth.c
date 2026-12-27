@@ -160,11 +160,45 @@ gboolean dt_masks_depth_is_full_range(const float r[4])
 
 // how much of a pixel at depth v the range takes: all of it between the inner
 // two values, fading to nothing at the outer two
-static inline float _in_range(const float v, const float r[4])
+static inline float _in_range(const float v, const dt_masks_depth_fade_t *const f)
 {
-  if(v < r[1]) return r[1] > r[0] ? CLIP((v - r[0]) / (r[1] - r[0])) : 0.0f;
-  if(v > r[2]) return r[3] > r[2] ? CLIP((r[3] - v) / (r[3] - r[2])) : 0.0f;
-  return 1.0f;
+  if(v >= f->r[1] && v <= f->r[2]) return 1.0f;
+  const gboolean near = v > f->r[2];
+  const float in = near ? f->r[2] : f->r[1], out = near ? f->r[3] : f->r[0];
+  // 0 at the inner marker, 1 at the outer one
+  const float t = in != out ? CLIP((v - in) / (out - in)) : 1.0f;
+  float strong = f->inverted ? t : 1.0f - t;
+  if(f->bend > 1.0f)
+    strong = 1.0f - powf(1.0f - strong, f->bend);
+  else if(f->bend < 1.0f)
+    strong = powf(strong, 1.0f / f->bend);
+  return f->inverted ? 1.0f - strong : strong;
+}
+
+float dt_masks_depth_taken(const dt_masks_depth_fade_t *fade, const float v)
+{
+  return _in_range(v, fade);
+}
+
+// a range with even fades
+static dt_masks_depth_fade_t _plain_fade(const float r[4])
+{
+  return (dt_masks_depth_fade_t){ .r = { r[0], r[1], r[2], r[3] }, .bend = 1.0f };
+}
+
+// what is taken at each of the distances a map can hold
+static float *_fade_table(const dt_masks_depth_fade_t *const fade)
+{
+  float *table = dt_alloc_align_float(65536);
+  if(table)
+    for(int k = 0; k < 65536; k++) table[k] = _in_range(k / 65535.0f, fade);
+  return table;
+}
+
+static gboolean _same_fade(const dt_masks_depth_fade_t *const a,
+                           const dt_masks_depth_fade_t *const b)
+{
+  return !memcmp(a->r, b->r, sizeof(a->r)) && a->inverted == b->inverted && a->bend == b->bend;
 }
 
 // where a point of the input image, given as a fraction of it, sits among the
@@ -203,13 +237,13 @@ static inline void _weights(const float t, float w[5])
 // blended. The other way round, the edge of something near would pass through
 // every distance behind it, and show up as an outline in a range back there
 //
-// `step` is how far apart the pixels read are, for a picture smaller than the
+// `taken` is made by _fade_table(). `step` is how far apart the pixels read are, for a picture smaller than the
 // map. `gray` gets the distance itself, for the view
 static inline float _sample_range(const _depth_map_t *const m,
                                   const float x,
                                   const float y,
                                   const int step,
-                                  const float r[4],
+                                  const float *const taken,
                                   float *const gray)
 {
   float wx[5], wy[5];
@@ -223,13 +257,13 @@ static inline float _sample_range(const _depth_map_t *const m,
       m->pixels + (size_t)CLAMP(cy + (j - 2) * step, 0, m->height - 1) * m->width;
     for(int i = 0; i < 5; i++)
     {
-      const float d = row[CLAMP(cx + (i - 2) * step, 0, m->width - 1)] / 65535.0f;
-      const float part = wy[j] * wx[i], in = _in_range(d, r);
-      sum += part * in;
+      const uint16_t d = row[CLAMP(cx + (i - 2) * step, 0, m->width - 1)];
+      const float part = wy[j] * wx[i];
+      sum += part * taken[d];
       mean += part * d;
     }
   }
-  if(gray) *gray = mean;
+  if(gray) *gray = mean / 65535.0f;
   return CLIP(sum);
 }
 
@@ -291,7 +325,7 @@ static int _depth_get_points_border(dt_develop_t *const dev,
 static int _depth_range_roi(const dt_iop_module_t *const module,
                             const dt_dev_pixelpipe_iop_t *const piece,
                             const dt_masks_form_t *const form,
-                            const float range[4],
+                            const dt_masks_depth_fade_t *const fade,
                             const dt_iop_roi_t *const roi,
                             float *const buffer)
 {
@@ -316,9 +350,12 @@ static int _depth_range_roi(const dt_iop_module_t *const module,
   const int gw = (w + grid - 1) / grid + 1;
   const int gh = (h + grid - 1) / grid + 1;
   float *const points = dt_alloc_align_float((size_t)2 * gw * gh);
-  if(!points)
+  float *const taken = _fade_table(fade);
+  if(!points || !taken)
   {
     _map_release(m);
+    dt_free_align(points);
+    dt_free_align(taken);
     return 0;
   }
 
@@ -337,6 +374,7 @@ static int _depth_range_roi(const dt_iop_module_t *const module,
   {
     _map_release(m);
     dt_free_align(points);
+    dt_free_align(taken);
     return 0;
   }
 
@@ -360,35 +398,24 @@ static int _depth_range_roi(const dt_iop_module_t *const module,
       const float y = a[1] * w00 + a[3] * w10 + b[1] * w01 + b[3] * w11;
       float mx, my;
       buffer[(size_t)j * w + i] = _map_position(m, x / wd, y / ht, mu, mv, &mx, &my)
-        ? _sample_range(m, mx, my, step, range, NULL)
+        ? _sample_range(m, mx, my, step, taken, NULL)
         : 0.0f;
     }
   }
 
   _map_release(m);
   dt_free_align(points);
+  dt_free_align(taken);
   return 1;
 }
 
-static int _depth_get_mask_roi(const dt_iop_module_t *const module,
-                               const dt_dev_pixelpipe_iop_t *const piece,
-                               dt_masks_form_t *const form,
-                               const dt_iop_roi_t *const roi,
-                               float *const buffer,
-                               dt_masks_extent_t *const extent)
-{
-  if(!form->points) return 0;
-  const dt_masks_point_depth_t *p = form->points->data;
-  const float range[4] = { p->range[0], p->range[1], p->range[2], p->range[3] };
-  return _depth_range_roi(module, piece, form, range, roi, buffer);
-}
+// ---- the mask in its group ----
 
-// ---- what is in front ----
-
-// the first depth mask in use in a group or the groups in it, and whether it
-// is inverted in the end
+// the first depth mask in use in a group or the groups in it, or `wanted` if
+// given, in use or not, and whether it is inverted in the end
 static const dt_masks_form_t *_find_depth(GList *forms,
                                           const dt_masks_form_t *grp,
+                                          const dt_masks_form_t *wanted,
                                           gboolean *inverted,
                                           const int level)
 {
@@ -400,23 +427,69 @@ static const dt_masks_form_t *_find_depth(GList *forms,
     const dt_masks_point_group_t *pt = l->data;
     if(dt_masks_point_is_marker(pt))
     {
-      if(pt->state & (DT_MASKS_STATE_OP_DISABLE | DT_MASKS_STATE_DISABLE)) return NULL;
+      if(!wanted && (pt->state & (DT_MASKS_STATE_OP_DISABLE | DT_MASKS_STATE_DISABLE)))
+        return NULL;
       if(pt->state & DT_MASKS_STATE_OP_INVERT) own = !own;
       continue;
     }
-    if(pt->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
+    if(!wanted && (pt->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE))) continue;
     const dt_masks_form_t *form = dt_masks_get_from_id_ext(forms, pt->formid);
     if(!form || form == grp) continue;
     *inverted = (pt->state & DT_MASKS_STATE_INVERSE) ? !own : own;
-    if((form->type & DT_MASKS_DEPTH) && form->points) return form;
+    if((form->type & DT_MASKS_DEPTH) && form->points
+       && (!wanted || form->formid == wanted->formid))
+      return form;
     if(form->type & DT_MASKS_GROUP)
     {
-      const dt_masks_form_t *found = _find_depth(forms, form, inverted, level + 1);
+      const dt_masks_form_t *found = _find_depth(forms, form, wanted, inverted, level + 1);
       if(found) return found;
     }
   }
   *inverted = outer;
   return NULL;
+}
+
+dt_masks_depth_fade_t dt_masks_depth_fade(const dt_iop_module_t *module,
+                                          const dt_develop_blend_params_t *params,
+                                          GList *forms,
+                                          const dt_masks_form_t *grp,
+                                          const dt_masks_form_t *form)
+{
+  const dt_masks_point_depth_t *const p = form->points->data;
+  dt_masks_depth_fade_t f = _plain_fade(p->range);
+  f.bend = exp2f(2.0f * CLAMP(p->falloff, -1.0f, 1.0f));
+  if(!params) return f;
+  gboolean inverted = (params->mask_combine & DEVELOP_COMBINE_INV) != 0;
+  if(_find_depth(forms, grp, form, &inverted, 0)) f.inverted = inverted;
+  if(!(module->flags() & IOP_FLAGS_MASK_SIDES)
+     || !(params->mask_combine & DEVELOP_COMBINE_MASK_STRENGTH))
+    return f;
+
+  // the shorter fade grows towards the length of the longer one
+  const float far = f.r[1] - f.r[0], near = f.r[3] - f.r[2];
+  const float more = CLIP(p->extend) * fabsf(far - near);
+  if(near < far)
+    f.r[3] += more;
+  else
+    f.r[0] -= more;
+  return f;
+}
+
+static int _depth_get_mask_roi(const dt_iop_module_t *const module,
+                               const dt_dev_pixelpipe_iop_t *const piece,
+                               dt_masks_form_t *const form,
+                               const dt_iop_roi_t *const roi,
+                               float *const buffer,
+                               dt_masks_extent_t *const extent)
+{
+  if(!form->points) return 0;
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  const dt_masks_form_t *grp = d
+    ? dt_masks_get_from_id_ext(piece->pipe->forms, dt_develop_blend_mask_group_id(module, d))
+    : NULL;
+  const dt_masks_depth_fade_t fade =
+    dt_masks_depth_fade(module, d, piece->pipe->forms, grp, form);
+  return _depth_range_roi(module, piece, form, &fade, roi, buffer);
 }
 
 float *dt_masks_depth_in_front(const dt_iop_module_t *module,
@@ -426,7 +499,7 @@ float *dt_masks_depth_in_front(const dt_iop_module_t *module,
                                const dt_iop_roi_t *roi)
 {
   gboolean inv = inverted;
-  const dt_masks_form_t *form = _find_depth(piece->pipe->forms, grp, &inv, 0);
+  const dt_masks_form_t *form = _find_depth(piece->pipe->forms, grp, NULL, &inv, 0);
   if(!form) return NULL;
   const float *const r = ((dt_masks_point_depth_t *)form->points->data)->range;
 
@@ -440,8 +513,8 @@ float *dt_masks_depth_in_front(const dt_iop_module_t *module,
 
   float *front = dt_alloc_align_float((size_t)roi->width * roi->height);
   if(!front) return NULL;
-  const float nearer[4] = { middle, middle, 1.0f, 1.0f };
-  if(_depth_range_roi(module, piece, form, nearer, roi, front)) return front;
+  const dt_masks_depth_fade_t nearer = _plain_fade((float[4]){ middle, middle, 1.0f, 1.0f });
+  if(_depth_range_roi(module, piece, form, &nearer, roi, front)) return front;
   dt_free_align(front);
   return NULL;
 }
@@ -526,8 +599,8 @@ static struct
   _depth_map_t *map;
   float *position; // in the map, two a pixel, negative off the picture
   int step;        // see _sample_range()
-  // painted for this range and polarity
-  float range[4];
+  // painted for these fades and this polarity
+  dt_masks_depth_fade_t fade;
   gboolean inverted;
   cairo_surface_t *surface;
 } _view;
@@ -679,21 +752,23 @@ static gboolean _view_read(dt_develop_t *dev, cairo_t *cr, const dt_dtdata_ref_t
 // black (far) to white (near), with what the range takes tinted yellow, as
 // darktable shows masks. The full range takes everything: no tint then,
 // inverted or not. An inverted mask has the rest tinted
-static void _view_paint(const float range[4], const gboolean inverted)
+static void _view_paint(const dt_masks_depth_fade_t *const fade, const gboolean inverted)
 {
   if(_view.surface && _view.inverted == inverted
-     && !memcmp(_view.range, range, sizeof(_view.range)))
+     && _same_fade(&_view.fade, fade))
     return;
   const int width = _view.place.width, height = _view.place.height;
   if(!_view.surface)
     _view.surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
   if(cairo_surface_status(_view.surface) != CAIRO_STATUS_SUCCESS) return;
-  memcpy(_view.range, range, sizeof(_view.range));
+  float *const taken = _fade_table(fade);
+  if(!taken) return;
+  _view.fade = *fade;
   _view.inverted = inverted;
   cairo_surface_flush(_view.surface);
   unsigned char *const data = cairo_image_surface_get_data(_view.surface);
   const int stride = cairo_image_surface_get_stride(_view.surface);
-  const gboolean full = dt_masks_depth_is_full_range(range);
+  const gboolean full = dt_masks_depth_is_full_range(fade->r);
   const _depth_map_t *const m = _view.map;
   const float *const position = _view.position;
   const int step = _view.step;
@@ -708,7 +783,7 @@ static void _view_paint(const float range[4], const gboolean inverted)
       float gray = 0.0f, tint = 0.0f, alpha = 0.0f;
       if(at[0] >= 0.0f)
       {
-        const float in = _sample_range(m, at[0], at[1], step, range, &gray);
+        const float in = _sample_range(m, at[0], at[1], step, taken, &gray);
         tint = full ? 0.0f : 0.6f * (inverted ? 1.0f - in : in);
         gray *= 1.0f - tint;
         alpha = 1.0f;
@@ -719,6 +794,7 @@ static void _view_paint(const float range[4], const gboolean inverted)
       row[x * 4 + 3] = (unsigned char)(255.0f * alpha);
     }
   }
+  dt_free_align(taken);
   cairo_surface_mark_dirty(_view.surface);
 }
 
@@ -734,7 +810,9 @@ void dt_masks_depth_view_expose(dt_iop_module_t *module, cairo_t *cr)
   if(!_view_read(dev, cr, &p->ref)) return;
   dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
   const dt_masks_point_group_t *pt = grp ? dt_masks_gui_group_point(grp, _view_formid) : NULL;
-  _view_paint(p->range, pt && (pt->state & DT_MASKS_STATE_INVERSE));
+  const dt_masks_depth_fade_t fade =
+    dt_masks_depth_fade(module, module->blend_params, dev->forms, grp, form);
+  _view_paint(&fade, pt && (pt->state & DT_MASKS_STATE_INVERSE));
 
   // pixel for pixel, whatever the scale of the canvas
   double sx = 1.0, sy = 1.0;

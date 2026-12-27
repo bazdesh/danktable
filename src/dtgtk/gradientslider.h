@@ -120,6 +120,9 @@ struct _GtkDarktableGradientSlider
   gboolean css_metrics_valid;
   guint timeout_handle;
   float (*scale_callback)(GtkWidget*, float, int); // scale callback function
+  // fills in how much of the range is selected at n places along the bar, for
+  // fades that are no straight lines
+  void (*fade_callback)(GtkWidget *self, float *selected, int n);
 };
 
 typedef struct _gradient_slider_stop_t

@@ -708,11 +708,33 @@ typedef struct dt_masks_point_depth_t
   // the distances taken, 0 the farthest and 1 the nearest: all of it between
   // the inner two, fading out to the outer two
   float range[4];
+  // 0..1, how far the shorter of the two fades is drawn out: 0 to its marker, 1
+  // as long as the other one. What is beyond the end is cut off
+  float extend;
+  // -1..1, how soon the mask gets strong along the fades, 0 as it is
+  float falloff;
 } dt_masks_point_depth_t;
+
+/** how a depth mask fades, made from its settings and from where it is used */
+typedef struct dt_masks_depth_fade_t
+{
+  float r[4];        // the range. A fade drawn out can end beyond 0 or 1
+  gboolean inverted; // the mask is strong outside the range
+  float bend;        // of the falloff, 1 for none
+} dt_masks_depth_fade_t;
 
 extern const dt_masks_functions_t dt_masks_functions_depth;
 /** does the range take every distance, so that the mask restricts nothing */
 gboolean dt_masks_depth_is_full_range(const float range[4]);
+/** the fades of depth mask `form` in `module`, whose mask is `grp`. `inverted`:
+    the whole mask is. `params` are those the module works with */
+dt_masks_depth_fade_t dt_masks_depth_fade(const dt_iop_module_t *module,
+                                          const struct dt_develop_blend_params_t *params,
+                                          GList *forms,
+                                          const dt_masks_form_t *grp,
+                                          const dt_masks_form_t *form);
+/** how much of a pixel at distance v the range takes */
+float dt_masks_depth_taken(const dt_masks_depth_fade_t *fade, const float v);
 /** can the depth map of a depth mask be read */
 gboolean dt_masks_depth_readable(const dt_imgid_t imgid, const dt_masks_form_t *form);
 /** the map another depth mask of the image in the darkroom uses */

@@ -2380,7 +2380,7 @@ typedef struct _masks_point_gradient_v5_t
 // functions, which size the allocation, not by the type bits: a crafted type
 // can carry two shapes' bits, and a legacy size from the other shape would
 // overflow the point
-static size_t _point_size_at_version(const dt_masks_form_t *form)
+static size_t _point_size_at_version(const dt_masks_form_t *form, const size_t points_bytes)
 {
   const size_t current = form->functions->point_struct_size;
 
@@ -2392,6 +2392,10 @@ static size_t _point_size_at_version(const dt_masks_form_t *form)
     if(form->version < 5) return sizeof(_masks_point_gradient_v4_t);
     if(form->version == 5) return sizeof(_masks_point_gradient_v5_t);
   }
+
+  // without the shape of the fades
+  if(form->functions == &dt_masks_functions_depth && points_bytes < current)
+    return offsetof(dt_masks_point_depth_t, extend);
 
   if(form->functions == &dt_masks_functions_group)
     return dt_masks_point_stride(DT_MASKS_GROUP, form->version, current);
@@ -2441,7 +2445,7 @@ dt_masks_form_t *dt_masks_form_from_stored(dt_develop_t *dev,
   {
     const char *const ptbuf = points;
     const size_t point_size = form->functions->point_struct_size;
-    const size_t stored_size = _point_size_at_version(form);
+    const size_t stored_size = _point_size_at_version(form, points_bytes);
     const size_t blob_size = ptbuf ? points_bytes : 0;
     // anything but nb_points points at the stored size is corrupt or an
     // unknown layout, and copying out of it would read past its end. a

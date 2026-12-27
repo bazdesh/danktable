@@ -2052,6 +2052,8 @@ static void _blendop_blend_order_clicked(GtkGestureSingle *gesture,
   dt_control_queue_redraw_widget(GTK_WIDGET(button));
 }
 
+static void _depth_fades_update(dt_iop_gui_blend_data_t *bd);
+
 static void _set_mask_use(dt_iop_gui_blend_data_t *data,
                           GtkToggleButton *button,
                           const uint32_t flag,
@@ -2068,6 +2070,7 @@ static void _set_mask_use(dt_iop_gui_blend_data_t *data,
     DT_LEAVE_GUI_UPDATE();
   }
   _blendop_mask_enable(data->module);
+  _depth_fades_update(data);
   dt_dev_add_history_item(darktable.develop, data->module, TRUE);
 }
 
@@ -6523,6 +6526,73 @@ static void _depth_range_changed(GtkDarktableGradientSlider *slider, dt_iop_modu
   _refresh_lowop_badges(module);
 }
 
+// how depth mask `id` fades in `module`
+static gboolean _depth_fade(dt_iop_module_t *module,
+                            const dt_mask_id_t id,
+                            dt_masks_depth_fade_t *fade)
+{
+  if(!_depth_point(id)) return FALSE;
+  *fade = dt_masks_depth_fade(module, module->blend_params, darktable.develop->forms,
+                              dt_masks_gui_module_mask_group(module),
+                              dt_masks_get_from_id(darktable.develop, id));
+  return TRUE;
+}
+
+// the fades as the range slider draws them
+static void _depth_slider_fades(GtkWidget *slider, float *selected, const int n)
+{
+  dt_masks_depth_fade_t fade;
+  const gboolean ok = _depth_fade(g_object_get_data(G_OBJECT(slider), "depth-module"),
+                                  _widget_id(slider, "formid"), &fade);
+  for(int k = 0; k < n; k++)
+    selected[k] = ok ? dt_masks_depth_taken(&fade, k / (n - 1.0f)) : 0.0f;
+}
+
+// one of the sliders for the shape of the fades was moved
+static void _depth_fade_changed(GtkWidget *widget, dt_iop_module_t *module)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_masks_point_depth_t *p = _depth_point(_widget_id(widget, "formid"));
+  if(!p) return;
+  const float v = dt_bauhaus_slider_get(widget);
+  if(g_object_get_data(G_OBJECT(widget), "depth-short"))
+    p->extend = v;
+  else
+    p->falloff = v;
+  GtkWidget *range = g_object_get_data(G_OBJECT(widget), "depth-range");
+  if(range) gtk_widget_queue_draw(range);
+  dt_control_queue_redraw_center();
+  _controls_commit(module);
+}
+
+static GtkWidget *_depth_fade_slider(dt_iop_module_t *module,
+                                     const dt_mask_id_t id,
+                                     GtkWidget *range,
+                                     const char *label,
+                                     const char *tooltip,
+                                     const float min,
+                                     const float defval,
+                                     const float value)
+{
+  GtkWidget *w = dt_bauhaus_slider_new_with_range(NULL, min, 1.0f, 0, defval, 0);
+  dt_bauhaus_widget_set_label_text(w, label);
+  dt_bauhaus_slider_set_factor(w, 100.0f);
+  dt_bauhaus_slider_set_format(w, "%");
+  dt_bauhaus_slider_set_digits(w, 0);
+  dt_bauhaus_slider_set_step(w, 0.01f);
+  dt_bauhaus_widget_set_quad_visibility(w, FALSE);
+  gtk_widget_set_tooltip_text(w, tooltip);
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_slider_set(w, value);
+  DT_LEAVE_GUI_UPDATE();
+  g_object_set_data(G_OBJECT(w), "formid", GINT_TO_POINTER(id));
+  g_object_set_data(G_OBJECT(w), "depth-range", range);
+  g_signal_connect(G_OBJECT(w), "value-changed", G_CALLBACK(_depth_fade_changed), module);
+  return w;
+}
+
+static gboolean _depth_pick_is_focus(dt_iop_module_t *module);
+
 static void _depth_view_toggled(GtkToggleButton *button, dt_iop_module_t *module)
 {
   DT_GUARD_GUI_UPDATE();
@@ -6629,6 +6699,23 @@ static void _depth_polarity_update(dt_iop_gui_blend_data_t *bd,
     dt_control_queue_redraw_center();
   }
   g_list_free(kids);
+  _depth_fades_update(bd);
+}
+
+// what the mask is used for or its polarity changed: the fades did too
+static void _depth_fades_update(dt_iop_gui_blend_data_t *bd)
+{
+  if(!bd->controls_panel_content) return;
+  GList *kids = gtk_container_get_children(GTK_CONTAINER(bd->controls_panel_content));
+  for(GList *k = kids; k; k = g_list_next(k))
+  {
+    GtkWidget *range = g_object_get_data(G_OBJECT(k->data), "depth-range");
+    GtkWidget *side = g_object_get_data(G_OBJECT(k->data), "depth-short");
+    if(side) gtk_widget_set_visible(side, _depth_pick_is_focus(bd->module));
+    if(range) gtk_widget_queue_draw(range);
+  }
+  if(kids) dt_control_queue_redraw_center();
+  g_list_free(kids);
 }
 
 // do the picked distances stay sharp, or are they what the mask takes? The first
@@ -6729,6 +6816,8 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
   DT_LEAVE_GUI_UPDATE();
   _depth_slider_tooltip(slider, p->range, inverted);
   g_object_set_data(G_OBJECT(slider), "formid", GINT_TO_POINTER(id));
+  g_object_set_data(G_OBJECT(slider), "depth-module", module);
+  gs->fade_callback = _depth_slider_fades;
   g_signal_connect(G_OBJECT(slider), "value-changed", G_CALLBACK(_depth_range_changed), module);
 
   GtkWidget *view = gtk_toggle_button_new_with_label(_("show depth"));
@@ -6761,6 +6850,19 @@ static GtkWidget *_build_depth_editor(dt_iop_module_t *module, const dt_mask_id_
   g_object_set_data(G_OBJECT(picker), "depth-range", slider);
   g_signal_connect(G_OBJECT(picker), "destroy", G_CALLBACK(_depth_picker_destroyed), module);
   GtkWidget *box = dt_gui_vbox(row);
+  GtkWidget *side = _depth_fade_slider(
+    module, id, slider, _("extend short side blur"),
+    _("stretch the shorter fade.\n"
+      "0% ends at its marker, 100% is as long as the other one"),
+    0.0f, 0.0f, p->extend);
+  g_object_set_data(G_OBJECT(side), "depth-short", GINT_TO_POINTER(1));
+  gtk_widget_set_no_show_all(side, TRUE);
+  gtk_widget_set_visible(side, _depth_pick_is_focus(module));
+  dt_gui_box_add(box, side);
+  dt_gui_box_add(box, _depth_fade_slider(
+    module, id, slider, _("falloff"),
+    _("shape of the fades: right gets strong sooner, left later"), -1.0f, 0.0f, p->falloff));
+  g_object_set_data(G_OBJECT(box), "depth-short", side);
 #ifdef HAVE_AI
   GtkWidget *model = dt_bauhaus_combobox_new(NULL);
   dt_bauhaus_widget_set_label_text(model, _("model"));
@@ -12978,6 +13080,7 @@ static void _group_toggle_output_invert(dt_iop_module_t *module, dt_mask_id_t ci
   if(bd && bd->masks_list_box)
     _apply_group_output_invert_icon(GTK_WIDGET(bd->masks_list_box), (guint)cid,
                                     (marker->state & DT_MASKS_STATE_OP_INVERT) != 0);
+  if(bd) _depth_fades_update(bd);
 }
 
 // the group header's opacity slider's tooltip stands in for its own hidden

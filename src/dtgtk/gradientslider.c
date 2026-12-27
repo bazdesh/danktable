@@ -953,19 +953,51 @@ static gboolean _gradient_slider_draw(GtkWidget *widget,
     cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55);
 
-    const int apex0 = (gslider->marker[0] & 0x04) ? top : bottom;
-    cairo_move_to(cr, x0, apex0);
-    cairo_line_to(cr, x1, top);
-    cairo_line_to(cr, x1, bottom);
-    cairo_close_path(cr);
-    cairo_fill(cr);
+    float *selected = gslider->fade_callback && gw > 1 ? g_try_new(float, gw) : NULL;
+    if(selected)
+    {
+      // the same wedges with the shape of the fades as their edge
+      gslider->fade_callback(widget, selected, gw);
+      const gboolean up = (gslider->marker[0] & 0x04) != 0;
+      for(int side = 0; side < 2; side++)
+      {
+        const int from = CLAMP(side ? x2 - gx : 0, 0, gw - 1);
+        const int to = CLAMP(side ? gw - 1 : x1 - gx, 0, gw - 1);
+        const int base = up ? top : bottom;
+        if(to <= from) continue;
+        cairo_move_to(cr, gx + from, base);
+        for(int k = from; k <= to; k++)
+          cairo_line_to(cr, gx + k, base + (up ? gheight : -gheight) * selected[k]);
+        cairo_line_to(cr, gx + to, base);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+        // a line along the edge: white on the white end would not show
+        for(int k = from; k <= to; k++)
+          cairo_line_to(cr, gx + k + 0.5, base + (up ? gheight : -gheight) * selected[k]);
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.8);
+        cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0));
+        cairo_stroke(cr);
+        cairo_restore(cr);
+      }
+      g_free(selected);
+    }
+    else
+    {
+      const int apex0 = (gslider->marker[0] & 0x04) ? top : bottom;
+      cairo_move_to(cr, x0, apex0);
+      cairo_line_to(cr, x1, top);
+      cairo_line_to(cr, x1, bottom);
+      cairo_close_path(cr);
+      cairo_fill(cr);
 
-    const int apex3 = (gslider->marker[3] & 0x04) ? top : bottom;
-    cairo_move_to(cr, x3, apex3);
-    cairo_line_to(cr, x2, top);
-    cairo_line_to(cr, x2, bottom);
-    cairo_close_path(cr);
-    cairo_fill(cr);
+      const int apex3 = (gslider->marker[3] & 0x04) ? top : bottom;
+      cairo_move_to(cr, x3, apex3);
+      cairo_line_to(cr, x2, top);
+      cairo_line_to(cr, x2, bottom);
+      cairo_close_path(cr);
+      cairo_fill(cr);
+    }
 
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.8);
     cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0));
