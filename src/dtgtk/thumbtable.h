@@ -97,6 +97,10 @@ typedef struct dt_thumbtable_t
   // are scrollbars shown ?
   gboolean scrollbars;
 
+  // adjustment of the scrollbar under the filmstrip, owned by the filmstrip
+  // lib (weak reference, NULL when there is none)
+  GtkAdjustment *filmstrip_adj;
+
   // in lighttable preview or culling, we can navigate inside selection or inside full collection
   gboolean navigate_inside_selection;
 
@@ -165,6 +169,9 @@ gboolean dt_thumbtable_key_move(dt_thumbtable_t *table,
 gboolean dt_thumbtable_reset_first_offset(dt_thumbtable_t *table);
 
 // scrollbar change
+// set the adjustment the filmstrip scrollbar uses, NULL to forget it
+void dt_thumbtable_set_filmstrip_adjustment(dt_thumbtable_t *table,
+                                            GtkAdjustment *adj);
 void dt_thumbtable_scrollbar_changed(dt_thumbtable_t *table,
                                      const float x,
                                      const float y);
