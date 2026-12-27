@@ -102,6 +102,8 @@ void dt_iop_load_default_params(dt_iop_module_t *module)
   dt_develop_blend_colorspace_t cst =
     dt_develop_blend_default_module_blend_colorspace(module);
   dt_develop_blend_init_blend_parameters(module->default_blendop_params, cst);
+  if(module->flags() & IOP_FLAGS_MASK_STRENGTH_ON)
+    module->default_blendop_params->mask_combine |= DEVELOP_COMBINE_MASK_STRENGTH;
   dt_iop_commit_blend_params(module, module->default_blendop_params, NULL);
 }
 
@@ -452,6 +454,8 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
   dt_develop_blend_colorspace_t cst =
     dt_develop_blend_default_module_blend_colorspace(module);
   dt_develop_blend_init_blend_parameters(module->default_blendop_params, cst);
+  if(module->flags() & IOP_FLAGS_MASK_STRENGTH_ON)
+    module->default_blendop_params->mask_combine |= DEVELOP_COMBINE_MASK_STRENGTH;
   dt_iop_commit_blend_params(module, module->default_blendop_params, NULL);
 
   if(module->params_size == 0)

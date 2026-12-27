@@ -323,6 +323,11 @@
 
 /* modules added in this fork, and spektrafilm */
 
+#iop-panel-icon-bokeh
+{
+    background-image: url('../pixmaps/plugins/darkroom/bokeh.svg');
+}
+
 #iop-panel-icon-filmhighlights
 {
     background-image: url('../pixmaps/plugins/darkroom/filmhighlights.svg');
