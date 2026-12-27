@@ -558,7 +558,7 @@ __kernel void spektrafilm_grain_gen_raw_sl(__global const float4 *dens, __global
                                            const int sl_idx, const int nle, const int max_sub,
                                            const float unif0, const float unif1,
                                            const float unif2, const float npart_scale,
-                                           const uint salt,
+                                           const uint salt, const float coupling,
                                            __global const float *layer_dmax,
                                            __global const float *layer_npart,
                                            __global const float *layer_dmin,
@@ -577,11 +577,16 @@ __kernel void spektrafilm_grain_gen_raw_sl(__global const float4 *dens, __global
                              layer_curve_total, layer_curve);
   else
   {
-    r.x = sf_cl_grain_sample(d4.x, gx, gy, 0, 0, sl_idx, nle, max_sub, unif0, npart_scale, salt,
+    /* luma coupling: the three channels may share one seed channel, see
+       grain_coupled_channel() */
+    const int s0 = (int)grain_coupled_channel((uint)gx, (uint)gy, 0u, (uint)sl_idx, salt, coupling);
+    const int s1 = (int)grain_coupled_channel((uint)gx, (uint)gy, 1u, (uint)sl_idx, salt, coupling);
+    const int s2 = (int)grain_coupled_channel((uint)gx, (uint)gy, 2u, (uint)sl_idx, salt, coupling);
+    r.x = sf_cl_grain_sample(d4.x, gx, gy, 0, s0, sl_idx, nle, max_sub, unif0, npart_scale, salt,
                              layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
-    r.y = sf_cl_grain_sample(d4.y, gx, gy, 1, 1, sl_idx, nle, max_sub, unif1, npart_scale, salt,
+    r.y = sf_cl_grain_sample(d4.y, gx, gy, 1, s1, sl_idx, nle, max_sub, unif1, npart_scale, salt,
                              layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
-    r.z = sf_cl_grain_sample(d4.z, gx, gy, 2, 2, sl_idx, nle, max_sub, unif2, npart_scale, salt,
+    r.z = sf_cl_grain_sample(d4.z, gx, gy, 2, s2, sl_idx, nle, max_sub, unif2, npart_scale, salt,
                              layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
   }
   raw_out[k] = r;
@@ -651,6 +656,196 @@ __kernel void spektrafilm_grain_add(__global float4 *dens_buf, __global const fl
   const float4 d = dens_buf[k];
   const float4 g = grain_buf[k];
   dens_buf[k] = (float4)(d.x + g.x, d.y + g.y, d.z + g.z, d.w);
+}
+
+/* the variance of one channel's grain at this density after the dye-cloud
+   blur: the sub-layers' draw variances, each times the share a Gaussian of
+   the sub-layer's dye sigma leaves of pixel-white noise, s0^2 / (s0^2 +
+   sigma^2) with s0^2 = 1/(4 pi). The CPU twin is in process(). */
+static float sf_cl_grain_var(const float density, const int channel_idx, const int nsub,
+                             const int nle, const int max_sub, const float unif_ch,
+                             const float npart_scale, const float dye_k,
+                             __global const float *layer_dmax, __global const float *layer_npart,
+                             __global const float *layer_dmin,
+                             __global const float *layer_curve_total,
+                             __global const float *layer_curve)
+{
+  const int lstride = max_sub * 3;
+  const float pos = sf_cl_grain_curve_inverse(layer_curve_total + channel_idx, nle, 3, density);
+  const float s0 = 1.0f / (4.0f * M_PI_F);
+  float var = 0.0f;
+  for(int sl = 0; sl < nsub; sl++)
+  {
+    const int idx = sl * 3 + channel_idx;
+    const float raw = sf_cl_grain_curve_sample(layer_curve + idx, nle, lstride, pos);
+    const float npart = layer_npart[idx] * npart_scale;
+    const float od = layer_dmax[idx] / fmax(npart, 1e-6f);
+    const float sd = dye_k * sqrt(fmax(od, 0.0f));
+    var += grain_layer_variance(raw + layer_dmin[idx], layer_dmax[idx], npart, unif_ch)
+           * s0 / (s0 + sd * sd);
+  }
+  return var;
+}
+
+/* Sparkle: moves the share t of each channel's grain variance from its own
+   delta into the shared, lopsided grain_sparkle() field, pointed (sign) at
+   brighter in the final image. delta' = sqrt(1-t) delta + sign * amount *
+   sqrt(t var) * X; zero mean, same variance. `grain` holds delta * amount. */
+__kernel void spektrafilm_grain_sparkle(__global float4 *grain, __global const float4 *dens,
+                                        const int w, const int h, const int roi_x,
+                                        const int roi_y, const int mono, const int nsub,
+                                        const int nle, const int max_sub, const float unif0,
+                                        const float unif1, const float unif2,
+                                        const float npart_scale, const float dye_k,
+                                        const uint salt, const float t, const float amount,
+                                        const float sign, const float lam,
+                                        __global const float *layer_dmax,
+                                        __global const float *layer_npart,
+                                        __global const float *layer_dmin,
+                                        __global const float *layer_curve_total,
+                                        __global const float *layer_curve)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const size_t k = (size_t)y * w + x;
+  const float4 d4 = dens[k];
+  const float4 a = grain[k];
+  const float X = grain_sparkle((uint)(x + roi_x), (uint)(y + roi_y), salt, lam);
+  const float keep = sqrt(1.0f - t);
+  if(mono)
+  {
+    const float var = sf_cl_grain_var((d4.x + d4.y + d4.z) * DT_ONE_THIRD, 1, nsub, nle, max_sub,
+                                      unif1, npart_scale, dye_k, layer_dmax, layer_npart,
+                                      layer_dmin, layer_curve_total, layer_curve);
+    const float v = keep * a.x + sign * amount * sqrt(t * var) * X;
+    grain[k] = (float4)(v, v, v, 0.f);
+  }
+  else
+  {
+    const float v0 = sf_cl_grain_var(d4.x, 0, nsub, nle, max_sub, unif0, npart_scale, dye_k,
+                                     layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
+    const float v1 = sf_cl_grain_var(d4.y, 1, nsub, nle, max_sub, unif1, npart_scale, dye_k,
+                                     layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
+    const float v2 = sf_cl_grain_var(d4.z, 2, nsub, nle, max_sub, unif2, npart_scale, dye_k,
+                                     layer_dmax, layer_npart, layer_dmin, layer_curve_total, layer_curve);
+    grain[k] = (float4)(keep * a.x + sign * amount * sqrt(t * v0) * X,
+                        keep * a.y + sign * amount * sqrt(t * v1) * X,
+                        keep * a.z + sign * amount * sqrt(t * v2) * X, 0.f);
+  }
+}
+
+/* Scanner noise on the scanned linear RGB, after the scanner's lens blur and
+   before its sharpening: per channel, independent (a scanner's three color
+   sensors), sigma = sqrt(shot * v + read2) for value v, so it grows where the
+   scanned material passes little light. Seed channels 1000-1002, used by no
+   grain draw. The CPU twin is in process(). */
+__kernel void spektrafilm_scan_noise(__global float4 *buf, const int w, const int h,
+                                     const int roi_x, const int roi_y, const uint salt,
+                                     const float shot, const float read2)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const size_t k = (size_t)y * w + x;
+  const uint gx = (uint)(x + roi_x), gy = (uint)(y + roi_y);
+  float4 v = buf[k];
+  v.x += sqrt(fmax(shot * fmax(v.x, 0.0f) + read2, 0.0f)) * grain_normal(grain_pixel_seed(gx, gy, 1000u, salt));
+  v.y += sqrt(fmax(shot * fmax(v.y, 0.0f) + read2, 0.0f)) * grain_normal(grain_pixel_seed(gx, gy, 1001u, salt));
+  v.z += sqrt(fmax(shot * fmax(v.z, 0.0f) + read2, 0.0f)) * grain_normal(grain_pixel_seed(gx, gy, 1002u, salt));
+  buf[k] = v;
+}
+
+/* Grain per EV: scale each channel's grain delta by the gain at the scene
+   exposure its density came from. The density's position on the channel's
+   curve gives the log exposure, le0 + pos * le_step; ev_off turns that into
+   EV around the scene's middle gray; `lut` holds the gain over EV, n entries
+   from lut_lo in steps of 1/lut_inv_step. The CPU twin is in process(). */
+static float sf_cl_tone_gain(const float density, const int channel_idx, const int nle,
+                             const float le0, const float le_step, const float inv_log2,
+                             const float ev_off, __global const float *lut, const int n,
+                             const float lut_lo, const float lut_inv_step,
+                             __global const float *layer_curve_total)
+{
+  const float pos = sf_cl_grain_curve_inverse(layer_curve_total + channel_idx, nle, 3, density);
+  const float ev = (le0 + pos * le_step) * inv_log2 - ev_off;
+  const float t = clamp((ev - lut_lo) * lut_inv_step, 0.0f, (float)(n - 1));
+  const int i = min((int)t, n - 2);
+  const float f = t - (float)i;
+  return lut[i] + f * (lut[i + 1] - lut[i]);
+}
+
+__kernel void spektrafilm_grain_tone(__global float4 *grain, __global const float4 *dens,
+                                     const int w, const int h, const int mono, const int nle,
+                                     const float le0, const float le_step, const float inv_log2,
+                                     const float ev_off, __global const float *lut, const int n,
+                                     const float lut_lo, const float lut_inv_step,
+                                     __global const float *layer_curve_total)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const size_t k = (size_t)y * w + x;
+  const float4 d4 = dens[k];
+  const float4 a = grain[k];
+  if(mono)
+  {
+    const float g = sf_cl_tone_gain((d4.x + d4.y + d4.z) * DT_ONE_THIRD, 1, nle, le0, le_step,
+                                    inv_log2, ev_off, lut, n, lut_lo, lut_inv_step,
+                                    layer_curve_total);
+    grain[k] = (float4)(a.x * g, a.y * g, a.z * g, 0.f);
+  }
+  else
+  {
+    const float g0 = sf_cl_tone_gain(d4.x, 0, nle, le0, le_step, inv_log2, ev_off, lut, n, lut_lo,
+                                     lut_inv_step, layer_curve_total);
+    const float g1 = sf_cl_tone_gain(d4.y, 1, nle, le0, le_step, inv_log2, ev_off, lut, n, lut_lo,
+                                     lut_inv_step, layer_curve_total);
+    const float g2 = sf_cl_tone_gain(d4.z, 2, nle, le0, le_step, inv_log2, ev_off, lut, n, lut_lo,
+                                     lut_inv_step, layer_curve_total);
+    grain[k] = (float4)(a.x * g0, a.y * g1, a.z * g2, 0.f);
+  }
+}
+
+/* Mottle: uneven development, a smooth field in film millimetres scaling each
+   layer's developed density by 1 + amp * m. m is mostly shared by the layers
+   (0.9 of it), the rest their own, for a faint color drift; monochrome stocks
+   use the shared field only. The CPU twin is in process(). */
+__kernel void spektrafilm_mottle(__global float4 *dens, const int w, const int h,
+                                 const int roi_x, const int roi_y, const float pixel_mm,
+                                 const uint salt, const float amp, const int bw)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const size_t k = (size_t)y * w + x;
+  const float xm = ((float)(x + roi_x) + 0.5f) * pixel_mm;
+  const float ym = ((float)(y + roi_y) + 0.5f) * pixel_mm;
+  const float sh = grain_mottle(xm, ym, 3u, salt);
+  float4 d = dens[k];
+  if(bw)
+  {
+    const float f = 1.0f + amp * sh;
+    d.x *= f; d.y *= f; d.z *= f;
+  }
+  else
+  {
+    d.x *= 1.0f + amp * (0.9f * sh + 0.43589f * grain_mottle(xm, ym, 0u, salt));
+    d.y *= 1.0f + amp * (0.9f * sh + 0.43589f * grain_mottle(xm, ym, 1u, salt));
+    d.z *= 1.0f + amp * (0.9f * sh + 0.43589f * grain_mottle(xm, ym, 2u, salt));
+  }
+  dens[k] = d;
+}
+
+/* Clump variation: add a grain field, one weight per channel, onto the CMY
+   density. Called once for the grain delta itself and once for each of its
+   blurred copies; the CPU twin does the three adds in the same order. */
+__kernel void spektrafilm_grain_add_scaled(__global float4 *dens_buf, __global const float4 *grain_buf,
+                                           const int w, const int h,
+                                           const float k0, const float k1, const float k2)
+{
+  const int x = get_global_id(0), y = get_global_id(1);
+  if(x >= w || y >= h) return;
+  const size_t k = (size_t)y * w + x;
+  const float4 d = dens_buf[k];
+  const float4 g = grain_buf[k];
+  dens_buf[k] = (float4)(fma(k0, g.x, d.x), fma(k1, g.y, d.y), fma(k2, g.z, d.z), d.w);
 }
 
 /* Multiplicative unsharp mask after grain blur (study b80), recovering the

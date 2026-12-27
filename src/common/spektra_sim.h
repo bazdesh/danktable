@@ -340,6 +340,10 @@ sf_sim_gpu_t *sf_sim_gpu_export(const sf_sim_t *sim);
 void sf_sim_gpu_free(sf_sim_gpu_t *g);
 
 int sf_sim_film_bw(const sf_sim_t *sim);
+int sf_sim_film_positive(const sf_sim_t *sim);
+/* the film's uniform log exposure grid: le = le0 + pos * le_step for a
+   position from sf_grain_curve_pos() */
+void sf_sim_le_grid(const sf_sim_t *sim, float *le0, float *le_step);
 /* per-film grain catalogue data (rms_granularity, uniformity, density_min);
    falls back to the legacy fixed constants (SF_GRAIN_LEGACY_* in
    spektra_core.h) when sim is NULL or the pack predates per-film grain. */
@@ -404,6 +408,23 @@ void sf_grain_delta_ml(const sf_grain_layers_t *layers,
 float sf_grain_curve_pos(const sf_grain_layers_t *layers,
                          float density,
                          int channel_idx);
+float sf_grain_var_sl(const sf_grain_layers_t *layers,
+                      float pos,
+                      int channel_idx,
+                      int sl,
+                      float unif_c,
+                      float npart_scale);
+float sf_grain_raw_sample_sl_coupled(const sf_grain_layers_t *layers,
+                                     float pos,
+                                     int channel_idx,
+                                     int seed_ch,
+                                     int sl,
+                                     uint32_t xi,
+                                     uint32_t yi,
+                                     float unif_c,
+                                     float npart_scale,
+                                     uint32_t salt,
+                                     float coupling);
 float sf_grain_raw_sample_sl(const sf_grain_layers_t *layers,
                              float pos,
                              int channel_idx,
@@ -423,6 +444,7 @@ bool sf_pack_film_grain(const sf_pack_t *pack,
                         double density_min[3],
                         double particle_scale[SF_GRAIN_MAX_SUBLAYERS],
                         int *n_scale);
+#define SF_LANGMUIR_LINEAR_K 20.0 /* k at or above this: linear, no saturation */
 #define SF_COUPLER_BLUR_UM 20.0 /* gaussian core default when pack lacks it */
 /* exponential-tail gaussian mixture (upstream fit, n=3) — shared with halation */
 #define SF_EXPTAIL_A0 0.1633
@@ -545,6 +567,29 @@ typedef struct sf_sim_params_t
   double grain_particle_scale;  /* -1 = from pack; scales the FINER sub-layers'
                                    areas, sub-layer 0 (coarsest) stays 1.0 */
   double grain_density_min_scale;/* -1 = from pack */
+  /* [dt] Absolute per-channel rms_granularity, the reference's own control.
+   * Negative in a channel keeps the pack's value (times grain_rms_scale) for
+   * that channel; zero or more replaces it and grain_rms_scale is not applied
+   * to it. */
+  double grain_rms_abs[3];      /* -1 = from pack */
+  /* [dt] Langmuir saturation factors of the DIR couplers, overriding the pack's
+   * langmuir_donor_k_rgb (negatives) and langmuir_receiver_k_rgb (positives).
+   * Negative keeps the pack's value; SF_LANGMUIR_LINEAR_K or more is the
+   * linear model for that channel (no saturation). */
+  double langmuir_donor_k[3];   /* -1 = from pack */
+  double langmuir_receiver_k[3];/* -1 = from pack */
+  /* [dt] Absolute coupler matrix entries, donor row -> receiver column (the
+   * diagonal is gamma_samelayer_rgb, the rest gamma_interlayer_*). Negative in
+   * an entry keeps the pack's value there. inhibition_samelayer/_interlayer
+   * and couplers_amount still scale the result. */
+  double coupler_gamma_abs[3][3]; /* -1 = from pack */
+  /* [dt] Absolute grain statistics per channel, the reference's GrainParams
+   * density_min and uniformity, and the particle scale of sub-layers 1 and 2
+   * (relative to the coarsest, which stays 1). Negative keeps the pack's value
+   * times the matching *_scale above. */
+  double grain_density_min_abs[3]; /* -1 = from pack */
+  double grain_uniformity_abs[3];  /* -1 = from pack */
+  double grain_particle_abs[2];    /* -1 = from pack */
 
   /* enlarger */
   const char *enlarger_illuminant; /* "TH-KG3" */
