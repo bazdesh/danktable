@@ -76,6 +76,7 @@ static const struct
   { "rawdenoise", N_("raw denoise") },
   { "upscale",    N_("upscale")     },
   { "mask",       N_("mask")        },
+  { "depth",      N_("depth")       },
 };
 
 // compare version strings "X.Y", returns -1 if a<b, 0 if a==b, 1 if a>b
@@ -797,6 +798,11 @@ static dt_ai_model_t *_parse_local_model_config(const char *config_path,
       if(w && w[0]) model->spatial_dim_w = g_strdup(w);
     }
   }
+
+  // a model from a file can say it is the default one for its task, as the
+  // bundled list does for the models it knows
+  if(json_object_has_member(obj, "default"))
+    model->is_default = json_object_get_boolean_member(obj, "default");
 
   // no github_asset, no checksum — local-only model
   model->enabled = TRUE;

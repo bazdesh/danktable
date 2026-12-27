@@ -3356,7 +3356,7 @@ static void _display_mask_indicator_callback(GtkToggleButton *bt,
 
 typedef struct _mask_counts_t
 {
-  int total, circles, ellipses, paths, gradients, brushes, objects, rasters;
+  int total, circles, ellipses, paths, gradients, brushes, objects, rasters, depths;
   GHashTable *params; // parametric elements by channel label
 } _mask_counts_t;
 
@@ -3376,6 +3376,7 @@ static gboolean _count_mask_element(const dt_masks_point_group_t *pt,
   // an edit made with AI support still holds its objects without it
   else if(form->type & DT_MASKS_OBJECT) c->objects++;
   else if(form->type & DT_MASKS_RASTER) c->rasters++;
+  else if(form->type & DT_MASKS_DEPTH) c->depths++;
   else if(form->type & DT_MASKS_PARAMETRIC)
   {
     const char *label = dt_masks_parametric_type_label(form);
@@ -3433,6 +3434,8 @@ static gboolean _mask_indicator_tooltip(GtkWidget *treeview,
     _append_count(breakdown, c.objects, ngettext("%d AI object", "%d AI objects", c.objects));
     _append_count(breakdown, c.rasters,
                   ngettext("%d raster mask", "%d raster masks", c.rasters));
+    _append_count(breakdown, c.depths,
+                  ngettext("%d depth mask", "%d depth masks", c.depths));
 
     GHashTableIter iter;
     gpointer key, value;

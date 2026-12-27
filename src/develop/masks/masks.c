@@ -495,7 +495,7 @@ void dt_masks_assign_unique_name(dt_develop_t *dev, dt_masks_form_t *form)
 // opacity, which goes back to 1 after each shape unless opacity is sticky
 static float _new_shape_default_opacity(const dt_masks_type_t type)
 {
-  if(type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER)) return 1.0f;
+  if(type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_DEPTH)) return 1.0f;
   const float op = dt_conf_get_float("plugins/darkroom/masks/opacity");
   if(dt_conf_get_bool("plugins/darkroom/masks/opacity_not_sticky"))
     dt_conf_set_float("plugins/darkroom/masks/opacity", 1.0f);
@@ -1760,7 +1760,8 @@ static gboolean _collapse_single_members(GList *forms, dt_masks_form_t *grp, con
       continue;
     const dt_masks_point_group_t *m = child->points->next->data;
     const dt_masks_form_t *f = dt_masks_get_from_id_ext(forms, m->formid);
-    if(!f || (f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))
+    if(!f || (f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER
+                         | DT_MASKS_DEPTH))
        || (m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)))
       continue;
     const gboolean g_inv = (mk->state & DT_MASKS_STATE_OP_INVERT) != 0;
@@ -1799,7 +1800,8 @@ static gboolean _drop_dominated_refs(GList *forms, dt_masks_form_t *grp)
     {
       dt_masks_point_group_t *pa = a->data;
       const dt_masks_form_t *f = dt_masks_get_from_id_ext(forms, pa->formid);
-      if(!f || (f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))
+      if(!f || (f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER
+                         | DT_MASKS_DEPTH))
          || (pa->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE))
          || pa->refinement.enabled != DT_MASKS_REFINE_OFF)
         continue;
@@ -1829,7 +1831,8 @@ static gboolean _drop_dominated_refs(GList *forms, dt_masks_form_t *grp)
 static gboolean _is_plain_term(GList *forms, const dt_masks_point_group_t *pt)
 {
   const dt_masks_form_t *f = dt_masks_get_from_id_ext(forms, pt->formid);
-  return f && !(f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))
+  return f && !(f->type & (DT_MASKS_GROUP | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER
+                           | DT_MASKS_DEPTH))
          && !(pt->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE))
          && pt->refinement.enabled == DT_MASKS_REFINE_OFF;
 }
@@ -2065,7 +2068,7 @@ static gboolean _collapse_plain_wrappers(GList *forms, dt_masks_form_t *grp, con
     // group renders as none, while the channel on its own still folds in; a
     // raster element stays for the reason _collapse_single_members gives
     const dt_masks_form_t *f = dt_masks_get_from_id_ext(forms, m->formid);
-    if(!f || (f->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))) continue;
+    if(!f || (f->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_DEPTH))) continue;
 
     // the member is copied: another reference to the group keeps it
     dt_masks_point_group_t *e = calloc(1, sizeof(dt_masks_point_group_t));
@@ -2276,6 +2279,8 @@ dt_masks_form_t *dt_masks_create(const dt_masks_type_t type)
     form->functions = &dt_masks_functions_raster;
   else if(type & DT_MASKS_OBJECT)
     form->functions = &dt_masks_functions_object;
+  else if(type & DT_MASKS_DEPTH)
+    form->functions = &dt_masks_functions_depth;
 
   if(form->functions && form->functions->sanitize_config)
     form->functions->sanitize_config(type);
@@ -2465,7 +2470,8 @@ dt_masks_form_t *dt_masks_form_from_stored(dt_develop_t *dev,
     // force it here, the one place they enter the tree. by the functions,
     // which sized the points, not by the type bits: a crafted type can
     // carry a pixel form's bit along with another's
-    if(form->functions == &dt_masks_functions_object && form->points)
+    if((form->functions == &dt_masks_functions_object
+        || form->functions == &dt_masks_functions_depth) && form->points)
     {
       dt_dtdata_ref_t *ref = form->points->data;
       ref->entry[sizeof(ref->entry) - 1] = '\0';
