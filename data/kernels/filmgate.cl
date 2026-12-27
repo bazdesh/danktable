@@ -213,3 +213,172 @@ filmgate(read_only image2d_t in,
   write_imagef(out, (int2)(i, j), (float4)(_gate_floor(pix.x * a, fog), _gate_floor(pix.y * a, fog),
                                            _gate_floor(pix.z * a, fog), pix.w));
 }
+
+#define LEAST_LIGHT 0.0001845f
+
+static inline float _holder_patches(float x, float y, float blur, uint seed)
+{
+  float sum = 0.0f, amp = 0.65f;
+  for(int k = 0; k < 2; k++)
+  {
+    const float fx = floor(x), fy = floor(y);
+    const float rx = x - fx, ry = y - fy;
+    const float wx = rx * rx * (3.0f - 2.0f * rx), wy = ry * ry * (3.0f - 2.0f * ry);
+    const int i = (int)fx, j = (int)fy;
+    const uint s0 = _gate_hash((uint)j * 0x85ebca6bU ^ seed);
+    const uint s1 = _gate_hash((uint)(j + 1) * 0x85ebca6bU ^ seed);
+    const float a = _gate_cell(i, s0) + (_gate_cell(i + 1, s0) - _gate_cell(i, s0)) * wx;
+    const float b = _gate_cell(i, s1) + (_gate_cell(i + 1, s1) - _gate_cell(i, s1)) * wx;
+    sum += amp * (0.5f + (a + (b - a) * wy - 0.5f) * _gate_in_focus(blur));
+    amp = 0.35f;
+    blur *= 2.0f;
+    const float tx = 1.6f * x - 1.2f * y;
+    y = 1.2f * x + 1.6f * y;
+    x = tx;
+    seed += 0x632be5abU;
+  }
+  return sum;
+}
+
+#define BLUR_POINTS 12
+__constant float _blur_point[BLUR_POINTS] =
+  { -0.7540f, -0.5579f, -0.4122f, -0.2855f, -0.1683f, -0.0556f,
+     0.0556f,  0.1683f,  0.2855f,  0.4122f,  0.5579f,  0.7540f };
+
+static inline float _holder_shine(const float light, const float width, const float wear,
+                                  const float pixel, const float soft, const uint seed,
+                                  const float x, const float y,
+                                  const float dist, const float hole)
+{
+  if(dist < -soft) return 0.0f;
+  if(width <= 0.0f || dist > 2.0f * width + soft + 2.0f * pixel) return LEAST_LIGHT;
+
+  const float blur = sqrt(soft * soft + 2.25f * pixel * pixel);
+
+  const float crumb = 0.45f * fmin(width, 0.006f);
+  const float worn = wear * crumb
+    * (2.0f * _holder_patches(x / crumb, y / crumb, blur / crumb, seed) - 1.1f);
+  const float end = width + worn;
+  const float end_soft = fmax(0.4f * width, 1.5f * pixel);
+
+  const float gone = _holder_patches(x / 0.02f, y / 0.02f, blur / 0.02f, seed + 2U);
+  const float slow = _holder_patches(x / 0.09f, y / 0.09f, blur / 0.09f, seed + 3U) - 0.5f;
+  const float gaps = sqrt(0.0625f * soft * soft + 2.25f * pixel * pixel);
+  const float lines = 5.0f * wear * gone;
+  const float strength = light * exp2(3.0f * wear * slow) * (1.0f + 2.5f * hole);
+
+  float sum = 0.0f;
+  for(int k = 0; k < BLUR_POINTS; k++)
+  {
+    const float at = dist + soft * _blur_point[k];
+    const float holder = clamp(0.5f + at / (0.15f * soft), 0.0f, 1.0f);
+    if(holder <= 0.0f) continue;
+    const float line = _gate_wobble(at / 0.0018f, 2, gaps / 0.0018f, seed + 1U) - 0.5f;
+    const float away = 1.0f - 0.7f * clamp(at / width, 0.0f, 1.0f);
+    const float l = strength * exp2(lines * line) * away;
+    sum += holder * (l > LEAST_LIGHT
+                     ? LEAST_LIGHT * pow(l / LEAST_LIGHT, _gate_fade(at - end, end_soft))
+                     : LEAST_LIGHT);
+  }
+  return sum / BLUR_POINTS;
+}
+
+__kernel void
+filmholder(read_only image2d_t in,
+           write_only image2d_t out,
+           const int width,
+           const int height,
+           const int iwidth,
+           const int iheight,
+           const int ix0,
+           const int iy0,
+           const int dx,
+           const int dy,
+           const float to_l,
+           const float cx,
+           const float cy,
+           const float cs,
+           const float sn,
+           const float ax,
+           const float ay,
+           const float4 over,
+           const float wav,
+           const float rough,
+           const float bow,
+           const float corner,
+           const float soft,
+           const float clear,
+           const uint seed,
+           const float light,
+           const float light_width,
+           const float wear,
+           const uint light_seed,
+           const int holes,
+           const int along_x,
+           const float half_side,
+           const float half_end,
+           const float reach,
+           const float hole_width,
+           const float hole_depth,
+           const float pitch,
+           const float radius,
+           const float arc,
+           const float offset,
+           const float hole_soft,
+           const float rim_width,
+           const float hole_light,
+           const float rim)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= width || j >= height) return;
+
+  const int px = i + dx;
+  const int py = j + dy;
+  const int ix = px - ix0;
+  const int iy = py - iy0;
+  const float x = (px + 0.5f - cx) * to_l;
+  const float y = (py + 0.5f - cy) * to_l;
+
+  float hole = 0.0f, glow = 0.0f, dim = 1.0f;
+  if(holes)
+  {
+    const float t = along_x ? x : y;
+    const float n = fabs(along_x ? y : x);
+    const float p = t - offset;
+    const float side = fabs(p - pitch * floor(p / pitch + 0.5f));
+    const float across = n - (half_side - reach - _gate_bow(bow, half_side, t, half_end) + hole_depth);
+    float to_hole;
+    if(arc > 0.0f)
+      to_hole = fmax(side - hole_width, sqrt(side * side + across * across) - arc);
+    else
+    {
+      const float qt = side - hole_width + radius;
+      const float qn = fabs(across) - hole_depth + radius;
+      const float ot = fmax(qt, 0.0f), on = fmax(qn, 0.0f);
+      to_hole = sqrt(ot * ot + on * on) + fmin(fmax(qt, qn), 0.0f) - radius;
+    }
+
+    hole = _gate_fade(to_hole, hole_soft);
+    glow = _gate_fade(to_hole, 0.0015f + hole_soft + soft);
+    const float r = to_hole / rim_width;
+    dim = 1.0f - rim * exp(-r * r);
+  }
+
+  const float dist = _gate_distance(x, y, cs, sn, ax, ay, over, wav, rough,
+                                    soft / GATE_ROUGH_LENGTH, bow, corner, soft, clear, seed,
+                                    -1, (float4)(0.0f), 0, (float4)(0.0f));
+  if(ix < 0 || ix >= iwidth || iy < 0 || iy >= iheight)
+  {
+    const float s = _holder_shine(light, light_width, wear, to_l, soft, light_seed, x, y, dist, glow);
+    write_imagef(out, (int2)(i, j), (float4)(s, s, s, 0.0f));
+    return;
+  }
+
+  const float4 pix = read_imagef(in, sampleri, (int2)(ix, iy));
+  const float a = _gate_fade(dist, soft);
+  const float shine = _holder_shine(light, light_width, wear, to_l, soft, light_seed, x, y, dist, glow);
+  float4 o = (pix + (hole_light - pix) * hole) * dim * a + shine;
+  o.w = pix.w;
+  write_imagef(out, (int2)(i, j), o);
+}
