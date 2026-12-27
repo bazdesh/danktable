@@ -800,6 +800,13 @@ float *dt_develop_blend_input_mask(dt_iop_module_t *self,
                                    const float *input,
                                    const dt_iop_roi_t *roi_in);
 
+/** where a depth mask in it says that a pixel of roi_in is in front of what
+ *  the mask leaves out: above 0.5. NULL if nothing is, free with
+ *  dt_free_align() */
+float *dt_develop_blend_mask_in_front(const dt_iop_module_t *self,
+                                      const dt_dev_pixelpipe_iop_t *piece,
+                                      const dt_iop_roi_t *roi_in);
+
 /** get blend version */
 int dt_develop_blend_version(void);
 

@@ -717,6 +717,21 @@ gboolean dt_masks_depth_is_full_range(const float range[4]);
 gboolean dt_masks_depth_readable(const dt_imgid_t imgid, const dt_masks_form_t *form);
 /** the map another depth mask of the image in the darkroom uses */
 gboolean dt_masks_depth_find_map(const dt_develop_t *dev, dt_dtdata_ref_t *ref);
+/** which pixels of `roi` are nearer than what the depth mask in the group `grp`
+    leaves out, above 0.5 where they are. NULL if it is none of them, or if
+    there is no depth mask. `inverted`: the mask of the group is */
+float *dt_masks_depth_in_front(const dt_iop_module_t *module,
+                               const dt_dev_pixelpipe_iop_t *piece,
+                               const dt_masks_form_t *grp,
+                               const gboolean inverted,
+                               const dt_iop_roi_t *roi);
+/** the distances in a box of the image in the darkroom, without the odd ones
+    at both ends. `box` is that of a color picker */
+gboolean dt_masks_depth_pick(const dt_imgid_t imgid,
+                             const dt_masks_form_t *form,
+                             const dt_pickerbox_t box,
+                             float *farthest,
+                             float *nearest);
 /** the depth mask whose map is shown on the canvas, INVALID_MASKID for none.
     it shows while that mask is the one selected in the panel */
 void dt_masks_depth_view_set(const dt_mask_id_t formid);

@@ -1855,14 +1855,21 @@ static float *_mask_input(dt_iop_module_t *module,
   }
   const float *const mask = piece->input_mask;
   const gboolean strength = dt_develop_blend_mask_sets_strength(module, piece);
+  // a depth mask can tell what is in front of the sharp part: the mask is
+  // negative there
+  float *const front = strength && (module->flags() & IOP_FLAGS_MASK_SIDES)
+    ? dt_develop_blend_mask_in_front(module, piece, roi_in)
+    : NULL;
   const size_t npixels = (size_t)roi_in->width * roi_in->height;
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels; k++)
   {
     const float w = strength ? 1.0f : mask[k];
     for_three_channels(c) masked[4 * k + c] = input[4 * k + c] * w;
-    masked[4 * k + 3] = strength ? mask[k] : input[4 * k + 3];
+    masked[4 * k + 3] = !strength ? input[4 * k + 3]
+                      : front && front[k] > 0.5f ? -mask[k] : mask[k];
   }
+  dt_free_align(front);
   dt_print_pipe(DT_DEBUG_PIPE, "mask on input", pipe, module, DT_DEVICE_CPU, roi_in, roi_out);
   return masked;
 }

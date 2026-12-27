@@ -1503,6 +1503,18 @@ float *dt_develop_blend_input_mask(dt_iop_module_t *self,
   return mask;
 }
 
+float *dt_develop_blend_mask_in_front(const dt_iop_module_t *self,
+                                      const dt_dev_pixelpipe_iop_t *piece,
+                                      const dt_iop_roi_t *roi_in)
+{
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  const dt_masks_form_t *grp =
+    dt_masks_get_from_id_ext(piece->pipe->forms, dt_develop_blend_mask_group_id(self, d));
+  return grp ? dt_masks_depth_in_front(self, piece, grp,
+                                       (d->mask_combine & DEVELOP_COMBINE_INV) != 0, roi_in)
+             : NULL;
+}
+
 #ifdef HAVE_OPENCL
 static void _refine_with_detail_mask_cl(dt_iop_module_t *self,
                                         dt_dev_pixelpipe_iop_t *piece,
