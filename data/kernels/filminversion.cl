@@ -35,12 +35,16 @@
 // HD_POSITIVE_OFFSET in src/iop/filminversion.c
 #define FI_POSITIVE_OFFSET 4.0f
 
-// HD_ZONE_* and HD_SEP_DAMPING_* in src/iop/filminversion.c
+// HD_ZONE_*, HD_SEP_DAMPING_* HD_WHITE_* and HD_FILM_* in src/iop/filminversion.c
 #define FI_ZONE_SHARPNESS 4.0f
 #define FI_ZONE_SHADOW_OFFSET 0.75f
 #define FI_ZONE_HIGHLIGHT_OFFSET -0.40f
 #define FI_MIDTONE_WIDTH 0.6f
 #define FI_SEP_DAMPING_REF 0.35f
+#define FI_WHITE_HIDDEN -5.0f
+#define FI_WHITE_SHOWS -1.7f
+#define FI_FILM_ENDS 1.05f
+#define FI_FILM_GONE 1.3f
 #define FI_SEP_DAMPING_MAX 3.0f
 // HD_SKIN_* in src/iop/filminversion.c
 #define FI_SKIN_CHROMA_FULL_SHARE (0.093f / 0.149f)
@@ -413,6 +417,12 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(sat_negative && k != 1.0f)
     {
       // see the saturation in the film in _process_print()
+      const float shown = fmax(d_print.x, fmax(d_print.y, d_print.z)) - curve.z;
+      const float seen = fi_smoothstep01((log10(fmax(shown, 1e-9f)) - FI_WHITE_HIDDEN)
+                                         / (FI_WHITE_SHOWS - FI_WHITE_HIDDEN));
+      const float dense = fmin(normalized.x, fmin(normalized.y, normalized.z));
+      const float film = 1.0f - fi_smoothstep01((dense - FI_FILM_ENDS) / (FI_FILM_GONE - FI_FILM_ENDS));
+      k = 1.0f + (k - 1.0f) * fmax(film, seen);
       const float lo = fmin(v.x, fmin(v.y, v.z));
       const float4 vs = (float4)(lo) + k * (v - (float4)(lo));
       d_print = fi_hd_curve_layers(vs, curve, layer_toe_k, layer_shoulder_k);

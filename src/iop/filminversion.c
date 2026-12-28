@@ -220,6 +220,14 @@
 // in density, that keeps exactly the set saturation.
 #define HD_SEP_DAMPING_REF 0.35f
 #define HD_SEP_DAMPING_MAX 3.0f
+// how much denser than the paper a print is, as a power of 10, before its
+// color counts as seen, from not at all to fully
+#define HD_WHITE_HIDDEN -5.0f
+#define HD_WHITE_SHOWS -1.7f
+// how dense it gets on the film, as a share of its measured range, and from
+// where on it cannot be film any more
+#define HD_FILM_ENDS 1.05f
+#define HD_FILM_GONE 1.3f
 
 // Skin protection, NegPy's skin_weight() moved to Oklab of the print: full
 // protection up to the chroma of ordinary skin, none from that of vivid
@@ -2427,6 +2435,16 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float k, const float
   }
 }
 
+// a channel's density in the measured range of the film, 0 to 1
+static inline float _normalized_density(const float value, const int c,
+                                        const dt_iop_filminversion_data_t *const d,
+                                        const dt_iop_filminversion_frame_t *const frame)
+{
+  const float density = _input_density(value, _is_positive(d->mode));
+  const float range = fmaxf(frame->ceil[c] - frame->floor[c], 1e-3f);
+  return (density - frame->floor[c]) / range + d->neutral[c];
+}
+
 // The color path up to the dye adjustment: each layer's print density
 // Each layer's exposure on the paper: the negative's density, normalized,
 // flipped and timed
@@ -2436,9 +2454,7 @@ static inline void _layer_exposures(const dt_aligned_pixel_t pix_in, float v[3],
 {
   for(int c = 0; c < 3; c++)
   {
-    const float density = _input_density(pix_in[c], _is_positive(d->mode));
-    const float range = fmaxf(frame->ceil[c] - frame->floor[c], 1e-3f);
-    const float normalized = (density - frame->floor[c]) / range + d->neutral[c];
+    const float normalized = _normalized_density(pix_in[c], c, d, frame);
     // negative: invert the log-exposure axis. frame->pivot[c] already
     // bakes in v_star; frame->curv[c] is 0 unless Cast Removal found a
     // highlight reference.
@@ -2638,6 +2654,18 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     float k = _saturation_factor(D_print, separation, d->tune.separation_damping, protect, blue);
     if(d->tune.sat_negative && k != 1.0f)
     {
+      // a film holder around the picture is far denser than any film and
+      // prints white. its layers still differ, way below what the paper
+      // shows, and spreading that would bring one back into view: the white
+      // turned green or purple. a pale sky is not that dense and keeps all of
+      // its color
+      float dense = FLT_MAX;
+      for(int c = 0; c < 3; c++) dense = fminf(dense, _normalized_density(pix_in[c], c, d, frame));
+      const float film = 1.0f - _smoothstep01((dense - HD_FILM_ENDS) / (HD_FILM_GONE - HD_FILM_ENDS));
+      const float shown = fmaxf(D_print[0], fmaxf(D_print[1], D_print[2])) - frame->d_min_eff;
+      const float seen = _smoothstep01((log10f(fmaxf(shown, 1e-9f)) - HD_WHITE_HIDDEN)
+                                       / (HD_WHITE_SHOWS - HD_WHITE_HIDDEN));
+      k = 1.0f + (k - 1.0f) * fmaxf(film, seen);
       // in the film, as its layers hold each other's development back:
       // each layer's exposure is pushed away from the least exposed one,
       // which prints lightest, before the paper's curve. The curve then rolls the extra color off softly near paper
