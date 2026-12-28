@@ -340,7 +340,12 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
 
     // negative: invert the log-exposure axis. frame_pivot already bakes in
     // v_star; frame_curv is 0 unless Cast Removal found a highlight reference.
-    float4 v = frame_slope * -(normalized - frame_pivot) + frame_curv * normalized * normalized;
+    // mirror of _film_bend()
+    const float film_width = FI_FILM_GONE - FI_FILM_ENDS;
+    const float4 in_film = fmin(normalized, (float4)FI_FILM_ENDS);
+    const float4 past = clamp(normalized - FI_FILM_ENDS, 0.0f, film_width);
+    const float4 bend = in_film * in_film + FI_FILM_ENDS * past * (2.0f - past / film_width);
+    float4 v = frame_slope * -(normalized - frame_pivot) + frame_curv * bend;
     // mirror of _midtone_gamma(); a zero gamma adds nothing
     v += midtone_gamma * FI_MIDTONE_WIDTH * tanh((v - mid_c) / FI_MIDTONE_WIDTH);
 

@@ -2435,6 +2435,17 @@ static inline void _adjust_dyes(dt_aligned_pixel_t D, const float k, const float
   }
 }
 
+// n * n for the bend of the cast removal, up to where the film ends. it is
+// fitted to the film, and a parabola turns around further out: the white of a
+// film holder came back into view in cyan. so from there it goes on straight
+static inline float _film_bend(const float n)
+{
+  const float width = HD_FILM_GONE - HD_FILM_ENDS;
+  const float in = fminf(n, HD_FILM_ENDS);
+  const float past = CLAMP(n - HD_FILM_ENDS, 0.0f, width);
+  return in * in + HD_FILM_ENDS * past * (2.0f - past / width);
+}
+
 // a channel's density in the measured range of the film, 0 to 1
 static inline float _normalized_density(const float value, const int c,
                                         const dt_iop_filminversion_data_t *const d,
@@ -2458,7 +2469,7 @@ static inline void _layer_exposures(const dt_aligned_pixel_t pix_in, float v[3],
     // negative: invert the log-exposure axis. frame->pivot[c] already
     // bakes in v_star; frame->curv[c] is 0 unless Cast Removal found a
     // highlight reference.
-    v[c] = frame->slope[c] * -(normalized - frame->pivot[c]) + frame->curv[c] * normalized * normalized;
+    v[c] = frame->slope[c] * -(normalized - frame->pivot[c]) + frame->curv[c] * _film_bend(normalized);
     v[c] = _midtone_gamma(v[c], d->tune.midtone_gamma[c], frame->v_gamma[c]);
   }
   _apply_timing(v, frame);
