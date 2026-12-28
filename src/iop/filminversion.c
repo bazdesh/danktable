@@ -249,7 +249,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(34, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(35, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -416,6 +416,9 @@ typedef struct dt_iop_filminversion_params_t
   // linear input RGB, one for each range of hues, all 0 where there is none
   gboolean hold_measured;     // $DEFAULT: FALSE
   float hold_colors[36];      // $DEFAULT: 0.0
+  // the image they were read from, see _image_key(): a style or a pasted
+  // edit brings them to another one, which has to be read itself
+  int hold_image;             // $DEFAULT: 0
 } dt_iop_filminversion_params_t;
 
 // how many colors hold_colors has room for
@@ -754,13 +757,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, edge_amount));
   else if(old_version == 33)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, sat_hold));
+  else if(old_version == 34)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, hold_image));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 34;
+  *new_version = 35;
   return 0;
 }
 
@@ -1018,6 +1023,23 @@ static gboolean _holds_color(const dt_iop_filminversion_params_t *const p)
   return p->sat_hold && p->dye_separation > 1.0f && !_is_bw(p->mode);
 }
 
+// Tells images apart by file name and capture time. The database id would
+// not do: it differs between computers, and the colors would be read and
+// stored again each time an edit moves from one to the other. Never 0,
+// which stands for an image that isn't known.
+static int _image_key(const dt_image_t *const img)
+{
+  dt_hash_t hash = dt_hash(DT_INITHASH, img->filename, strlen(img->filename));
+  hash = dt_hash(hash, &img->exif_datetime_taken, sizeof(img->exif_datetime_taken));
+  return (int)(hash & 0x7fffffff) | 1;
+}
+
+// whether the stored strongest colors are those of this image
+static gboolean _hold_is_stored(const dt_iop_filminversion_params_t *const p, const dt_image_t *const img)
+{
+  return p->hold_measured && p->hold_image == _image_key(img);
+}
+
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
@@ -1041,7 +1063,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   piece->process_cl_ready = d->mask == FI_MASK_NONE;
 
   d->hold = _holds_color(p);
-  d->hold_measured = p->hold_measured;
+  d->hold_measured = _hold_is_stored(p, &self->dev->image_storage);
   memcpy(d->hold_colors, p->hold_colors, sizeof(d->hold_colors));
 
   d->measured = p->measured;
@@ -1055,7 +1077,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // needs this: when darktable reloads the whole edit it first gives every
   // module its defaults, and doing it then made the whole image render
   // again after every such reload, even with the module off.
-  if(piece->enabled && (!p->measured || (d->hold && !p->hold_measured)))
+  if(piece->enabled && (!p->measured || (d->hold && !d->hold_measured)))
     dt_dev_pixelpipe_cache_invalidate_later(pipe, self->iop_order, "filminversion measures: ");
 }
 
@@ -3864,7 +3886,7 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
   dt_iop_filminversion_params_t *p = self->params;
   dt_develop_t *dev = self->dev;
-  const gboolean hold = _holds_color(p) && !p->hold_measured;
+  const gboolean hold = _holds_color(p) && !_hold_is_stored(p, &dev->image_storage);
   if(!g || (p->measured && !hold) || !self->enabled) return;
 
   // storing adds a history item, which would discard everything above an
@@ -3881,6 +3903,7 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   {
     memcpy(p->hold_colors, g->hold_colors, sizeof(p->hold_colors));
     p->hold_measured = TRUE;
+    p->hold_image = _image_key(&dev->image_storage);
   }
   g->hold_valid = FALSE;
   dt_iop_gui_leave_critical_section(self);
