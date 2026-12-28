@@ -35,14 +35,12 @@
 // HD_POSITIVE_OFFSET in src/iop/filminversion.c
 #define FI_POSITIVE_OFFSET 4.0f
 
-// HD_ZONE_*, HD_SEP_DAMPING_* HD_WHITE_* and HD_FILM_* in src/iop/filminversion.c
+// HD_ZONE_*, HD_SEP_DAMPING_* and HD_FILM_* in src/iop/filminversion.c
 #define FI_ZONE_SHARPNESS 4.0f
 #define FI_ZONE_SHADOW_OFFSET 0.75f
 #define FI_ZONE_HIGHLIGHT_OFFSET -0.40f
 #define FI_MIDTONE_WIDTH 0.6f
 #define FI_SEP_DAMPING_REF 0.35f
-#define FI_WHITE_HIDDEN -5.0f
-#define FI_WHITE_SHOWS -1.7f
 #define FI_FILM_ENDS 1.05f
 #define FI_FILM_GONE 1.3f
 #define FI_SEP_DAMPING_MAX 3.0f
@@ -277,7 +275,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float simplify, const float palette, const float8 gather_hues,
               const float4 lab_r0, const float4 lab_r1, const float4 lab_r2,
               const float4 prt_r0, const float4 prt_r1, const float4 prt_r2,
-              const int sat_negative, const int emode, global float *edge,
+              const int sat_negative, const float film_end, const int emode, global float *edge,
               const int hold, const float16 hold_stop, const float16 hold_reach)
 {
   const int x = get_global_id(0);
@@ -422,14 +420,8 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     if(sat_negative && k != 1.0f)
     {
       // see the saturation in the film in _process_print()
-      const float shown = fmax(d_print.x, fmax(d_print.y, d_print.z)) - curve.z;
-      const float seen = fi_smoothstep01((log10(fmax(shown, 1e-9f)) - FI_WHITE_HIDDEN)
-                                         / (FI_WHITE_SHOWS - FI_WHITE_HIDDEN));
-      const float dense = fmin(normalized.x, fmin(normalized.y, normalized.z));
-      const float film = 1.0f - fi_smoothstep01((dense - FI_FILM_ENDS) / (FI_FILM_GONE - FI_FILM_ENDS));
-      k = 1.0f + (k - 1.0f) * fmax(film, seen);
-      const float lo = fmin(v.x, fmin(v.y, v.z));
-      const float4 vs = (float4)(lo) + k * (v - (float4)(lo));
+      const float from = fmax(fmin(v.x, fmin(v.y, v.z)), film_end);
+      const float4 vs = select(v, (float4)(from) + k * (v - (float4)(from)), isgreater(v, (float4)(from)));
       d_print = fi_hd_curve_layers(vs, curve, layer_toe_k, layer_shoulder_k);
       if(crosstalk)
       {

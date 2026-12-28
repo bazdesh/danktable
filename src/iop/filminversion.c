@@ -220,10 +220,6 @@
 // in density, that keeps exactly the set saturation.
 #define HD_SEP_DAMPING_REF 0.35f
 #define HD_SEP_DAMPING_MAX 3.0f
-// how much denser than the paper a print is, as a power of 10, before its
-// color counts as seen, from not at all to fully
-#define HD_WHITE_HIDDEN -5.0f
-#define HD_WHITE_SHOWS -1.7f
 // how dense it gets on the film, as a share of its measured range, and from
 // where on it cannot be film any more
 #define HD_FILM_ENDS 1.05f
@@ -551,6 +547,7 @@ typedef struct dt_iop_filminversion_frame_t
   float v_mid;           // v where green prints the exposure anchor's tone (C41)
   dt_aligned_pixel_t v_gamma; // per layer, the v that prints the reference density (middle gray),
                               // where the midtone gamma turns; [3] for B&W
+  float film_end;        // the exposure where the film ends, see _film_end()
   float anchor_scale;    // normalizes the curve pivot to 18% mid-gray
   // holding the strongest colors, see _held_saturation(): around the hue
   // circle, the saturation that takes the strongest color to the limit and
@@ -2475,6 +2472,20 @@ static inline void _layer_exposures(const dt_aligned_pixel_t pix_in, float v[3],
   _apply_timing(v, frame);
 }
 
+// The least exposure of a layer that can still come from the film
+static float _film_end(const dt_iop_filminversion_data_t *const d,
+                       const dt_iop_filminversion_frame_t *const frame)
+{
+  float v[3];
+  for(int c = 0; c < 3; c++)
+  {
+    v[c] = frame->slope[c] * -(HD_FILM_GONE - frame->pivot[c]) + frame->curv[c] * _film_bend(HD_FILM_GONE);
+    v[c] = _midtone_gamma(v[c], d->tune.midtone_gamma[c], frame->v_gamma[c]);
+  }
+  _apply_timing(v, frame);
+  return fminf(v[0], fminf(v[1], v[2]));
+}
+
 // The print's dye densities for the layers' exposures: the paper's curve,
 // then the dyes' crosstalk
 static inline void _print_from_exposures(const float v[3], dt_aligned_pixel_t D_print,
@@ -2665,24 +2676,16 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     float k = _saturation_factor(D_print, separation, d->tune.separation_damping, protect, blue);
     if(d->tune.sat_negative && k != 1.0f)
     {
-      // a film holder around the picture is far denser than any film and
-      // prints white. its layers still differ, way below what the paper
-      // shows, and spreading that would bring one back into view: the white
-      // turned green or purple. a pale sky is not that dense and keeps all of
-      // its color
-      float dense = FLT_MAX;
-      for(int c = 0; c < 3; c++) dense = fminf(dense, _normalized_density(pix_in[c], c, d, frame));
-      const float film = 1.0f - _smoothstep01((dense - HD_FILM_ENDS) / (HD_FILM_GONE - HD_FILM_ENDS));
-      const float shown = fmaxf(D_print[0], fmaxf(D_print[1], D_print[2])) - frame->d_min_eff;
-      const float seen = _smoothstep01((log10f(fmaxf(shown, 1e-9f)) - HD_WHITE_HIDDEN)
-                                       / (HD_WHITE_SHOWS - HD_WHITE_HIDDEN));
-      k = 1.0f + (k - 1.0f) * fmaxf(film, seen);
       // in the film, as its layers hold each other's development back:
       // each layer's exposure is pushed away from the least exposed one,
-      // which prints lightest, before the paper's curve. The curve then rolls the extra color off softly near paper
-      // white and black instead of the limits cutting it flat
-      const float lo = fminf(v[0], fminf(v[1], v[2]));
-      for(int c = 0; c < 3; c++) v[c] = lo + k * (v[c] - lo);
+      // which prints lightest, before the paper's curve. The curve then rolls
+      // the extra color off softly near paper white and black instead of the
+      // limits cutting it flat. not from further out than the film goes: a
+      // film holder is far denser and white, and the differences of its layers
+      // out there would come back into view as green or purple
+      const float from = fmaxf(fminf(v[0], fminf(v[1], v[2])), frame->film_end);
+      for(int c = 0; c < 3; c++)
+        if(v[c] > from) v[c] = from + k * (v[c] - from);
       _print_from_exposures(v, D_print, d, frame);
       k = 1.0f;
     }
@@ -3033,6 +3036,7 @@ static dt_iop_filminversion_frame_t _frame_from_measurement(
                                              frame.d_min_eff, frame.d_max_eff);
   }
 
+  frame.film_end = _film_end(d, &frame);
   return frame;
 }
 
@@ -3674,6 +3678,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLARG(d->tune.simplify), CLARG(d->tune.palette), CLFLARRAY(8, d->tune.gather_hues),
       CLFLARRAY(4, lab_r0), CLFLARRAY(4, lab_r1), CLFLARRAY(4, lab_r2),
       CLFLARRAY(4, prt_r0), CLFLARRAY(4, prt_r1), CLFLARRAY(4, prt_r2), CLARG(d->tune.sat_negative),
+      CLARG(frame.film_end),
       CLARG(emode), CLARG(dev_e), CLARG(frame.hold),
       CLFLARRAY(16, hold_stop), CLFLARRAY(16, hold_reach));
 }
