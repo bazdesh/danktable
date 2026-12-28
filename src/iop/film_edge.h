@@ -418,6 +418,26 @@ static inline void _film_edge_mask(const dt_film_edge_t *const g,
   }
 }
 
+// a frame of 35 mm film is this long
+#define FRAME_MM 36.0f
+
+// how much of the film's length is picture: what film gate got, compared to
+// what it made of it
+static inline float _picture_share(const dt_dev_pixelpipe_iop_t *const piece)
+{
+  for(const GList *l = piece->pipe->nodes; l; l = g_list_next(l))
+  {
+    const dt_dev_pixelpipe_iop_t *const p = l->data;
+    if(p == piece) break;
+    if(!p->enabled || !dt_iop_module_is(p->module, "filmgate")) continue;
+    const gboolean wide = p->buf_in.width >= p->buf_in.height;
+    const float in = wide ? p->buf_in.width : p->buf_in.height;
+    const float out = wide ? p->buf_out.width : p->buf_out.height;
+    if(in > 0.0f && out >= in) return in / out;
+  }
+  return 1.0f;
+}
+
 // small values need most of the travel
 static float _square_curve(const float value, const dt_bauhaus_curve_t dir)
 {

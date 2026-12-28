@@ -890,7 +890,8 @@ gboolean dt_masks_depth_available(void)
 static gboolean _hide_from_model(const dt_iop_module_t *m)
 {
   static const char *const keep[] = { "rawprepare", "flip", "rotatepixels", "scalepixels" };
-  static const char *const drop[] = { "watermark", "overlay", "filmgate", "filmholder", "vignette" };
+  static const char *const drop[] = { "watermark", "overlay", "filmgate", "filmdust", "filmholder",
+                                      "vignette" };
   for(size_t i = 0; i < G_N_ELEMENTS(drop); i++)
     if(dt_iop_module_is(m, drop[i])) return TRUE;
   for(size_t i = 0; i < G_N_ELEMENTS(keep); i++)

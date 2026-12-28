@@ -345,28 +345,10 @@ void distort_mask(dt_iop_module_t *self,
   _film_edge_mask(&g, piece, in, out, roi_in, roi_out);
 }
 
-// 35 mm film: a frame is 36 mm long and moves on by 38 mm, which is 8 holes
-#define FRAME_MM 36.0f
+// 35 mm film: a frame moves on by 38 mm, which is 8 holes
 #define ADVANCE_MM 38.0f
 #define HOLE_PITCH_MM 4.75f
 #define HOLE_DEPTH_MM 2.794f
-
-// how much of the film's length is picture: what film gate got, compared to
-// what it made of it
-static float _picture_share(const dt_dev_pixelpipe_iop_t *const piece)
-{
-  for(const GList *l = piece->pipe->nodes; l; l = g_list_next(l))
-  {
-    const dt_dev_pixelpipe_iop_t *const p = l->data;
-    if(p == piece) break;
-    if(!p->enabled || !dt_iop_module_is(p->module, "filmgate")) continue;
-    const gboolean wide = p->buf_in.width >= p->buf_in.height;
-    const float in = wide ? p->buf_in.width : p->buf_in.height;
-    const float out = wide ? p->buf_out.width : p->buf_out.height;
-    if(in > 0.0f && out >= in) return in / out;
-  }
-  return 1.0f;
-}
 
 static void _holes_setup(const dt_dev_pixelpipe_iop_t *const piece,
                          const dt_film_edge_t *const g,

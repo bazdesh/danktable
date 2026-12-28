@@ -153,6 +153,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {46.5f }, "filmicrgb", 0},
   { { 46.6f }, "filmgate", 0 },        // black frame of the film gate, before the film
   { { 46.7f }, "spektrafilm", 0 },
+  { { 46.75f }, "filmdust", 0 },       // dust on the negative, under the holder
   { { 46.8f }, "filmholder", 0 },      // film holder and sprocket holes, around the finished negative
   { {47.0f }, "colisa", 0},
   { {48.0f }, "zonesystem", 0},
@@ -279,6 +280,7 @@ const dt_iop_order_entry_t v30_order[] = {
   { {46.0f }, "filmicrgb", 0},       // same, upgraded
   { { 46.6f }, "filmgate", 0 },        // black frame of the film gate, before the film
   { { 46.7f }, "spektrafilm", 0 },
+  { { 46.75f }, "filmdust", 0 },       // dust on the negative, under the holder
   { { 46.8f }, "filmholder", 0 },      // film holder and sprocket holes, around the finished negative
   { {36.0f }, "lut3d", 0},           // apply a creative style or film emulation, possibly non-linear
   { {47.0f }, "colisa", 0},          // edit contrast while damaging colour
@@ -410,6 +412,7 @@ const dt_iop_order_entry_t v50_order[] = {
   { {46.0f }, "filmicrgb", 0},       // same, upgraded
   { { 46.6f }, "filmgate", 0 },        // black frame of the film gate, before the film
   { { 46.7f }, "spektrafilm", 0 },
+  { { 46.75f }, "filmdust", 0 },       // dust on the negative, under the holder
   { { 46.8f }, "filmholder", 0 },      // film holder and sprocket holes, around the finished negative
   { {36.0f }, "lut3d", 0},           // apply a creative style or film emulation, possibly non-linear
   { {47.0f }, "colisa", 0},          // edit contrast while damaging colour
@@ -542,6 +545,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
   { { 46.6f }, "filmgate", 0 },        // black frame of the film gate, before the film
   { { 46.7f }, "spektrafilm", 0 },
+  { { 46.75f }, "filmdust", 0 },       // dust on the negative, under the holder
   { { 46.8f }, "filmholder", 0 },      // film holder and sprocket holes, around the finished negative
   { { 36.0f }, "lut3d", 0 },         // apply a creative style or film emulation, possibly non-linear
   { { 47.0f }, "colisa", 0 },        // edit contrast while damaging colour
@@ -676,6 +680,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
   { { 46.6f }, "filmgate", 0 },        // black frame of the film gate, before the film
   { { 46.7f }, "spektrafilm", 0 },
+  { { 46.75f }, "filmdust", 0 },       // dust on the negative, under the holder
   { { 46.8f }, "filmholder", 0 },      // film holder and sprocket holes, around the finished negative
   { { 36.0f }, "lut3d", 0 },         // apply a creative style or film emulation, possibly non-linear
   { { 47.0f }, "colisa", 0 },        // edit contrast while damaging colour
@@ -813,6 +818,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "enlargecanvas", "upscale", FALSE);
   _insert_before_after(iop_order_list, "spektrafilm", "filmgate", TRUE);
   _insert_before_after(iop_order_list, "spektrafilm", "filmholder", FALSE);
+  _insert_before_after(iop_order_list, "filmholder", "filmdust", TRUE);
   _insert_before_after(iop_order_list, "blurs", "bokeh", FALSE);
 }
 

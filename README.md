@@ -11,8 +11,9 @@
 - **film highlights** - blown lights keep the colour of their surroundings; with feathering, saturation and highlight compression, allows you to pull blown highlights back and recolor them
 - **upscale** - rudimentary upscaler, 1.5/2/3/4x - I use it before spektrafilm, but you do you
 - **finalize** - a simple way to get wysiwyg output sharpening on a downscaled image, resolution calculated with a simple white frame thats included in the module
-- **film gate** - adds a black frame with rough adjustable edges around your picture
-- **film holder** - *gimmicky* - based on the film gate module, adds a black frame with rough adjustable edges around your picture, plus white sprocket holes, should be placed after the negative from spektrafilm, but before film lab
+- **film gate** - adds a black frame with rough adjustable edges around your picture, with optional camera marks like on 120 film
+- **film holder** - *gimmicky* - based on the film gate module, adds the edge of a scanning holder around the black frame (machined or filed out by hand) with the light that falls on it, plus sprocket holes, should be placed after the negative from spektrafilm, but before film lab
+- **film dust** - *also gimmicky* - the tiny specks you overlook when cleaning a scan, best seen zoomed in, goes between spektrafilm and film holder
 - **bokeh** - emulates bokeh, very fun when used with the *depth mask*
 
 ### spektrafilm additions
@@ -62,15 +63,33 @@ streak/motion/halation/bloom stayls inspired by the new LrC update, with more sl
 
 ### film gate
 
+goes before spektrafilm, so the frame is just film that got no light and the simulation does the rest. *fog* lifts the frame and the darkest blacks together. for 120 film theres a *notch* (one round or a double V) and *corner flare*, they turn with the camera on vertical photos.
+
 <img width="331" height="392" alt="image" src="https://github.com/user-attachments/assets/9b2df501-9559-40ba-888b-11547731c967" />
 
 ### film holder
 
+four types to pick from: a *machined* one and three *filed out* ones (*crisp, rough, soft*), all made to look like real scans. picking a type also sets the sizes and light to start from. with film gate on, nothing in this module touches the picture itself, only whats around it.
++ *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
++ *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
++ *film tint* - if the holder prints yellow (high subtractive saturation in film lab does that), this brings it back towards gray
++ *imperfections* - long scratches, uneven light and a fine texture, so it doesnt look like an overlay
++ *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
+
 <img width="439" height="478" alt="image" src="https://github.com/user-attachments/assets/ccb8d216-941b-4b26-a9f1-734dc4ed581c" />
+
+### film dust
+
+the amounts and sizes are measured from real diy scans. all of it is generated, so it stays sharp at any size and every photo gets its own.
++ *density* - above 0 the dust blocks the light, which prints white from a negative and black on a slide, 50% is like in the scans, 100% is solid. below 0 its the opposite, spots where the emulsion is gone
++ *larger bits* - flakes and short fibers, 0% leaves only the specks
++ you can duplicate it and put the copy before spektrafilm - thats dust that sat on the film when you took the photo, prints dark and gets the grain over it
+
+if film lab measures while theres a lot of dust, the colors can shift - turn the dust off, draw the measure area over the picture, turn the dust back on.
 
 ### finalize
 
-resizes to a set long side (frame included), sharpens at that size (amount, radius, threshold, halo limit) and adds a white frame (constant border or square), placed after the output color profile - export with no size set (0×0). *full resolution preview* toggle for pixel-exact 100% zoom, slower because it processes the image as hqp would. this one should really only be used as a finalizer, it behaves buggy when you have it running and edit other modules (crop works, but tone eq with its interactive cursor is borked. doesnt bother me at this moment)
+resizes to a set long side (frame included), sharpens at that size (amount, radius, threshold, halo limit) and adds a white frame (constant border or square), placed after the output color profile - export with no size set (0×0). the *crop* section at the bottom cuts the framed result to a film format (with the ratio next to the name) and can level it. *full resolution preview* toggle for pixel-exact 100% zoom, slower because it processes the image as hqp would. this one should really only be used as a finalizer, it behaves buggy when you have it running and edit other modules (crop works, but tone eq with its interactive cursor is borked. doesnt bother me at this moment)
 
 <img width="348" height="274" alt="image" src="https://github.com/user-attachments/assets/79e4e013-9b28-441f-bd6f-07620c76756e" />
 

@@ -988,3 +988,22 @@ filmholder(read_only image2d_t in,
   o.w = pix.w;
   write_imagef(out, (int2)(i, j), o);
 }
+
+// how much light the dust lets through was worked out before, see filmdust.c
+__kernel void
+filmdust(read_only image2d_t in,
+         write_only image2d_t out,
+         const int width,
+         const int height,
+         __global const float *left,
+         const int bare)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= width || j >= height) return;
+
+  float4 pix = read_imagef(in, sampleri, (int2)(i, j));
+  const float l = left[j * width + i];
+  pix.xyz = pix.xyz * l + (bare ? fmax(pix.xyz, 1.0f) * (1.0f - l) : 0.0f);
+  write_imagef(out, (int2)(i, j), pix);
+}
