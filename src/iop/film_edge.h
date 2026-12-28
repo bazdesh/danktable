@@ -150,6 +150,16 @@ static inline float _flare(const float d, const gboolean is_long)
   return 0.75f * n * n + 0.25f * CLAMP((0.015f - d) / 0.003f, 0.0f, 1.0f);
 }
 
+// a round notch: an arc that runs out softly at its ends, d from its middle
+static inline float _round_notch(const float d, const float half, const float depth)
+{
+  const float radius = 0.5f * (half * half + depth * depth) / depth;
+  const float arc = sqrtf(fmaxf(radius * radius - d * d, 0.0f)) - radius + depth;
+  const float ends = 0.67f * depth;
+  const float n = fmaxf(arc + ends, 0.0f);
+  return arc > ends ? arc : 0.25f * n * n / ends;
+}
+
 // marks a camera leaves on every frame, how far they go out at position t
 // along edge e: a notch in the gate (one round or two V-shaped ones), and
 // corners that flare where the film rails end before the rollers
@@ -162,8 +172,8 @@ static inline float _marks(const dt_film_edge_t *const g, const int e, const flo
   if(e == g->notch_edge)
   {
     const float d = fabsf(fabsf(t - g->notch_at) - 0.5f * g->notch_gap);
-    const float n = fmaxf(1.0f - d / g->notch_half, 0.0f);
-    out += g->notch_depth * (g->notch_gap > 0.0f ? n : n * n * (3.0f - 2.0f * n));
+    out += g->notch_gap > 0.0f ? g->notch_depth * fmaxf(1.0f - d / g->notch_half, 0.0f)
+                               : _round_notch(d, g->notch_half, g->notch_depth);
   }
   return out;
 }
@@ -288,7 +298,7 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
       // measured on two 6x7 frames: at the bottom, near the right
       g->notch_edge = !tall ? 3 : d->turned_cw ? 0 : 1;
       g->notch_at = !tall ? at * g->ax : d->turned_cw ? at * g->ay : -at * g->ay;
-      g->notch_half = 0.012f;
+      g->notch_half = 0.0098f;
       g->notch_depth = 0.0034f;
       g->notch_gap = 0.0f;
     }

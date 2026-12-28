@@ -81,6 +81,15 @@ static inline float _gate_flare(const float d, const int is_long)
   return 0.75f * n * n + 0.25f * clamp((0.015f - d) / 0.003f, 0.0f, 1.0f);
 }
 
+static inline float _gate_round_notch(const float d, const float half_width, const float depth)
+{
+  const float radius = 0.5f * (half_width * half_width + depth * depth) / depth;
+  const float arc = sqrt(fmax(radius * radius - d * d, 0.0f)) - radius + depth;
+  const float ends = 0.67f * depth;
+  const float n = fmax(arc + ends, 0.0f);
+  return arc > ends ? arc : 0.25f * n * n / ends;
+}
+
 // notch is its place, half width, depth and the gap of a pair. flare is how
 // far left and right, and top and bottom, go out, and where they end
 static inline float _gate_marks(const int e, const float t,
@@ -93,8 +102,7 @@ static inline float _gate_marks(const int e, const float t,
   if(e == notch_edge)
   {
     const float d = fabs(fabs(t - notch.x) - 0.5f * notch.w);
-    const float n = fmax(1.0f - d / notch.y, 0.0f);
-    out += notch.z * (notch.w > 0.0f ? n : n * n * (3.0f - 2.0f * n));
+    out += notch.w > 0.0f ? notch.z * fmax(1.0f - d / notch.y, 0.0f) : _gate_round_notch(d, notch.y, notch.z);
   }
   return out;
 }
