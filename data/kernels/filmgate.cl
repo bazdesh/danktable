@@ -114,7 +114,7 @@ static inline float _gate_distance(const float x, const float y,
                                   const float ax, const float ay,
                                   const float4 over, const float wav, const float rough,
                                   const float blur,
-                                  const float bow, const float corner, const float soft,
+                                  const float bow, const float4 corners,
                                   const float clear, const uint seed,
                                   const int notch_edge, const float4 notch,
                                   const int long_edge, const float4 flare)
@@ -134,6 +134,8 @@ static inline float _gate_distance(const float x, const float y,
   const float bottom = ay - _gate_edge(3, u, seed, over.w - _gate_marks(3, u, notch_edge, notch, long_edge, flare),
                                              wav, rough, blur) - by;
 
+  const float corner = v > 0.0f ? (u > 0.0f ? corners.w : corners.z)
+                                : (u > 0.0f ? corners.y : corners.x);
   const float qx = fmax(left - u, u - right) + corner;
   const float qy = fmax(top - v, v - bottom) + corner;
   const float ox = fmax(qx, 0.0f), oy = fmax(qy, 0.0f);
@@ -175,7 +177,7 @@ filmgate(read_only image2d_t in,
          const float wav,
          const float rough,
          const float bow,
-         const float corner,
+         const float4 corners,
          const float soft,
          const float clear,
          const uint seed,
@@ -207,7 +209,7 @@ filmgate(read_only image2d_t in,
   const float4 pix = read_imagef(in, sampleri, (int2)(ix, iy));
   const float x = (px + 0.5f - cx) * to_l;
   const float y = (py + 0.5f - cy) * to_l;
-  const float a = _gate_fade(_gate_distance(x, y, cs, sn, ax, ay, over, wav, rough, 0.0f, bow, corner, soft, clear, seed,
+  const float a = _gate_fade(_gate_distance(x, y, cs, sn, ax, ay, over, wav, rough, 0.0f, bow, corners, clear, seed,
                                           notch_edge, (float4)(notch_at, notch_half, notch_depth, notch_gap),
                                           long_edge, (float4)(flare, flare_end)), soft);
   write_imagef(out, (int2)(i, j), (float4)(_gate_floor(pix.x * a, fog), _gate_floor(pix.y * a, fog),
@@ -240,47 +242,531 @@ static inline float _holder_patches(float x, float y, float blur, uint seed)
   return sum;
 }
 
+static inline int _holder_facing(const float cs, const float sn, const float ax, const float ay,
+                                 const float4 over, const float4 corners,
+                                 const float x, const float y,
+                                 float *const u, float *const v, float *const fx, float *const fy)
+{
+  *u = cs * x + sn * y;
+  *v = -sn * x + cs * y;
+  const int k = (*v > 0.0f ? 2 : 0) + (*u > 0.0f ? 1 : 0);
+  const float corner = *v > 0.0f ? (*u > 0.0f ? corners.w : corners.z) : (*u > 0.0f ? corners.y : corners.x);
+  const float qx = fabs(*u) - ax + (*u > 0.0f ? over.y : over.x) + corner;
+  const float qy = fabs(*v) - ay + (*v > 0.0f ? over.w : over.z) + corner;
+  *fx = fmax(qx, 0.0f);
+  *fy = fmax(qy, 0.0f);
+  if(*fx + *fy <= 0.0f)
+  {
+    if(qx > qy) *fx = 1.0f; else *fy = 1.0f;
+  }
+  const float len = sqrt(*fx * *fx + *fy * *fy);
+  *fx *= (*u > 0.0f ? 1.0f : -1.0f) / len;
+  *fy *= (*v > 0.0f ? 1.0f : -1.0f) / len;
+  return k;
+}
+
+static inline void _holder_look_at(const float depth, const uint light_seed,
+                                   const float cs, const float sn, const float ax, const float ay,
+                                   const float4 over, const float4 corners,
+                                   const float x, const float y,
+                                   float *const gap, float *const width, float *const light)
+{
+  if(depth <= 0.0f) return;
+
+  float u, v, fx, fy;
+  const int k = _holder_facing(cs, sn, ax, ay, over, corners, x, y, &u, &v, &fx, &fy);
+  const float round = 4.0f * fx * fx * fy * fy;
+
+  const uint seed = light_seed + 0x6a09e667U;
+  float lean[6];
+  for(int i = 0; i < 6; i++)
+  {
+    const float c = 2.0f * _gate_cell(i, seed) - 1.0f;
+    lean[i] = c < 0.0f ? 0.5f * c - 0.5f : 0.5f * c + 0.5f;
+  }
+  const float turn = (2.0f * _gate_cell(6, seed) - 1.0f) * (u * fy - v * fx) / ax;
+  const float own = 2.0f * _gate_cell(8 + k, seed) - 1.0f;
+  const float own2 = 2.0f * _gate_cell(12 + k, seed) - 1.0f;
+
+  *gap *= fmax(1.0f + depth * (1.2f * (lean[0] * fx + lean[1] * fy) + 0.6f * turn + 1.0f * round * own), 0.0f);
+  *width *= fmax(1.0f + depth * (0.5f * (fx * fx - fy * fy) + 0.7f * (lean[2] * fx + lean[3] * fy)
+                                     + 0.4f * round * own2), 0.25f);
+  *light *= exp2(depth * 1.2f * (lean[4] * fx + lean[5] * fy));
+}
+
+// green light through unexposed color negative film
+#define FILM_BASE_GREEN 0.28f
+
 #define BLUR_POINTS 12
 __constant float _blur_point[BLUR_POINTS] =
   { -0.7540f, -0.5579f, -0.4122f, -0.2855f, -0.1683f, -0.0556f,
      0.0556f,  0.1683f,  0.2855f,  0.4122f,  0.5579f,  0.7540f };
 
-static inline float _holder_shine(const float light, const float width, const float wear,
-                                  const float pixel, const float soft, const uint seed,
-                                  const float x, const float y,
+static inline float _holder_shine(const float own, const float full_light, const float width, const float depth,
+                                  const float wear, const float pixel, const float soft,
+                                  const uint light_seed, const float x, const float y,
                                   const float dist, const float hole)
 {
   if(dist < -soft) return 0.0f;
-  if(width <= 0.0f || dist > 2.0f * width + soft + 2.0f * pixel) return LEAST_LIGHT;
+  const float spread = soft * (1.0f + 1.6f * depth * clamp(dist / fmax(width, 1e-6f), 0.0f, 1.5f));
+  if(width <= 0.0f || dist > 2.0f * width + spread + 2.0f * pixel)
+    return LEAST_LIGHT;
 
-  const float blur = sqrt(soft * soft + 2.25f * pixel * pixel);
+  const float blur = sqrt(spread * spread + 2.25f * pixel * pixel);
 
   const float crumb = 0.45f * fmin(width, 0.006f);
   const float worn = wear * crumb
-    * (2.0f * _holder_patches(x / crumb, y / crumb, blur / crumb, seed) - 1.1f);
+    * (2.0f * _holder_patches(x / crumb, y / crumb, blur / crumb, light_seed) - 1.1f);
   const float end = width + worn;
   const float end_soft = fmax(0.4f * width, 1.5f * pixel);
 
-  const float gone = _holder_patches(x / 0.02f, y / 0.02f, blur / 0.02f, seed + 2U);
-  const float slow = _holder_patches(x / 0.09f, y / 0.09f, blur / 0.09f, seed + 3U) - 0.5f;
-  const float gaps = sqrt(0.0625f * soft * soft + 2.25f * pixel * pixel);
-  const float lines = 5.0f * wear * gone;
-  const float strength = light * exp2(3.0f * wear * slow) * (1.0f + 2.5f * hole);
+  const float gone = _holder_patches(x / 0.02f, y / 0.02f, blur / 0.02f, light_seed + 2U);
+  const float slow = _holder_patches(x / 0.09f, y / 0.09f, blur / 0.09f, light_seed + 3U) - 0.5f;
+  const float gaps = sqrt(0.0625f * spread * spread + 2.25f * pixel * pixel);
+  const float lines = 5.0f * own * wear * gone;
+  const float light = full_light * exp2(3.0f * wear * slow) * (1.0f + 2.5f * hole);
 
   float sum = 0.0f;
   for(int k = 0; k < BLUR_POINTS; k++)
   {
-    const float at = dist + soft * _blur_point[k];
+    const float at = dist + spread * _blur_point[k];
     const float holder = clamp(0.5f + at / (0.15f * soft), 0.0f, 1.0f);
     if(holder <= 0.0f) continue;
-    const float line = _gate_wobble(at / 0.0018f, 2, gaps / 0.0018f, seed + 1U) - 0.5f;
+    const float line = _gate_wobble(at / 0.0018f, 2, gaps / 0.0018f, light_seed + 1U) - 0.5f;
     const float away = 1.0f - 0.7f * clamp(at / width, 0.0f, 1.0f);
-    const float l = strength * exp2(lines * line) * away;
+    const float l = light * exp2(lines * line) * away;
     sum += holder * (l > LEAST_LIGHT
                      ? LEAST_LIGHT * pow(l / LEAST_LIGHT, _gate_fade(at - end, end_soft))
                      : LEAST_LIGHT);
   }
   return sum / BLUR_POINTS;
+}
+
+static inline float _holder_grain(const float x, const float y, const uint seed)
+{
+  const float fx = floor(x), fy = floor(y);
+  const float rx = x - fx, ry = y - fy;
+  const float wx = rx * rx * (3.0f - 2.0f * rx), wy = ry * ry * (3.0f - 2.0f * ry);
+  const int i = (int)fx, j = (int)fy;
+  const uint s0 = _gate_hash((uint)j * 0x85ebca6bU ^ seed);
+  const uint s1 = _gate_hash((uint)(j + 1) * 0x85ebca6bU ^ seed);
+  const float a = _gate_cell(i, s0) + (_gate_cell(i + 1, s0) - _gate_cell(i, s0)) * wx;
+  const float b = _gate_cell(i, s1) + (_gate_cell(i + 1, s1) - _gate_cell(i, s1)) * wx;
+  return a + (b - a) * wy;
+}
+
+static inline float _holder_strokes(const float along, const float across, const float angle,
+                             const float thick, const float length, const uint seed)
+{
+  const float ca = cos(angle), sa = sin(angle);
+  const float p = (along * ca + across * sa) / length;
+  const float q = (across * ca - along * sa) / thick;
+  return 0.65f * _holder_grain(p, q, seed) + 0.35f * _holder_grain(2.3f * p, 2.1f * q, seed + 1U);
+}
+
+static inline float _holder_pebbles(const float x, const float y, const uint seed)
+{
+  const float fx = floor(x), fy = floor(y);
+  float best = 0.0f;
+  for(int j = -1; j <= 1; j++)
+    for(int i = -1; i <= 1; i++)
+    {
+      const int cx = (int)fx + i, cy = (int)fy + j;
+      const uint row = _gate_hash((uint)cy * 0x85ebca6bU ^ seed);
+      const float dx = cx + _gate_cell(cx, row) - x;
+      const float dy = cy + _gate_cell(cx, row + 1U) - y;
+      const float size = 0.30f + 0.50f * _gate_cell(cx, row + 2U);
+      const float shine = 0.5f + 0.5f * _gate_cell(cx, row + 3U);
+      best = fmax(best, shine * (1.0f - _gate_fade(size - sqrt(dx * dx + 1.8f * dy * dy), 0.25f)));
+    }
+  return best;
+}
+
+#define ROUND_POINTS 24
+__constant float _round_point[ROUND_POINTS][2] =
+  { { 0.1049f, 0.0330f }, { -0.1301f, 0.1543f }, { 0.0228f, -0.2007f },
+    { 0.1731f, 0.2558f }, { -0.3150f, -0.0232f }, { 0.3067f, -0.1607f },
+    { -0.1008f, 0.4167f }, { -0.1972f, -0.3511f }, { 0.4415f, 0.1934f },
+    { -0.4617f, 0.2245f }, { 0.2297f, -0.4528f }, { 0.1732f, 0.5779f },
+    { -0.5224f, -0.2711f }, { 0.6302f, -0.1051f }, { -0.3892f, 0.5898f },
+    { -0.0903f, -0.6815f }, { 0.5854f, 0.5244f }, { -0.8052f, 0.0664f },
+    { 0.6107f, -0.5724f }, { -0.0399f, 0.9469f }, { -0.6263f, -0.7203f },
+    { 1.0562f, 0.1748f }, { -0.9642f, 0.7054f }, { 0.3077f, -1.3244f } };
+
+static inline float _holder_filed(const int crisp, const float along, const float across,
+                           const float slow, const float steps, const float blur, const uint seed)
+{
+  const float turn = (along + 0.7f * across) / (crisp ? 0.055f : 0.12f);
+  const float start = floor(turn);
+  const float in = clamp((turn - start) / 0.12f, 0.0f, 1.0f);
+  const float focus = _gate_in_focus(blur / (crisp ? 0.0013f : 0.0014f));
+  const float metal = clamp(crisp ? 0.26f + 0.46f * slow : 0.84f + 0.80f * slow, 0.0f, 1.0f);
+  const float even = metal + (1.0f - metal) * exp2(-steps);
+  float sum = 0.0f;
+  for(int k = in < 1.0f ? 1 : 0; k >= 0; k--)
+  {
+    const int grip = (int)start - k;
+    const float share = k ? 1.0f - in : in;
+    const float lean = _gate_cell(grip, seed + 9U);
+    const uint marks = seed + 10U + 7U * (uint)grip;
+    float stroke;
+    if(crisp)
+    {
+      const float angle = (_gate_cell(grip, seed + 8U) < 0.5f ? -1.0f : 1.0f) * (0.12f + 0.24f * lean);
+      const float v = _holder_strokes(along, across, angle, 0.0013f, 0.012f, marks);
+      stroke = 1.0f - _gate_fade(v - 0.44f - 0.30f * slow, 0.26f);
+    }
+    else
+    {
+      const float v = _holder_strokes(along, across, 0.15f + 0.70f * lean, 0.0011f, 0.0045f, marks);
+      stroke = 1.0f - _gate_fade(v - 0.70f - 0.45f * slow, 0.09f);
+    }
+    sum += share * (even + (exp2(-steps * stroke) - even) * focus);
+  }
+  return sum;
+}
+
+static inline float _holder_shine_filed(const int type, const float own, const float full_light, const float width,
+                                        const float gap_width, const float depth, const float wear,
+                                        const float pixel, const float soft, const uint light_seed,
+                                        const float ax, const float ay,
+                                        const float x, const float y,
+                                        const float dist, const float hole, const float spill)
+{
+  const float share = 1.0f - _gate_fade(dist, soft);
+  if(share <= 0.0f) return 0.0f;
+
+  const int crisp = type == 1;
+  const int rough = type == 2;
+  const float base = crisp ? 0.30f * soft : soft;
+  const float deep = crisp ? 0.40f * soft : (rough ? 2.2f : 3.6f) * sqrt(0.0015f * soft) + 0.6f * soft;
+  const float high = 2.0f * depth * deep;
+  if(width <= 0.0f || dist > 1.6f * gap_width + 5.0f * width + 2.0f * (soft + high) + 2.0f * pixel)
+    return share * LEAST_LIGHT;
+
+  const float px = 1.5f * pixel;
+  const uint seed = light_seed + 0x51ed27U * (uint)type;
+
+  const float near = _holder_patches(x / 0.05f, y / 0.05f, 0.0f, seed + 5U);
+  const float gap = gap_width * (0.75f + 0.5f * near);
+
+  const float spread = base + high * clamp((dist - gap) / width, 0.0f, 1.3f);
+  const float blur = sqrt(spread * spread + px * px);
+
+  const float often = 0.57f - 0.25f * (own - 1.0f);
+  const float slip = crisp
+    ? wear * fmin(8.0f * own, 1.0f) * 0.43f / (1.0f - often)
+      * fmax(_holder_patches(x / 0.09f, y / 0.09f, 0.0f, seed) - often, 0.0f) : 0.0f;
+  float ends = 1.0f;
+  if(crisp)
+    ends += 9.0f * slip
+      + wear * (1.2f * (_holder_patches(x / 0.03f, y / 0.03f, blur / 0.03f, seed + 6U) - 0.6f)
+                   + 0.5f * (_holder_patches(x / 0.006f, y / 0.006f, blur / 0.006f, seed + 7U) - 0.5f));
+  else if(rough)
+    ends += wear * (0.6f * (_holder_patches(x / 0.007f, y / 0.007f, blur / 0.007f, seed) - 0.5f)
+                        + 1.0f * (_holder_patches(x / 0.05f, y / 0.05f, blur / 0.05f, seed + 6U) - 0.5f));
+  else
+    ends += wear * (0.4f * (_holder_patches(x / 0.015f, y / 0.015f, blur / 0.015f, seed) - 0.5f)
+                        + 1.0f * (_holder_patches(x / 0.10f, y / 0.10f, blur / 0.10f, seed + 6U) - 0.5f));
+  const float end = gap + width * fmax(ends, 0.15f);
+  if(dist > end + 1.5f * spread + fmax(0.5f * spread, px)) return share * LEAST_LIGHT;
+
+  const float slow = _holder_patches(x / 0.04f, y / 0.04f, 0.0f, seed + 3U) - 0.5f;
+  const float torn = clamp(12.0f * slip, 0.0f, 1.0f);
+  const float light = full_light * (rough ? 1.2f + 3.2f * spill : 1.0f + 2.5f * spill);
+  const float steps = wear * (rough ? (6.5f - 3.9f * fmin(spill, 1.0f)) * fmin(2.0f * own, 1.0f) : 5.6f);
+  const float ledge = full_light * (crisp ? 0.18f * hole : rough ? 0.11f + 0.40f * hole : 0.11f * hole);
+
+  const float fine = sqrt(0.3f * spread * spread + px * px);
+  const float edge = fmax(0.5f * spread, px);
+  const float rim_width = sqrt(0.0144f * width * width + edge * edge);
+
+  const float side = _gate_fade(fabs(x) - ax - fabs(y) + ay, 0.008f);
+  float sum = 0.0f;
+  for(int k = 0; k < 2; k++)
+  {
+    const float part = k ? 1.0f - side : side;
+    if(part <= 0.0f) continue;
+    const float along = k ? y : x;
+    const float rub = (_holder_strokes(along, dist, 0.9f, 0.0030f, 0.020f, seed + 13U) - 0.5f) * _gate_in_focus(blur / 0.0030f);
+    const float lip = ledge * exp2(3.0f * wear * rub);
+    for(int n = 0; n < ROUND_POINTS; n++)
+    {
+      const float t = along + spread * _round_point[n][0];
+      const float at = dist + spread * _round_point[n][1];
+      const float across = at - gap;
+      const float covered = _gate_fade(across, edge);
+      const float under = LEAST_LIGHT + lip * covered;
+      const float lit = (1.0f - covered) * _gate_fade(at - end, edge);
+      if(lit <= 0.0f)
+      {
+        sum += part * under;
+        continue;
+      }
+
+      float wall;
+      if(crisp)
+      {
+        const float w = (_holder_strokes(t, across, 0.15f, 0.0007f, 0.005f, seed + 14U) - 0.5f) * _gate_in_focus(fine / 0.0007f);
+        wall = 0.0f;
+        if(torn < 1.0f)
+          wall += (1.0f - torn) * exp2(-0.7f * steps * w) * _holder_filed(1, t, across, slow, steps, fine, seed);
+        if(torn > 0.0f)
+        {
+          const float grain = 0.33f + (_holder_pebbles(t / 0.0021f, across / 0.0021f, seed + 11U) - 0.33f)
+            * _gate_in_focus(fine / 0.0021f) + 0.6f * w;
+          const float dark = _gate_fade(fmin(across, end - at) - 0.0010f - 0.0020f * w, 0.0012f);
+          wall += torn * exp2(-steps * (0.95f + 1.0f * near) * grain * (1.0f - 0.8f * dark));
+        }
+        wall *= exp2(wear * (1.7f + 3.0f * slow - 2.4f * clamp(across / (end - gap), 0.0f, 1.0f)));
+      }
+      else if(rough)
+      {
+        const float clump = _holder_patches(t / 0.013f, across / 0.006f, fine / 0.006f, seed + 12U) - 0.5f;
+        const float high_up = clamp(across / width, 0.0f, 1.0f);
+        wall = _holder_filed(0, t, across, slow + own * (1.2f * clump - 0.35f * high_up)
+                                       - 0.15f * fmax(own - 1.0f, 0.0f), steps, fine, seed)
+          * exp2(wear * (0.5f + 3.0f * slow + 3.0f * own * high_up * clump));
+      }
+      else
+        wall = exp2(wear * (0.8f * (_holder_strokes(t, across, 1.25f, 0.0050f, 0.015f, seed + 10U) - 0.5f) * _gate_in_focus(fine / 0.0050f)
+                                + 1.5f * slow
+                                + 1.2f * (_holder_patches(t / 0.012f, across / 0.012f, fine / 0.012f, seed + 12U) - 0.5f)));
+      const float up = clamp(across / (end - gap), 0.0f, 1.0f);
+      const float rim = across / rim_width;
+      wall *= light * exp2(depth * 1.2f * (0.12f * width / rim_width * exp(-rim * rim) - (crisp ? 0.0f : up)));
+      sum += part * (under + fmax(wall - under, 0.0f) * lit);
+    }
+  }
+  return share * sum / ROUND_POINTS;
+}
+
+// the same as in filmholder.c
+#define SHADOW_REACH 0.045f
+
+static inline float _holder_shadow(const float own, const float wear, const float pixel,
+                                   const float soft, const uint light_seed,
+                                   const float ax, const float ay, const float wide,
+                                   const float strong, const float x, const float y,
+                                   const float dist, float *const cover)
+{
+  *cover = 0.0f;
+  const uint seed = light_seed + 0x9e3779b9U;
+  const float even = 1.8f * (_holder_patches(x / 0.05f, y / 0.05f, 0.0f, seed) - 0.5f)
+    + 2.4f * (_holder_patches(x / 0.16f, y / 0.16f, 0.0f, seed + 7U) - 0.5f);
+  const float reach = fmin(0.0055f * wide * own * exp2(even) * pow(clamp(strong, 0.15f, 5.0f), 0.7f),
+                            0.7f * SHADOW_REACH);
+  const float in = -dist / fmax(reach, 1e-6f);
+  const float melt = 0.45f + soft / fmax(reach, 1e-6f);
+  if(own <= 0.0f || in >= 0.9f + melt) return 1.0f;
+  const float blur = sqrt(0.25f * soft * soft + 2.25f * pixel * pixel);
+  const float u = (0.8f * x - 0.6f * y) / 0.0010f, w = (0.6f * x + 0.8f * y) / 0.0010f;
+  const float speck = 0.75f * (_holder_patches(u, w, blur / 0.0010f, seed + 2U)
+                               + _holder_patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur / 0.0010f, seed + 17U) - 1.0f);
+  const int lies = ax >= ay;
+  const float v = _holder_strokes(lies ? x : y, lies ? y : x, 0.05f, 0.0005f, 0.013f, seed + 5U);
+  const float scratch = (_gate_fade(0.80f - v, 0.06f) - _gate_fade(v - 0.18f, 0.06f)) * _gate_in_focus(blur / 0.0005f);
+  const float dull = _holder_patches(x / 0.02f, y / 0.02f, 0.0f, seed + 9U) - 0.5f;
+  const float some = clamp(4.0f * (_holder_patches(x / 0.035f, y / 0.035f, 0.0f, seed + 13U) - 0.42f), 0.0f, 1.0f);
+  const float scuff = 0.009f * wear * some
+    * fmax(_holder_patches(x / 0.007f, y / 0.004f, blur / 0.004f, seed + 11U) - 0.50f, 0.0f);
+  const float hair = _holder_strokes(lies ? x : y, lies ? y : x, 0.35f, 0.0006f, 0.005f, seed + 15U) - 0.5f;
+  const float dim = _gate_fade(-dist - scuff, 0.0008f + 0.5f * soft) * fmin(scuff / 0.0006f, 1.0f)
+    * fmax(1.4f + 5.0f * hair * _gate_in_focus(blur / 0.0006f), 0.0f);
+
+  const float all = fmin(2.5f * own, 1.0f);
+  *cover = _gate_fade(in - 0.9f, melt) * all;
+  const float seen = 2.0f * wear * clamp(strong, 0.5f, 1.5f);
+  return exp2(-*cover * (0.95f + 0.8f * dull + seen * (1.6f * speck + 0.5f * scratch)) - dim * all);
+}
+
+static inline float4 _holder_tint(const float shine, const float share, const float hole,
+                                  const float4 gain, const float4 bend)
+{
+  if(gain.x == 1.0f || shine <= 0.0f) return (float4)(shine, shine, shine, 0.0f);
+  const float level = shine / (fmax(share, 1e-3f) * FILM_BASE_GREEN);
+  return shine * (float4)(pow(gain.xyz * pow((float3)(level), bend.xyz), (float3)(1.0f - 0.5f * hole)), 0.0f);
+}
+
+#define VIEW_POINTS 32
+__constant float _view_point[VIEW_POINTS][3] =
+  { { 0.305f, 0.000f, 0.217f }, { 0.296f, -0.350f, 0.286f }, { 0.496f, 0.266f, 0.333f },
+    { 0.621f, -0.190f, 0.372f }, { 0.240f, 0.687f, 0.408f }, { 0.788f, 0.144f, 0.440f },
+    { 0.708f, -0.509f, 0.472f }, { 0.713f, 0.614f, 0.503f }, { 1.002f, -0.112f, 0.534f },
+    { 0.521f, -0.943f, 0.565f }, { 1.069f, 0.413f, 0.596f }, { 1.113f, -0.490f, 0.627f },
+    { 0.713f, 1.072f, 0.659f }, { 1.358f, 0.094f, 0.693f }, { 1.033f, -0.999f, 0.727f },
+    { 1.275f, 0.820f, 0.762f }, { 1.559f, -0.356f, 0.799f }, { 0.272f, -1.663f, 0.838f },
+    { 1.720f, 0.443f, 0.879f }, { 1.605f, -0.963f, 0.922f }, { 1.367f, 1.424f, 0.968f },
+    { 2.080f, -0.089f, 1.017f }, { 1.299f, -1.772f, 1.069f }, { 2.097f, 0.997f, 1.125f },
+    { 2.315f, -0.821f, 1.185f }, { 1.125f, 2.346f, 1.251f }, { 2.735f, 0.380f, 1.322f },
+    { 2.289f, -1.838f, 1.401f }, { 2.479f, 1.908f, 1.487f }, { 3.302f, -0.515f, 1.584f },
+    { 1.420f, -3.287f, 1.691f }, { 3.651f, 1.225f, 1.813f } };
+
+static inline float3 _holder_view_at(__global const float4 *view, const int width, const int height,
+                                     const int levels, const float first_cell,
+                                     const float x0, const float y0,
+                                     const float px, const float py, const float size)
+{
+  const float level = clamp(log2(fmax(size / first_cell, 1.0f)), 0.0f, levels - 1.0f);
+  float3 sum = (float3)(0.0f);
+  int at = 0, iw = width, ih = height;
+  float cell = first_cell;
+  for(int l = 0; l < levels && l < level + 1.0f; l++)
+  {
+    const float share = 1.0f - fabs(level - l);
+    if(share > 0.0f)
+    {
+      const float fx = clamp((px - x0) / cell - 0.5f, 0.0f, iw - 1.0f);
+      const float fy = clamp((py - y0) / cell - 0.5f, 0.0f, ih - 1.0f);
+      const int i0 = (int)fx, j0 = (int)fy;
+      const int i1 = min(i0 + 1, iw - 1), j1 = min(j0 + 1, ih - 1);
+      const float rx = fx - i0, ry = fy - j0;
+      sum += share * ((1.0f - ry) * ((1.0f - rx) * view[at + j0 * iw + i0].xyz + rx * view[at + j0 * iw + i1].xyz)
+                      + ry * ((1.0f - rx) * view[at + j1 * iw + i0].xyz + rx * view[at + j1 * iw + i1].xyz));
+    }
+    at += iw * ih;
+    iw = (iw + 1) / 2;
+    ih = (ih + 1) / 2;
+    cell *= 2.0f;
+  }
+  return sum;
+}
+
+static inline float _holder_scratches(const float along, const float across, const float pixel, const uint seed)
+{
+  const float apart = 0.0016f;
+  const int row = (int)floor(across / apart);
+  float most = 0.0f;
+  for(int j = row - 1; j <= row + 1; j++)
+  {
+    if(_gate_cell(j, seed) >= 0.3f) continue;
+    const float half_way = 0.10f + 0.40f * _gate_cell(j, seed + 1U);
+    const float past = fabs(along - (_gate_cell(j, seed + 2U) - 0.5f)) - half_way;
+    if(past >= 0.0f) continue;
+    const float at = (j + _gate_cell(j, seed + 3U)) * apart + 0.0015f * (_gate_cell(j, seed + 4U) - 0.5f) * along;
+    const float thick = 0.00010f + 0.00012f * _gate_cell(j, seed + 5U);
+    const float shown = fmax(thick, 0.6f * pixel);
+    most = fmax(most, _gate_fade(fabs(across - at) - shown, 0.5f * shown) * thick / shown
+                       * (0.4f + 0.6f * _gate_cell(j, seed + 6U)) * fmin(-past / 0.05f, 1.0f));
+  }
+  return most;
+}
+
+static inline float3 _holder_flawed(const float amount, const float off, const float past,
+                                    const float pixel, const int along_x, const uint seed,
+                                    const float x, const float y, const float film)
+{
+  const float share = amount * fmax(off, 1.0f - film);
+  if(share <= 0.0f)
+    return (float3)(1.0f);
+  const float along = along_x ? x : y, across = along_x ? y : x;
+  const float uneven = 0.9f * (_holder_patches(x / 0.20f, y / 0.20f, 0.0f, seed) - 0.5f)
+    + 0.5f * (_holder_patches(x / 0.04f, y / 0.04f, 0.0f, seed + 3U) - 0.5f);
+  const float hue = 0.35f * (_holder_patches(x / 0.15f, y / 0.15f, 0.0f, seed + 5U) - 0.5f);
+  const float size = 0.0006f, blur = 1.2f * pixel / size;
+  const float u = (0.8f * x - 0.6f * y) / size, w = (0.6f * x + 0.8f * y) / size;
+  const float fine = _holder_patches(u, w, blur, seed + 7U)
+    + _holder_patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, seed + 9U) - 1.0f;
+  const float scratch = past > 0.0f
+    ? _holder_scratches(along, across, pixel, seed + 11U) * clamp(past / 0.002f, 0.0f, 1.0f) : 0.0f;
+  const float all = share * (uneven + (0.38f - 0.22f * film) * fine - 0.6f * scratch * film);
+  return exp2((float3)(all + share * hue, all, all - share * hue));
+}
+
+// the holes for _holder_hole_fan()
+#define FAN along_x, half_side, half_end, reach, hole_width, pitch, offset, hole_shift, hole_cs, hole_sn, \
+            hole_soft, bow
+
+static inline float _holder_hole_fan(const int along_x, const float half_side, const float half_end,
+                                     const float reach, const float hole_width, const float pitch,
+                                     const float offset, const float hole_shift,
+                                     const float hole_cs, const float hole_sn,
+                                     const float hole_soft, const float bow,
+                                     const float x, const float y, const float up)
+{
+  const float along = along_x ? x : y;
+  const float over = along_x ? y : x;
+  const float t = hole_cs * along + hole_sn * over;
+  const float n = fabs(hole_cs * over - hole_sn * along - hole_shift);
+  const float p = t - offset;
+  const float side = fabs(p - pitch * floor(p / pitch + 0.5f));
+  const float blur = 0.5f * (0.0015f + hole_soft);
+  const float up2 = up * up + blur * blur;
+  float sum = 0.0f;
+  for(int k = -1; k <= 1; k++)
+  {
+    const float a = hole_width - side + k * pitch, b = hole_width + side - k * pitch;
+    sum += 0.5f * (a / sqrt(a * a + up2) + b / sqrt(b * b + up2));
+  }
+  const float before = half_side - reach - _gate_bow(bow, half_side, t, half_end) - n;
+  return fmin(sum, 1.0f) * exp(-fmax(before, 0.0f) / 0.009f);
+}
+
+// everything the light from the picture needs besides the place
+#define FROM_PICTURE type, cs, sn, ax, ay, over, corners, to_l, cx, cy, gap_here, width_here, \
+                     view, amount, plate, view_cell, view_x0, view_y0, \
+                     view_width, view_height, view_levels, view_clear
+
+static inline float3 _holder_from_picture(const int type, const float cs, const float sn,
+                                          const float ax, const float ay,
+                                          const float4 over, const float4 corners,
+                                          const float to_l, const float cx, const float cy,
+                                          const float gap_here, const float width_here,
+                                          __global const float4 *view,
+                                          const float amount, const float plate,
+                                          const float view_cell, const float view_x0, const float view_y0,
+                                          const int view_width, const int view_height,
+                                          const int view_levels, const float4 view_clear,
+                                          const float x, const float y, const float dist,
+                                          const float through, const float spill)
+{
+  float u, v, fx, fy;
+  _holder_facing(cs, sn, ax, ay, over, corners, x, y, &u, &v, &fx, &fy);
+  const float nx = cs * fx - sn * fy, ny = sn * fx + cs * fy;
+  const float up = clamp((dist - gap_here) / fmax(width_here, 1e-6f), 0.0f, 1.2f);
+  const float high = plate * (0.1f + 0.9f * up);
+  const float out_by = fmax(dist, 0.0f);
+  float3 seen = (float3)(0.0f);
+  for(int n = 0; n < VIEW_POINTS; n++)
+  {
+    const float away = out_by + high * _view_point[n][0], along = high * _view_point[n][1];
+    seen += _holder_view_at(view, view_width, view_height, view_levels, view_cell, view_x0, view_y0,
+                            (x - nx * away - ny * along) / to_l + cx,
+                            (y - ny * away + nx * along) / to_l + cy,
+                            high * _view_point[n][2] / to_l);
+  }
+  seen /= VIEW_POINTS * (1.0f - 0.4f * fmin(up, 1.0f)) * view_clear.xyz;
+
+  const float wall = clamp((dist - gap_here) / fmax(0.2f * width_here, 1e-6f) + 0.5f, 0.0f, 1.0f);
+  const float film = type == 2 ? 0.11f + (1.2f - 0.11f) * wall : type == 0 ? 1.0f : 0.02f + 0.98f * wall;
+  const float open = type == 2 ? 0.40f * through * (1.0f - wall) + 3.2f * spill * wall
+                               : 2.5f * (through * (1.0f - wall) + spill * wall);
+  return pow(clamp((film * seen + open) / (film + open), 0.02f, 4.0f), (float3)(amount));
+}
+
+__kernel void
+filmholder_view(read_only image2d_t in,
+                __global float4 *view,
+                const int width,
+                const int height,
+                const int iwidth,
+                const int iheight,
+                const int cell,
+                const int fx,
+                const int fy)
+{
+  const int i = get_global_id(0);
+  const int j = get_global_id(1);
+  if(i >= width || j >= height) return;
+
+  const int i0 = max(0, fx + i * cell), i1 = min(iwidth, fx + (i + 1) * cell);
+  const int j0 = max(0, fy + j * cell), j1 = min(iheight, fy + (j + 1) * cell);
+  float4 sum = (float4)(0.0f);
+  for(int q = j0; q < j1; q++)
+    for(int p = i0; p < i1; p++)
+      sum += fmax(read_imagef(in, sampleri, (int2)(p, q)), 0.0f);
+  sum.w = 0.0f;
+  view[j * width + i] = sum / (float)((i1 - i0) * (j1 - j0));
 }
 
 __kernel void
@@ -305,14 +791,21 @@ filmholder(read_only image2d_t in,
            const float wav,
            const float rough,
            const float bow,
-           const float corner,
+           const float4 corners,
            const float soft,
            const float clear,
            const uint seed,
+           const int type,
            const float light,
            const float light_width,
+           const float gap,
+           const float depth,
+           const float fan,
            const float wear,
+           const float own,
            const uint light_seed,
+           const float gain_r, const float gain_g, const float gain_b,
+           const float bend_r, const float bend_g, const float bend_b,
            const int holes,
            const int along_x,
            const float half_side,
@@ -324,10 +817,49 @@ filmholder(read_only image2d_t in,
            const float radius,
            const float arc,
            const float offset,
+           const float hole_shift,
+           const float hole_cs,
+           const float hole_sn,
            const float hole_soft,
            const float rim_width,
            const float hole_light,
-           const float rim)
+           const float rim,
+           __global const float4 *view,
+           const float amount,
+           const float plate,
+           const float view_cell,
+           const float view_x0,
+           const float view_y0,
+           const int view_width,
+           const int view_height,
+           const int view_levels,
+           const float4 view_clear,
+           const float flaws,
+           const uint flaws_seed,
+           const int framed,
+           const float gate_scale,
+           const float gate_dx,
+           const float gate_dy,
+           const float gate_cs,
+           const float gate_sn,
+           const float gate_ax,
+           const float gate_ay,
+           const float4 gate_over,
+           const float gate_wav,
+           const float gate_rough,
+           const float gate_bow,
+           const float4 gate_corners,
+           const float gate_soft,
+           const float gate_clear,
+           const uint gate_seed,
+           const int notch_edge,
+           const float notch_at,
+           const float notch_half,
+           const float notch_depth,
+           const float notch_gap,
+           const int long_edge,
+           const float2 flare,
+           const float2 flare_end)
 {
   const int i = get_global_id(0);
   const int j = get_global_id(1);
@@ -343,8 +875,10 @@ filmholder(read_only image2d_t in,
   float hole = 0.0f, glow = 0.0f, dim = 1.0f;
   if(holes)
   {
-    const float t = along_x ? x : y;
-    const float n = fabs(along_x ? y : x);
+    const float along = along_x ? x : y;
+    const float over_film = along_x ? y : x;
+    const float t = hole_cs * along + hole_sn * over_film;
+    const float n = fabs(hole_cs * over_film - hole_sn * along - hole_shift);
     const float p = t - offset;
     const float side = fabs(p - pitch * floor(p / pitch + 0.5f));
     const float across = n - (half_side - reach - _gate_bow(bow, half_side, t, half_end) + hole_depth);
@@ -359,26 +893,98 @@ filmholder(read_only image2d_t in,
       to_hole = sqrt(ot * ot + on * on) + fmin(fmax(qt, qn), 0.0f) - radius;
     }
 
+    to_hole += flaws * 0.0003f * (_holder_patches(x / 0.005f, y / 0.005f, hole_soft / 0.005f, flaws_seed + 21U) - 0.5f);
     hole = _gate_fade(to_hole, hole_soft);
     glow = _gate_fade(to_hole, 0.0015f + hole_soft + soft);
     const float r = to_hole / rim_width;
-    dim = 1.0f - rim * exp(-r * r);
+    const float some = flaws > 0.0f
+      ? clamp(1.0f + flaws * (2.2f * _holder_patches(x / 0.012f, y / 0.012f, 0.0f, flaws_seed + 23U) - 1.3f), 0.1f, 1.4f)
+      : 1.0f;
+    dim = fmax(1.0f - rim * some * exp(-r * r), 0.0f);
   }
 
+  const float through = hole_light * glow;
+  const float4 gain = (float4)(gain_r, gain_g, gain_b, 0.0f);
+  const float4 bend = (float4)(bend_r, bend_g, bend_b, 0.0f);
   const float dist = _gate_distance(x, y, cs, sn, ax, ay, over, wav, rough,
-                                    soft / GATE_ROUGH_LENGTH, bow, corner, soft, clear, seed,
+                                    soft / GATE_ROUGH_LENGTH, bow, corners, clear, seed,
                                     -1, (float4)(0.0f), 0, (float4)(0.0f));
-  if(ix < 0 || ix >= iwidth || iy < 0 || iy >= iheight)
+  float gap_here = gap, width_here = light_width, light_here = light;
+  if(dist > -0.05f)
+    _holder_look_at(depth, light_seed, cs, sn, ax, ay, over, corners, x, y,
+                    &gap_here, &width_here, &light_here);
+  const float high_up = (dist - gap_here) / fmax(light_width, 1e-6f);
+  float bare = glow, spill = type == 2 ? 0.6f : 0.0f;
+  if(holes)
   {
-    const float s = _holder_shine(light, light_width, wear, to_l, soft, light_seed, x, y, dist, glow);
-    write_imagef(out, (int2)(i, j), (float4)(s, s, s, 0.0f));
+    spill = through;
+    if(fan > 0.0f && dist > -soft)
+    {
+      const float wide = hole_light * _holder_hole_fan(FAN, x, y, plate * clamp(high_up, 0.0f, 1.3f));
+      const float white = fmin(3.5f * wide / (1.0f + 2.5f * wide), 1.0f);
+      bare += fan * (white - bare) * clamp(5.0f * high_up + 0.5f, 0.0f, 1.0f);
+      spill += fan * (wide - spill);
+    }
+  }
+  const int inside = ix >= 0 && ix < iwidth && iy >= 0 && iy < iheight;
+  const float a = inside ? _gate_fade(dist, soft) : 0.0f;
+  const float all = type
+    ? _holder_shine_filed(type, own, light_here, width_here, gap_here, depth, wear, to_l, soft, light_seed, ax, ay, x, y, dist, through, spill)
+    : _holder_shine(own, light_here, width_here, depth, wear, to_l, soft, light_seed, x, y, dist, spill);
+  float4 shine = _holder_tint(all, 1.0f - a, bare, gain, bend);
+  const float least = LEAST_LIGHT * (1.0f - a);
+  if(amount > 0.0f && all > 1.001f * least && a < 1.0f)
+  {
+    const float3 change = _holder_from_picture(FROM_PICTURE, x, y, dist, through, holes ? spill : 0.0f);
+    shine.xyz *= 1.0f + (change - 1.0f) * (1.0f - least / all);
+  }
+  float off = inside ? 0.0f : 1.0f, past = 0.0f;
+  if(inside && framed)
+  {
+    const float gx = x * gate_scale + gate_dx, gy = y * gate_scale + gate_dy;
+    past = along_x ? fabs(gate_cs * gy - gate_sn * gx) - gate_ay + fmin(gate_over.z, gate_over.w)
+                   : fabs(gate_cs * gx + gate_sn * gy) - gate_ax + fmin(gate_over.x, gate_over.y);
+    const float to_gate = _gate_distance(gx, gy,
+                                         gate_cs, gate_sn, gate_ax, gate_ay, gate_over, gate_wav, gate_rough,
+                                         0.0f, gate_bow, gate_corners, gate_clear, gate_seed,
+                                         notch_edge, (float4)(notch_at, notch_half, notch_depth, notch_gap),
+                                         long_edge, (float4)(flare, flare_end));
+    off = clamp((to_gate - gate_soft) / 0.0025f, 0.0f, 1.0f);
+  }
+  const float3 left = flaws > 0.0f
+    ? _holder_flawed(flaws, off, past, to_l, along_x, flaws_seed, x, y, a * (1.0f - hole)) : (float3)(1.0f);
+  if(!inside)
+  {
+    shine.xyz *= left;
+    write_imagef(out, (int2)(i, j), shine);
     return;
   }
 
   const float4 pix = read_imagef(in, sampleri, (int2)(ix, iy));
-  const float a = _gate_fade(dist, soft);
-  const float shine = _holder_shine(light, light_width, wear, to_l, soft, light_seed, x, y, dist, glow);
-  float4 o = (pix + (hole_light - pix) * hole) * dim * a + shine;
+  float4 film = (float4)(1.0f);
+  if(type == 3 && a > 0.0f && hole < 1.0f && dist > -SHADOW_REACH - soft && (off > 0.0f || !framed))
+  {
+    float3 back = (float3)(1.0f);
+    if(amount > 0.0f)
+    {
+      float u, v, fx, fy;
+      _holder_facing(cs, sn, ax, ay, over, corners, x, y, &u, &v, &fx, &fy);
+      const float to = gap_here + 0.6f * width_here;
+      back = _holder_from_picture(FROM_PICTURE, x + (cs * fx - sn * fy) * (to - dist),
+                                  y + (sn * fx + cs * fy) * (to - dist), to, 0.0f,
+                                  holes ? hole_light * _holder_hole_fan(FAN, x, y, 0.5f * plate) : 0.0f);
+    }
+    const float light_back = 0.25f * back.x + 0.6f * back.y + 0.15f * back.z;
+    float cover;
+    const float dark = _holder_shadow(own, wear, to_l, soft, light_seed, ax, ay,
+                                      width_here / fmax(light_width, 1e-6f),
+                                      light_back * light_here / (0.7f * 0.1845f), x, y, dist, &cover);
+    film.xyz = pow(pow((float3)(dark), 1.0f + bend.xyz) * pow(back / light_back, (float3)(0.6f * cover)),
+                   (float3)((1.0f - hole) * (framed ? off : 1.0f)));
+  }
+  float4 o = (pix * film + (hole_light - pix) * hole) * dim * a
+    + shine;
+  o.xyz *= left;
   o.w = pix.w;
   write_imagef(out, (int2)(i, j), o);
 }

@@ -63,7 +63,7 @@ typedef struct dt_iop_filmgate_params_t
   float flare;          // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "corner flare"
 } dt_iop_filmgate_params_t;
 
-typedef dt_iop_filmgate_params_t dt_iop_filmgate_data_t;
+typedef dt_film_gate_data_t dt_iop_filmgate_data_t;
 
 typedef struct dt_iop_filmgate_global_data_t
 {
@@ -171,16 +171,7 @@ static void _setup(const dt_dev_pixelpipe_iop_t *const piece,
                    dt_film_edge_t *const g)
 {
   const dt_iop_filmgate_data_t *const d = piece->data;
-  const dt_film_edge_params_t e = {
-    .sides = d->sides, .top_bottom = d->top_bottom, .overlap = d->overlap,
-    .shift_x = d->shift_x, .shift_y = d->shift_y,
-    .rotation = d->rotation, .jitter = d->jitter,
-    .corner = d->corner, .softness = d->softness,
-    .waviness = d->waviness, .roughness = d->roughness, .bow = d->bow,
-    .variant = d->variant, .salt = 0, .shift_opening = FALSE,
-    .notch = d->notch, .notch_at = d->notch_position, .flare = d->flare,
-    .turned_cw = dt_image_orientation(&piece->pipe->image) == ORIENTATION_ROTATE_CW_90_DEG };
-  _film_edge_setup(&e, piece->pipe->image.id, width, height, scale, g);
+  _film_edge_setup(&d->edge, piece->pipe->image.id, width, height, scale, g);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -188,7 +179,18 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  memcpy(piece->data, p1, sizeof(dt_iop_filmgate_params_t));
+  const dt_iop_filmgate_params_t *const p = (dt_iop_filmgate_params_t *)p1;
+  dt_iop_filmgate_data_t *const d = piece->data;
+  d->edge = (dt_film_edge_params_t) {
+    .sides = p->sides, .top_bottom = p->top_bottom, .overlap = p->overlap,
+    .shift_x = p->shift_x, .shift_y = p->shift_y,
+    .rotation = p->rotation, .jitter = p->jitter,
+    .corner = p->corner, .softness = p->softness,
+    .waviness = p->waviness, .roughness = p->roughness, .bow = p->bow,
+    .variant = p->variant, .salt = 0, .shift_opening = FALSE,
+    .notch = p->notch, .notch_at = p->notch_position, .flare = p->flare,
+    .turned_cw = dt_image_orientation(&pipe->image) == ORIENTATION_ROTATE_CW_90_DEG };
+  d->fog = p->fog;
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -354,7 +356,7 @@ int process_cl(dt_iop_module_t *self,
      CLARG(m.to_l), CLARG(m.cx), CLARG(m.cy),
      CLARG(g.cs), CLARG(g.sn), CLARG(g.ax), CLARG(g.ay),
      CLARRAY(4, g.over), CLARG(g.wav), CLARG(g.rough), CLARG(g.bow),
-     CLARG(g.corner), CLARG(g.soft), CLARG(clear), CLARG(g.seed),
+     CLARRAY(4, g.corners), CLARG(g.soft), CLARG(clear), CLARG(g.seed),
      CLARG(g.notch_edge), CLARG(g.notch_at), CLARG(g.notch_half), CLARG(g.notch_depth), CLARG(g.notch_gap),
      CLARG(g.long_edge), CLARRAY(2, g.flare), CLARRAY(2, g.flare_end), CLARG(fog));
 }

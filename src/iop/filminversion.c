@@ -2647,35 +2647,67 @@ static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
   pix_out[3] = pix_in[3];
 }
 
+// The part of the frame to measure without a drawn area: the picture minus
+// HD_ANALYSIS_EDGE_MARGIN on every side. film gate and film holder know
+// where the picture lies inside what they put around it.
+static void _whole_picture(const dt_dev_pixelpipe_iop_t *const piece, const dt_iop_roi_t *const roi, int box[4])
+{
+  float x0 = 0.0f, y0 = 0.0f, x1 = roi->width, y1 = roi->height;
+  float corner[8];
+  gboolean framed = FALSE;
+  for(const GList *l = piece->pipe->nodes; l && l->data != piece; l = g_list_next(l))
+  {
+    dt_dev_pixelpipe_iop_t *const p = l->data;
+    if(!p->enabled || !p->data
+       || (dt_pipe_is_basic(piece->pipe) && dt_iop_module_is_skipped(piece->module->dev, p->module)))
+      continue;
+    if(!framed && (dt_iop_module_is(p->module, "filmgate") || dt_iop_module_is(p->module, "filmholder")))
+    {
+      const float w = p->buf_in.width, h = p->buf_in.height;
+      const float whole[8] = { 0.0f, 0.0f, w, 0.0f, w, h, 0.0f, h };
+      memcpy(corner, whole, sizeof(corner));
+      framed = TRUE;
+    }
+    if(framed && p->module->distort_transform) p->module->distort_transform(p->module, p, corner, 4);
+  }
+  if(framed)
+  {
+    // the smallest upright box all four corners lie outside of
+    const float s = roi->scale;
+    x0 = CLAMP(fmaxf(corner[0], corner[6]) * s - roi->x, 0.0f, x1);
+    y0 = CLAMP(fmaxf(corner[1], corner[3]) * s - roi->y, 0.0f, y1);
+    x1 = CLAMP(fminf(corner[2], corner[4]) * s - roi->x, x0, x1);
+    y1 = CLAMP(fminf(corner[5], corner[7]) * s - roi->y, y0, y1);
+  }
+  const int mx = (int)((x1 - x0) * HD_ANALYSIS_EDGE_MARGIN);
+  const int my = (int)((y1 - y0) * HD_ANALYSIS_EDGE_MARGIN);
+  box[0] = (int)x0 + mx;
+  box[1] = (int)y0 + my;
+  box[2] = (int)x1 - mx;
+  box[3] = (int)y1 - my;
+  if(box[2] <= box[0] || box[3] <= box[1])
+  {
+    box[0] = box[1] = 0;
+    box[2] = roi->width;
+    box[3] = roi->height;
+  }
+}
+
 // Measurement over box (x0, y0, x1, y1) of a width x height buffer, or over
-// the whole frame minus HD_ANALYSIS_EDGE_MARGIN, with the unexposed
-// surround rejected, when box is NULL. Requires a host-readable buffer.
-static void _measure(const float *const restrict in, const int width, const int height,
+// whole, from _whole_picture(), with the unexposed surround rejected, when
+// box is NULL. Requires a host-readable buffer.
+static void _measure(const float *const restrict in, const int width, const int whole[4],
                      const int *const box, const gboolean positive,
                      dt_iop_filminversion_measurement_t *const m)
 {
-  int ax0, ay0, ax1, ay1;
-  if(box)
-  {
-    ax0 = box[0]; ay0 = box[1]; ax1 = box[2]; ay1 = box[3];
-  }
-  else
-  {
-    const int mx = (int)(width * HD_ANALYSIS_EDGE_MARGIN);
-    const int my = (int)(height * HD_ANALYSIS_EDGE_MARGIN);
-    ax0 = mx;
-    ay0 = my;
-    ax1 = width - mx > ax0 ? width - mx : width;
-    ay1 = height - my > ay0 ? height - my : height;
-  }
+  const int *const area = box ? box : whole;
+  const int ax0 = area[0], ay0 = area[1], ax1 = area[2], ay1 = area[3];
 
   float *grid[3];
   // the surround (rebate, holder) can only lie at the edges: a drawn area
   // reaching into the margin the whole-frame measurement leaves out gets the
   // same rejection, one inside it is trusted as drawn, flat sky and all
-  const int mx = (int)(width * HD_ANALYSIS_EDGE_MARGIN);
-  const int my = (int)(height * HD_ANALYSIS_EDGE_MARGIN);
-  const gboolean reject = !box || ax0 < mx || ay0 < my || ax1 > width - mx || ay1 > height - my;
+  const gboolean reject = !box || ax0 < whole[0] || ay0 < whole[1] || ax1 > whole[2] || ay1 > whole[3];
   const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, positive, grid);
   _measure_bounds(grid, ncells, m->floor, m->ceil);
   // a positive has no mask to take out, and stretching each channel over
@@ -2808,7 +2840,8 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
   dt_iop_filminversion_gui_data_t *const g = self->dev->gui_attached ? self->gui_data : NULL;
   const dt_imgid_t imgid = self->dev->image_storage.id;
   const int width = roi_in->width;
-  const int height = roi_in->height;
+  int whole[4];
+  _whole_picture(piece, roi_in, whole);
 
   if(in && _picker_active(self, piece))
   {
@@ -2823,7 +2856,7 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
         pm.anchor = _meter_positive(in, width, box, d->m.floor, d->m.ceil);
       }
       else
-        _measure(in, width, height, box, _is_positive(d->mode), &pm);
+        _measure(in, width, whole, box, _is_positive(d->mode), &pm);
       dt_iop_gui_enter_critical_section(self);
       g->picked_m = pm;
       g->picked_imgid = imgid;
@@ -2852,7 +2885,7 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
   // _needs_pixels() and here: without pixels there is nothing to measure
   if(!in) return FALSE;
 
-  _measure(in, width, height, NULL, _is_positive(d->mode), m);
+  _measure(in, width, whole, NULL, _is_positive(d->mode), m);
 
   // with the crop filtered out of the pipe, the frame we were handed
   // includes the rebate: render with it, but don't store it
@@ -2981,14 +3014,13 @@ static void _output_matrix(const dt_iop_module_t *const self, const dt_dev_pixel
 // may be stronger than the one taken, so a stray pixel doesn't decide it.
 // The colors are kept as input values, which lets _setup_hold() print them
 // with whatever settings the module has later.
-static void _measure_hold(const float *const restrict in, const int width, const int height,
+static void _measure_hold(const float *const restrict in, const int width, const int height, const int whole[4],
                           const dt_iop_filminversion_data_t *const data,
                           const dt_iop_filminversion_frame_t *const frame, float colors[3 * HOLD_COLORS])
 {
   memset(colors, 0, sizeof(float) * 3 * HOLD_COLORS);
-  const int mx = (int)(width * HD_ANALYSIS_EDGE_MARGIN), my = (int)(height * HD_ANALYSIS_EDGE_MARGIN);
   const int block = MAX(1, MAX(width, height) / HD_HOLD_GRID);
-  const int gw = (width - 2 * mx) / block, gh = (height - 2 * my) / block;
+  const int gw = (whole[2] - whole[0]) / block, gh = (whole[3] - whole[1]) / block;
   if(gw < 1 || gh < 1) return;
   const size_t ncells = (size_t)gw * gh;
   // mean input color, then the chroma it prints with and its hue range
@@ -3001,7 +3033,7 @@ static void _measure_hold(const float *const restrict in, const int width, const
     DT_OMP_FOR()
     for(size_t i = 0; i < ncells; i++)
     {
-      const int x0 = mx + (int)(i % gw) * block, y0 = my + (int)(i / gw) * block;
+      const int x0 = whole[0] + (int)(i % gw) * block, y0 = whole[1] + (int)(i / gw) * block;
       dt_aligned_pixel_t mean = { 0.0f, 0.0f, 0.0f, 0.0f };
       for(int y = y0; y < y0 + block; y++)
         for(int x = x0; x < x0 + block; x++)
@@ -3133,7 +3165,9 @@ static void _resolve_hold(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *c
   if(!have)
   {
     if(!in) return;
-    _measure_hold(in, roi_in->width, roi_in->height, d, frame, colors);
+    int whole[4];
+    _whole_picture(piece, roi_in, whole);
+    _measure_hold(in, roi_in->width, roi_in->height, whole, d, frame, colors);
     if(g && is_preview && !_cropping_filtered_out(piece))
     {
       dt_iop_gui_enter_critical_section(self);

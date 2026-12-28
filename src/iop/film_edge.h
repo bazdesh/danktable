@@ -39,8 +39,17 @@ typedef struct dt_film_edge_params_t
   int notch;               // how many notches, 0 for none
   float notch_at;          // 0 to 100, along the side it is on
   float flare;
+  float corner_uneven;     // how much the corners differ from each other
   gboolean turned_cw;      // which way the camera was turned for a vertical
 } dt_film_edge_params_t;
+
+// what film gate keeps for a pipe. film holder reads it to know where the
+// picture ends
+typedef struct dt_film_gate_data_t
+{
+  dt_film_edge_params_t edge;
+  float fog;
+} dt_film_gate_data_t;
 
 // where the picture sits in the bigger canvas and how the opening is laid
 // over it, worked out the same way for every pipe and every call
@@ -51,7 +60,8 @@ typedef struct dt_film_edge_t
   float hx, hy;            // half size of the picture, in long sides
   float ax, ay;            // half size of the opening, in long sides
   float over[4];           // least cover left, right, top, bottom
-  float wav, rough, corner, soft;  // in long sides
+  float wav, rough, corner, soft;  // in long sides, corner is the largest
+  float corners[4];        // left and right at the top, then at the bottom
   float bow;
   float blur;              // of the small bumps, in lengths of them
   int notch_edge;          // the side with the notch, -1 for none
@@ -185,10 +195,11 @@ static inline float _edge_distance(const dt_film_edge_t *const g, const float x,
   const float bottom = g->ay - _edge(g, 3, u);
 
   // a rectangle with rounded corners
-  const float qx = fmaxf(left - u, u - right) + g->corner;
-  const float qy = fmaxf(top - v, v - bottom) + g->corner;
+  const float corner = g->corners[(v > 0.0f ? 2 : 0) + (u > 0.0f ? 1 : 0)];
+  const float qx = fmaxf(left - u, u - right) + corner;
+  const float qy = fmaxf(top - v, v - bottom) + corner;
   const float ox = fmaxf(qx, 0.0f), oy = fmaxf(qy, 0.0f);
-  return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - g->corner;
+  return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - corner;
 }
 
 // from 1 well inside to 0 well outside
@@ -316,11 +327,17 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
   g->flare_end[1] = g->ax - fminf(g->over[0], g->over[1]) - uneven + g->flare[0];
   g->reach = fmaxf(fmaxf(g->over[0], g->over[1]), fmaxf(g->over[2], g->over[3]))
     + g->wav + g->rough + fabsf(d->bow) / 100.0f;
-  g->corner = fminf(d->corner / 100.0f, 0.9f * fminf(g->ax, g->ay));
+  g->seed = _hash((uint32_t)d->variant * 0x85ebca6bU + 1U + d->salt);
+  g->corner = 0.0f;
+  for(int k = 0; k < 4; k++)
+  {
+    const float own = 1.0f + d->corner_uneven / 100.0f * (2.0f * _cell(k, g->seed ^ 0x2f0b4c47U) - 1.0f);
+    g->corners[k] = fminf(own * d->corner / 100.0f, 0.9f * fminf(g->ax, g->ay));
+    g->corner = fmaxf(g->corner, g->corners[k]);
+  }
   // never sharper than about one screen pixel, so small views don't stair-step
   g->blur = 0.0f;
   g->soft = fmaxf(d->softness / 100.0f, 0.8f / (L * fmaxf(scale, 1e-6f)));
-  g->seed = _hash((uint32_t)d->variant * 0x85ebca6bU + 1U + d->salt);
 }
 
 static inline void _film_edge_grid(const dt_film_edge_t *const g,

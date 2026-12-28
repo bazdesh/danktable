@@ -45,7 +45,7 @@ typedef enum dt_iop_finalize_format_t
   DT_FINALIZE_FORMAT_16 = 2,     // $DESCRIPTION: "16mm"
   DT_FINALIZE_FORMAT_S16 = 3,    // $DESCRIPTION: "Super 16"
   DT_FINALIZE_FORMAT_HALF = 4,   // $DESCRIPTION: "half-frame"
-  DT_FINALIZE_FORMAT_S35 = 5,    // $DESCRIPTION: "Super 35"
+  DT_FINALIZE_FORMAT_S35 = 5,    // $DESCRIPTION: "S35"
   DT_FINALIZE_FORMAT_35 = 6,     // $DESCRIPTION: "35mm"
   DT_FINALIZE_FORMAT_VV = 7,     // $DESCRIPTION: "VistaVision"
   DT_FINALIZE_FORMAT_XPAN = 8,   // $DESCRIPTION: "XPan"
@@ -53,7 +53,7 @@ typedef enum dt_iop_finalize_format_t
   DT_FINALIZE_FORMAT_645 = 10,   // $DESCRIPTION: "645"
   DT_FINALIZE_FORMAT_66 = 11,    // $DESCRIPTION: "6x6"
   DT_FINALIZE_FORMAT_67 = 12,    // $DESCRIPTION: "6x7"
-  DT_FINALIZE_FORMAT_IMAX = 13,  // $DESCRIPTION: "IMAX 15-perf"
+  DT_FINALIZE_FORMAT_IMAX = 13,  // $DESCRIPTION: "IMAX"
   DT_FINALIZE_FORMAT_69 = 14,    // $DESCRIPTION: "6x9"
   DT_FINALIZE_FORMAT_612 = 15,   // $DESCRIPTION: "6x12"
   DT_FINALIZE_FORMAT_617 = 16,   // $DESCRIPTION: "6x17"
@@ -998,6 +998,33 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->crop_format,
                               _("crops the finished image to the shape of this film.\n"
                                 "upright for vertical images"));
+  // the ratio after the name, as in the crop module. formats that show the same
+  // one share an entry. edits that use another of them still load, see
+  // dt_bauhaus_combobox_set_from_value()
+  gchar *ratios[G_N_ELEMENTS(_format_mm)] = { NULL };
+  gchar *names[G_N_ELEMENTS(_format_mm)] = { NULL };
+  for(int k = 1; k < G_N_ELEMENTS(_format_mm); k++)
+  {
+    ratios[k] = g_strdup_printf("%4.2f", _format_mm[k][0] / _format_mm[k][1]);
+    int first = 1;
+    while(strcmp(ratios[first], ratios[k])) first++;
+    // three names would push the ratio out of view, and this one is 35mm film too
+    if(k == DT_FINALIZE_FORMAT_VV) continue;
+    const char *name = dt_bauhaus_combobox_get_entry(g->crop_format, k);
+    dt_util_str_cat(&names[first], "%s%s", names[first] ? ", " : "", name);
+  }
+  for(int k = G_N_ELEMENTS(_format_mm) - 1; k > 0; k--)
+  {
+    if(names[k])
+    {
+      dt_util_str_cat(&names[k], "  %s", ratios[k]);
+      dt_bauhaus_combobox_set_entry_label(g->crop_format, k, names[k]);
+    }
+    else
+      dt_bauhaus_combobox_remove_at(g->crop_format, k);
+    g_free(names[k]);
+    g_free(ratios[k]);
+  }
   g->crop_turn = dt_bauhaus_toggle_from_params(self, "crop_turn");
   gtk_widget_set_tooltip_text(g->crop_turn,
                               _("upright instead of wide, or the other way around"));
