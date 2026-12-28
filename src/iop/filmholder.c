@@ -1011,37 +1011,40 @@ static inline float _scratches(const float along, const float across, const floa
 static inline void _flawed(const dt_film_flaws_t *const f, const float x, const float y, const float film,
                            const float off, float left[3])
 {
-  const float share = f->amount * fmaxf(off, 1.0f - film);
-  if(share <= 0.0f)
+  left[0] = left[1] = left[2] = 1.0f;
+  // the holder is lit unevenly and has a fine texture. the frame gets none of
+  // it: it is black, so all that shows is where it gets lighter, and that would
+  // have to end before the picture
+  const float holder = f->amount * (1.0f - film);
+  if(holder > 0.0f)
   {
-    left[0] = left[1] = left[2] = 1.0f;
-    return;
+    const float uneven = 0.9f * (_patches(x / 0.20f, y / 0.20f, 0.0f, f->seed) - 0.5f)
+      + 0.5f * (_patches(x / 0.04f, y / 0.04f, 0.0f, f->seed + 3U) - 0.5f);
+    const float hue = 0.35f * (_patches(x / 0.15f, y / 0.15f, 0.0f, f->seed + 5U) - 0.5f);
+    // two layers at odd angles, or the grid behind the patches would show
+    const float size = 0.0006f, blur = 1.2f * f->pixel / size;
+    const float u = (0.8f * x - 0.6f * y) / size, w = (0.6f * x + 0.8f * y) / size;
+    const float fine = _patches(u, w, blur, f->seed + 7U)
+      + _patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, f->seed + 9U) - 1.0f;
+    const float all = holder * (uneven + 0.38f * fine);
+    left[0] = exp2f(all + holder * hue);
+    left[1] = exp2f(all);
+    left[2] = exp2f(all - holder * hue);
   }
-  const float along = f->along_x ? x : y, across = f->along_x ? y : x;
-  const float uneven = 0.9f * (_patches(x / 0.20f, y / 0.20f, 0.0f, f->seed) - 0.5f)
-    + 0.5f * (_patches(x / 0.04f, y / 0.04f, 0.0f, f->seed + 3U) - 0.5f);
-  const float hue = 0.35f * (_patches(x / 0.15f, y / 0.15f, 0.0f, f->seed + 5U) - 0.5f);
-  // two layers at odd angles, or the grid behind the patches would show
-  const float size = 0.0006f, blur = 1.2f * f->pixel / size;
-  const float u = (0.8f * x - 0.6f * y) / size, w = (0.6f * x + 0.8f * y) / size;
-  const float fine = _patches(u, w, blur, f->seed + 7U)
-    + _patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, f->seed + 9U) - 1.0f;
   // scratches from the film's way through camera and scanner: long ones, and
   // only beside the long sides. next to the short ones they would have to go
   // on over the picture
-  float scratch = 0.0f;
-  if(f->framed)
+  if(f->framed && film * off > 0.0f)
   {
+    const float along = f->along_x ? x : y, across = f->along_x ? y : x;
     const float gx = x * f->scale + f->dx, gy = y * f->scale + f->dy;
     const float past = f->along_x
       ? fabsf(f->gate.cs * gy - f->gate.sn * gx) - f->gate.ay + fminf(f->gate.over[2], f->gate.over[3])
       : fabsf(f->gate.cs * gx + f->gate.sn * gy) - f->gate.ax + fminf(f->gate.over[0], f->gate.over[1]);
-    scratch = _scratches(along, across, f->pixel, f->seed + 11U) * CLAMP(past / 0.002f, 0.0f, 1.0f);
+    const float scratch = _scratches(along, across, f->pixel, f->seed + 11U) * CLAMP(past / 0.002f, 0.0f, 1.0f);
+    const float dim = exp2f(-0.6f * f->amount * off * film * scratch);
+    for(int c = 0; c < 3; c++) left[c] *= dim;
   }
-  const float all = share * (uneven + (0.38f - 0.22f * film) * fine - 0.6f * scratch * film);
-  left[0] = exp2f(all + share * hue);
-  left[1] = exp2f(all);
-  left[2] = exp2f(all - share * hue);
 }
 
 // the holder is lit by what comes through the film: its clear border, and the
@@ -1659,8 +1662,8 @@ void gui_init(dt_iop_module_t *self)
   g->specks = _film_edge_slider(self, "specks", "%", 0, FALSE,
                                 _("dull specks on the wall and how much they clump"));
   g->flaws = _film_edge_slider(self, "flaws", "%", 0, FALSE,
-                               _("scratches, uneven light and a fine texture\n"
-                                 "around the picture, never on it"));
+                               _("uneven light and a fine texture on the holder,\n"
+                                 "and long scratches on the film around the picture"));
 
   _start_section(self, page, &g->place_section, "plugins/darkroom/filmholder/expand_placement",
                  C_("section", "placement"));

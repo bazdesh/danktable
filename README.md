@@ -73,7 +73,7 @@ four types to pick from: a *machined* one and three *filed out* ones (*crisp, ro
 + *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
 + *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
 + *film tint* - if the holder prints yellow (high subtractive saturation in film lab does that), this brings it back towards gray
-+ *imperfections* - long scratches, uneven light and a fine texture, so it doesnt look like an overlay
++ *imperfections* - uneven light and a fine texture on the holder, long scratches on the frame, so it doesnt look like an overlay
 + *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
 
 <img width="439" height="478" alt="image" src="https://github.com/user-attachments/assets/ccb8d216-941b-4b26-a9f1-734dc4ed581c" />

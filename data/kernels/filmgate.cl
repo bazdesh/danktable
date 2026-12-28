@@ -656,21 +656,27 @@ static inline float3 _holder_flawed(const float amount, const float off, const f
                                     const float pixel, const int along_x, const uint seed,
                                     const float x, const float y, const float film)
 {
-  const float share = amount * fmax(off, 1.0f - film);
-  if(share <= 0.0f)
-    return (float3)(1.0f);
-  const float along = along_x ? x : y, across = along_x ? y : x;
-  const float uneven = 0.9f * (_holder_patches(x / 0.20f, y / 0.20f, 0.0f, seed) - 0.5f)
-    + 0.5f * (_holder_patches(x / 0.04f, y / 0.04f, 0.0f, seed + 3U) - 0.5f);
-  const float hue = 0.35f * (_holder_patches(x / 0.15f, y / 0.15f, 0.0f, seed + 5U) - 0.5f);
-  const float size = 0.0006f, blur = 1.2f * pixel / size;
-  const float u = (0.8f * x - 0.6f * y) / size, w = (0.6f * x + 0.8f * y) / size;
-  const float fine = _holder_patches(u, w, blur, seed + 7U)
-    + _holder_patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, seed + 9U) - 1.0f;
-  const float scratch = past > 0.0f
-    ? _holder_scratches(along, across, pixel, seed + 11U) * clamp(past / 0.002f, 0.0f, 1.0f) : 0.0f;
-  const float all = share * (uneven + (0.38f - 0.22f * film) * fine - 0.6f * scratch * film);
-  return exp2((float3)(all + share * hue, all, all - share * hue));
+  float3 left = (float3)(1.0f);
+  const float holder = amount * (1.0f - film);
+  if(holder > 0.0f)
+  {
+    const float uneven = 0.9f * (_holder_patches(x / 0.20f, y / 0.20f, 0.0f, seed) - 0.5f)
+      + 0.5f * (_holder_patches(x / 0.04f, y / 0.04f, 0.0f, seed + 3U) - 0.5f);
+    const float hue = 0.35f * (_holder_patches(x / 0.15f, y / 0.15f, 0.0f, seed + 5U) - 0.5f);
+    const float size = 0.0006f, blur = 1.2f * pixel / size;
+    const float u = (0.8f * x - 0.6f * y) / size, w = (0.6f * x + 0.8f * y) / size;
+    const float fine = _holder_patches(u, w, blur, seed + 7U)
+      + _holder_patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, seed + 9U) - 1.0f;
+    const float all = holder * (uneven + 0.38f * fine);
+    left = exp2((float3)(all + holder * hue, all, all - holder * hue));
+  }
+  if(past > 0.0f && film * off > 0.0f)
+  {
+    const float along = along_x ? x : y, across = along_x ? y : x;
+    const float scratch = _holder_scratches(along, across, pixel, seed + 11U) * clamp(past / 0.002f, 0.0f, 1.0f);
+    left *= exp2(-0.6f * amount * off * film * scratch);
+  }
+  return left;
 }
 
 // the holes for _holder_hole_fan()
