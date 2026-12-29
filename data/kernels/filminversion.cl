@@ -206,22 +206,26 @@ static inline float fi_dye_hue(const float4 D)
   return (turn < 0.0f ? turn + 1.0f : turn) * FI_HOLD_COLORS;
 }
 
-// mirror of _compress_color()
-static inline float4 fi_compress_color(const float4 v, const float16 compress_from)
+// mirror of _compress_color(). set is its knee, its brightness and the two
+// ends of compress_dark
+static inline float4 fi_compress_color(const float4 v, const float16 compress_from, const float4 set)
 {
   float froms[16];
   vstore16(compress_from, 0, froms);
-  const float dense = fmax(v.x, fmax(v.y, v.z));
-  const float spread = dense - fmin(v.x, fmin(v.y, v.z));
-  const float at = fi_dye_hue(v);
+  const float room = set.w - set.z;
+  const float4 seen = select(v, set.w - room * exp(-(v - set.z) / room), v > set.z);
+  const float dense = fmax(seen.x, fmax(seen.y, seen.z));
+  const float spread = dense - fmin(seen.x, fmin(seen.y, seen.z));
+  const float at = fi_dye_hue(seen);
   const int i = (int)at % FI_HOLD_COLORS, j = (i + 1) % FI_HOLD_COLORS;
   const float w = at - floor(at);
   const float x = spread * (froms[i] + w * (froms[j] - froms[i]));
-  if(x < 0.1f) return v;
-  const float k = 1.0f / sqrt(sqrt(1.0f + x * x * x * x));
-  const float bright = 0.2974f * v.x + 0.6273f * v.y + 0.0753f * v.z;
+  if(x < 1e-3f) return v;
+  const float k = pow(1.0f + pow(x, set.x), -1.0f / set.x);
+  const float bright = 0.2974f * seen.x + 0.6273f * seen.y + 0.0753f * seen.z;
   const float deep = fi_smoothstep01((0.65f - (dense - bright) / spread) / 0.4f);
-  const float keep = bright + deep * (dense - bright);
+  float keep = bright + deep * (dense - bright);
+  keep += set.y > 0.0f ? set.y * (dense - spread - keep) : -set.y * (dense - keep);
   return keep + k * (v - keep);
 }
 
@@ -270,8 +274,8 @@ static inline float fi_held_saturation(const float4 D, const float separation, c
      writes, or of what the edge effect adds to its exposure, which it reads
    hold, hold_stop and hold_reach are how the strongest colors are held, as
      in the module's frame, see _held_saturation()
-   compress and compress_from squeeze strong colors before the curve, see
-     _compress_color()
+   compress, compress_from and compress_set squeeze strong colors before the
+     curve, see _compress_color()
    crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
      _print_densities()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
@@ -304,7 +308,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float4 prt_r0, const float4 prt_r1, const float4 prt_r2,
               const int sat_negative, const float film_end, const int emode, global float *edge,
               const int hold, const float16 hold_stop, const float16 hold_reach,
-              const int compress, const float16 compress_from)
+              const int compress, const float16 compress_from, const float4 compress_set)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -381,7 +385,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
     const float w_hl = 1.0f - 1.0f / (1.0f + exp(-FI_ZONE_SHARPNESS * (x - FI_ZONE_HIGHLIGHT_OFFSET)));
     const float w_mid = 1.0f - w_sh - w_hl;
     v += w_sh * timing_shadows + w_mid * timing_midtones + w_hl * timing_highlights;
-    if(compress) v = fi_compress_color(v, compress_from);
+    if(compress) v = fi_compress_color(v, compress_from, compress_set);
     if(emode == FI_EDGE_WRITE)
     {
       edge[pos] = (v.x + v.y + v.z) / 3.0f;

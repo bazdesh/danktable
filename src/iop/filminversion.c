@@ -253,7 +253,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(36, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(37, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -425,6 +425,8 @@ typedef struct dt_iop_filminversion_params_t
   int hold_image;             // $DEFAULT: 0
   // squeezes strong colors before the paper's curve, see _compress_color()
   float color_compression;    // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color compression"
+  float compression_softness;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "softness"
+  float compression_brightness; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "brightness"
 } dt_iop_filminversion_params_t;
 
 // how many colors hold_colors has room for
@@ -466,7 +468,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float shoulder_sharpness;
   float dye_separation;
   gboolean sat_negative;
-  float color_compression;
+  float color_compression, compression_softness, compression_brightness;
   float edge_amount, edge_radius, edge_threshold, edge_halo;
   float layer_density[4];
   float layer_contrast[4];
@@ -561,6 +563,9 @@ typedef struct dt_iop_filminversion_frame_t
   // the hue circle 1 / the most a color may spread its layers
   gboolean compress;
   float compress_from[HOLD_COLORS];
+  float compress_knee;       // the higher, the longer weak colors are left alone
+  float compress_brightness; // -1 to 1, as on the slider
+  float compress_dark[2];    // where the paper starts to run out of black, and its black
 } dt_iop_filminversion_frame_t;
 
 
@@ -570,7 +575,7 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkNotebook *notebook;
   GtkWidget *color_page;      // the color tab, hidden in B&W
   GtkWidget *layer_curves;    // the per-layer trims on the tone tab, hidden in B&W
-  dt_gui_collapsible_section_t curves_section, timing_section, protect_section, chrome_section;
+  dt_gui_collapsible_section_t curves_section, timing_section, protect_section, compress_section, chrome_section;
   GtkWidget *bypass_layer_curves, *curves_box; // curves_box: what that bypass turns off
   GtkWidget *picker;          // measure area
   GtkWidget *neutral_picker;  // neutral point
@@ -580,7 +585,8 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *floor[3], *ceil[3], *anchor, *neutral[3];
   GtkWidget *grade, *density, *cast_removal, *paper_white, *paper_black, *paper_white_at_one;
   GtkWidget *toe_sharpness, *shoulder_sharpness;
-  GtkWidget *color_compression, *dye_separation, *sat_negative, *sat_hold, *layer_view, *layer_density[3];
+  GtkWidget *color_compression, *compression_softness, *compression_brightness;
+  GtkWidget *dye_separation, *sat_negative, *sat_hold, *layer_view, *layer_density[3];
   GtkWidget *curve_view;      // same setting as layer_view, shown on the tone tab
   GtkWidget *layer_heading[3], *layer_contrast[3], *layer_toe[3], *layer_shoulder[3];
   GtkWidget *midtone_gamma, *layer_midtones[3];
@@ -775,13 +781,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, hold_image));
   else if(old_version == 35)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, color_compression));
+  else if(old_version == 36)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, compression_softness));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 36;
+  *new_version = 37;
   return 0;
 }
 
@@ -929,6 +937,8 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
   t->dye_separation = p->dye_separation;
   t->sat_negative = p->sat_negative;
   t->color_compression = _is_bw(p->mode) ? 0.0f : p->color_compression;
+  t->compression_softness = p->compression_softness;
+  t->compression_brightness = p->compression_brightness;
   t->edge_amount = p->edge_amount;
   t->edge_radius = p->edge_radius;
   t->edge_threshold = p->edge_threshold;
@@ -2481,20 +2491,34 @@ static inline float _dye_hue(const float D[3], float *const spread)
 //
 // Yellows, oranges and greens keep their brightness. Reds, blues and
 // magentas are dark by nature: they move toward their densest layer, which
-// makes them deeper instead of pale.
+// makes them deeper instead of pale. The brightness slider shifts that
+// toward the lightest or the densest layer.
+//
+// All this looks at the layers as the paper shows them. Around a bright red
+// lamp two of them go far beyond its black, and moving toward them there
+// printed the lamp darker than what it shines on.
+static inline float _seen_exposure(const float v, const float dark[2])
+{
+  const float room = dark[1] - dark[0];
+  return v > dark[0] ? dark[1] - room * expf(-(v - dark[0]) / room) : v;
+}
+
 static inline void _compress_color(float v[3], const dt_iop_filminversion_frame_t *const frame)
 {
-  float spread;
-  const float at = _dye_hue(v, &spread);
+  float seen[3], spread;
+  for(int c = 0; c < 3; c++) seen[c] = _seen_exposure(v[c], frame->compress_dark);
+  const float at = _dye_hue(seen, &spread);
   const int i = (int)at % HOLD_COLORS, j = (i + 1) % HOLD_COLORS;
   const float w = at - floorf(at);
   const float x = spread * (frame->compress_from[i] + w * (frame->compress_from[j] - frame->compress_from[i]));
-  if(x < 0.1f) return;
-  const float k = 1.0f / sqrtf(sqrtf(1.0f + x * x * x * x));
-  const float dense = fmaxf(v[0], fmaxf(v[1], v[2]));
-  const float bright = 0.2974f * v[0] + 0.6273f * v[1] + 0.0753f * v[2];
+  if(x < 1e-3f) return;
+  const float k = powf(1.0f + powf(x, frame->compress_knee), -1.0f / frame->compress_knee);
+  const float dense = fmaxf(seen[0], fmaxf(seen[1], seen[2]));
+  const float bright = 0.2974f * seen[0] + 0.6273f * seen[1] + 0.0753f * seen[2];
   const float deep = _smoothstep01((0.65f - (dense - bright) / spread) / 0.4f);
-  const float keep = bright + deep * (dense - bright);
+  float keep = bright + deep * (dense - bright);
+  const float shift = frame->compress_brightness;
+  keep += shift > 0.0f ? shift * (dense - spread - keep) : -shift * (dense - keep);
   for(int c = 0; c < 3; c++) v[c] = keep + k * (v[c] - keep);
 }
 
@@ -2607,6 +2631,10 @@ static const float _print_to_srgb[3][3] = { { 1.3983557f, -0.3983557f, 0.0f },
 #define HD_HOLD_REST 0.1f
 #define HD_HOLD_STRAY 0.0002f
 #define HD_HOLD_GRID 400
+// Color compression: where along the paper's range it starts to run out of
+// black, and where it has none left
+#define HD_COMPRESS_DARK_FROM 0.5f
+#define HD_COMPRESS_DARK_TO 0.9f
 
 // How near a print color (linear, print primaries) is to the end of what
 // sRGB can show for its hue and brightness: 0 for a gray, 1 at the end. That
@@ -2680,6 +2708,14 @@ static void _setup_compression(const dt_iop_filminversion_data_t *const d, dt_io
     // at 70% the limit is the paper's own, all the way up it is stricter
     frame->compress_from[b] = limit > 0.0f ? d->tune.color_compression / (0.7f * fmaxf(limit, 0.3f)) : 0.0f;
   }
+  // 8, 4 and 2 at a softness of 0, 50 and 100%
+  frame->compress_knee = exp2f(3.0f - 2.0f * d->tune.compression_softness);
+  frame->compress_brightness = d->tune.compression_brightness;
+  const float range = frame->d_max_eff - frame->d_min_eff;
+  // toward deeper colors it follows the dense layers further
+  const float deeper = fmaxf(-d->tune.compression_brightness, 0.0f);
+  frame->compress_dark[0] = frame->d_min_eff + (HD_COMPRESS_DARK_FROM + 0.25f * deeper) * range;
+  frame->compress_dark[1] = frame->d_min_eff + (HD_COMPRESS_DARK_TO + 0.1f * deeper) * range;
   frame->compress = TRUE;
 }
 
@@ -3088,6 +3124,8 @@ static dt_iop_filminversion_frame_t _frame_from_measurement(
   frame.tune = d->tune;
   frame.hold = FALSE; // see _setup_hold()
   frame.compress = FALSE;
+  frame.compress_knee = 4.0f;
+  frame.compress_brightness = frame.compress_dark[0] = frame.compress_dark[1] = 0.0f;
   for(int c = 0; c < 4; c++)
   {
     frame.floor[c] = m->floor[c];
@@ -3757,6 +3795,8 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
   }
   float compress_from[16] = { 0.0f };
   if(frame.compress) memcpy(compress_from, frame.compress_from, sizeof(frame.compress_from));
+  const float compress_set[4] = { frame.compress_knee, frame.compress_brightness,
+                                  frame.compress_dark[0], frame.compress_dark[1] };
 
   return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filminversion, width, height,
       CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(mode),
@@ -3785,7 +3825,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLARG(frame.film_end),
       CLARG(emode), CLARG(dev_e), CLARG(frame.hold),
       CLFLARRAY(16, hold_stop), CLFLARRAY(16, hold_reach),
-      CLARG(frame.compress), CLFLARRAY(16, compress_from));
+      CLARG(frame.compress), CLFLARRAY(16, compress_from), CLFLARRAY(4, compress_set));
 }
 #endif
 
@@ -4674,11 +4714,6 @@ void gui_init(dt_iop_module_t *self)
 
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "saturation")));
-  g->color_compression = _new_slider(self, "color_compression", NULL,
-                                     _("brings back detail in colors that are too strong for the paper.\n"
-                                       "works before the paper curve, weaker colors stay as they are"), 0);
-  dt_bauhaus_slider_set_format(g->color_compression, "%");
-  dt_bauhaus_slider_set_digits(g->color_compression, 0);
   g->dye_separation = _new_slider(self, "dye_separation", N_("subtractive saturation"),
                                   _("makes colors deeper and darker. 1 is unchanged"), 2);
   g->separation_damping = _new_slider(self, "separation_damping", N_("saturation damping"),
@@ -4734,6 +4769,26 @@ void gui_init(dt_iop_module_t *self)
                                   _("smooths the protected areas so that grain doesn't show in them.\n"
                                     "the image isn't blurred"), 3);
   dt_bauhaus_slider_set_format(g->protect_smooth, "%");
+  self->widget = color_box;
+
+  // what squeezes strong colors before the paper's curve
+  dt_gui_new_collapsible_section(&g->compress_section, "plugins/darkroom/filminversion/expand_color_compression",
+                                 C_("section", "color compression"), GTK_BOX(color_box), DT_ACTION(self));
+  _section_in_order(&g->compress_section);
+  self->widget = GTK_WIDGET(g->compress_section.container);
+  g->color_compression = _new_slider(self, "color_compression", N_("strength"),
+                                     _("brings back detail in colors that are too strong for the paper.\n"
+                                       "works before the paper curve"), 0);
+  g->compression_softness = _new_slider(self, "compression_softness", NULL,
+                                        _("low only touches the strongest colors, high reaches weaker ones too"), 0);
+  g->compression_brightness = _new_slider(self, "compression_brightness", NULL,
+                                          _("lower makes the compressed colors deeper, higher makes them lighter"), 0);
+  GtkWidget *const percent[] = { g->color_compression, g->compression_softness, g->compression_brightness };
+  for(int i = 0; i < G_N_ELEMENTS(percent); i++)
+  {
+    dt_bauhaus_slider_set_format(percent[i], "%");
+    dt_bauhaus_slider_set_digits(percent[i], 0);
+  }
   self->widget = color_box;
 
   // the print's color character: its palette and how the color is spread
@@ -5042,6 +5097,11 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     g->picked_valid = FALSE;
     dt_iop_gui_leave_critical_section(self);
   }
+  if(!w || w == g->color_compression)
+  {
+    gtk_widget_set_sensitive(g->compression_softness, p->color_compression > 0.0f);
+    gtk_widget_set_sensitive(g->compression_brightness, p->color_compression > 0.0f);
+  }
   if(!w || w == g->dye_separation)
   {
     gtk_widget_set_sensitive(g->separation_damping, p->dye_separation != 1.0f);
@@ -5088,6 +5148,7 @@ void gui_update(dt_iop_module_t *const self)
   dt_gui_update_collapsible_section(&g->curves_section);
   dt_gui_update_collapsible_section(&g->timing_section);
   dt_gui_update_collapsible_section(&g->protect_section);
+  dt_gui_update_collapsible_section(&g->compress_section);
   dt_gui_update_collapsible_section(&g->chrome_section);
   dt_iop_color_picker_reset(self, TRUE);
   gui_changed(self, NULL, NULL);
