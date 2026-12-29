@@ -93,8 +93,8 @@ static inline dt_develop_blend_colorspace_t _blend_default_module_blend_colorspa
 
 dt_develop_blend_colorspace_t dt_develop_blend_default_module_blend_colorspace(dt_iop_module_t *module)
 {
-  const gboolean is_scene_referred = dt_is_scene_referred();
-  return _blend_default_module_blend_colorspace(module, is_scene_referred);
+  // scene-referred masks for the workflow "none" too
+  return _blend_default_module_blend_colorspace(module, !dt_is_display_referred());
 }
 
 static void _blend_init_blendif_boost_parameters(dt_develop_blend_params_t *blend_params,
