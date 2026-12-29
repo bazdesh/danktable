@@ -928,88 +928,29 @@ static inline void _tint(const dt_film_shine_t *const s, const float shine, cons
     rgb[c] = shine * powf(s->gain[c] * powf(level, s->bend[c]), much);
 }
 
-// what keeps a real scan from being clean: light that is not quite even,
-// scratches on the film, and a fine texture over all of it. only around the
-// picture, which has its own
+// what keeps the holder from being clean: light that is not quite even, and a
+// fine texture over all of it
 typedef struct dt_film_flaws_t
 {
   float amount;            // 1 is about like on scans
   float pixel;
-  int along_x;
   uint32_t seed;
-  // the edge of the picture, when film gate drew one, and how to get from here
-  // to its long sides
-  gboolean framed;
-  dt_film_edge_t gate;
-  float scale, dx, dy;
 } dt_film_flaws_t;
 
 static void _flaws_setup(const dt_dev_pixelpipe_iop_t *const piece,
-                         const dt_film_holes_t *const h,
                          const uint32_t seed,
                          const float pixel,
-                         const float scale,
                          dt_film_flaws_t *const f)
 {
   const dt_iop_filmholder_data_t *const d = piece->data;
-  memset(f, 0, sizeof(*f));
   f->amount = 0.02f * d->flaws;
   f->pixel = pixel;
-  f->along_x = h->along_x;
   f->seed = _hash(piece->pipe->image.id * 0x9e3779b9U) ^ seed;
-  for(const GList *l = piece->pipe->nodes; l; l = g_list_next(l))
-  {
-    const dt_dev_pixelpipe_iop_t *const p = l->data;
-    if(p == piece) return;
-    if(!p->enabled || !dt_iop_module_is(p->module, "filmgate")) continue;
-    // something in between may have cut or turned it
-    if(abs(p->buf_out.width - piece->buf_in.width) > 2
-       || abs(p->buf_out.height - piece->buf_in.height) > 2) return;
-    const dt_film_gate_data_t *const gate = p->data;
-    const float side = MAX(p->buf_in.width, p->buf_in.height);
-    _film_edge_setup(&gate->edge, piece->pipe->image.id, p->buf_in.width, p->buf_in.height, scale, &f->gate);
-    f->scale = MAX(piece->buf_in.width, piece->buf_in.height) / side;
-    f->dx = 0.5f * (f->gate.br - f->gate.bl) / side;
-    f->dy = 0.5f * (f->gate.bb - f->gate.bt) / side;
-    f->framed = TRUE;
-    return;
-  }
 }
 
-// from 0 on the picture to 1 on the frame around it
-static inline float _off_picture(const dt_film_flaws_t *const f, const float x, const float y)
-{
-  if(!f->framed) return 0.0f;
-  const float dist = _edge_distance(&f->gate, x * f->scale + f->dx, y * f->scale + f->dy);
-  return CLAMP((dist - f->gate.soft) / 0.0025f, 0.0f, 1.0f);
-}
-
-// a few long scratches along the film, 0 to 1
-static inline float _scratches(const float along, const float across, const float pixel, const uint32_t seed)
-{
-  const float apart = 0.0016f;
-  const int row = (int)floorf(across / apart);
-  float most = 0.0f;
-  for(int j = row - 1; j <= row + 1; j++)
-  {
-    if(_cell(j, seed) >= 0.3f) continue;
-    const float half_way = 0.10f + 0.40f * _cell(j, seed + 1U);
-    const float past = fabsf(along - (_cell(j, seed + 2U) - 0.5f)) - half_way;
-    if(past >= 0.0f) continue;
-    const float at = (j + _cell(j, seed + 3U)) * apart + 0.0015f * (_cell(j, seed + 4U) - 0.5f) * along;
-    // thinner than a pixel it only takes away some of its light
-    const float thick = 0.00010f + 0.00012f * _cell(j, seed + 5U);
-    const float shown = fmaxf(thick, 0.6f * pixel);
-    most = fmaxf(most, _fade(fabsf(across - at) - shown, 0.5f * shown) * thick / shown
-                       * (0.4f + 0.6f * _cell(j, seed + 6U)) * fminf(-past / 0.05f, 1.0f));
-  }
-  return most;
-}
-
-// what is left of the light at (x, y). film is how much of it lies open there,
-// off how far this is from the picture
+// what is left of the light at (x, y). film is how much of it lies open there
 static inline void _flawed(const dt_film_flaws_t *const f, const float x, const float y, const float film,
-                           const float off, float left[3])
+                           float left[3])
 {
   left[0] = left[1] = left[2] = 1.0f;
   // the holder is lit unevenly and has a fine texture. the frame gets none of
@@ -1030,20 +971,6 @@ static inline void _flawed(const dt_film_flaws_t *const f, const float x, const 
     left[0] = exp2f(all + holder * hue);
     left[1] = exp2f(all);
     left[2] = exp2f(all - holder * hue);
-  }
-  // scratches from the film's way through camera and scanner: long ones, and
-  // only beside the long sides. next to the short ones they would have to go
-  // on over the picture
-  if(f->framed && film * off > 0.0f)
-  {
-    const float along = f->along_x ? x : y, across = f->along_x ? y : x;
-    const float gx = x * f->scale + f->dx, gy = y * f->scale + f->dy;
-    const float past = f->along_x
-      ? fabsf(f->gate.cs * gy - f->gate.sn * gx) - f->gate.ay + fminf(f->gate.over[2], f->gate.over[3])
-      : fabsf(f->gate.cs * gx + f->gate.sn * gy) - f->gate.ax + fminf(f->gate.over[0], f->gate.over[1]);
-    const float scratch = _scratches(along, across, f->pixel, f->seed + 11U) * CLAMP(past / 0.002f, 0.0f, 1.0f);
-    const float dim = exp2f(-0.6f * f->amount * off * film * scratch);
-    for(int c = 0; c < 3; c++) left[c] *= dim;
   }
 }
 
@@ -1253,7 +1180,9 @@ void process(dt_iop_module_t *self,
   dt_film_holes_t h;
   _holes_setup(piece, &g, m.to_l, &h);
   dt_film_flaws_t f;
-  _flaws_setup(piece, &h, l.seed, m.to_l, roi_out->scale, &f);
+  _flaws_setup(piece, l.seed, m.to_l, &f);
+  dt_film_frame_t frame;
+  _film_frame_setup(piece, roi_out->scale, &frame);
 
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
@@ -1343,7 +1272,7 @@ void process(dt_iop_module_t *self,
       // past the film there is only the holder
       const gboolean inside = row_in && ix >= 0 && ix < roi_in->width;
       const float a = inside ? _fade(dist, g.soft) : 0.0f;
-      const float off = inside ? _off_picture(&f, x, y) : 1.0f;
+      const float off = inside ? _off_picture(&frame, x, y) : 1.0f;
 
       const float all = l.type == DT_FILMHOLDER_MACHINED ? _shine(&here, x, y, dist, spill)
                                                          : _shine_filed(&here, x, y, dist, through, spill);
@@ -1359,7 +1288,7 @@ void process(dt_iop_module_t *self,
       }
 
       float left[3] = { 1.0f, 1.0f, 1.0f };
-      if(f.amount > 0.0f) _flawed(&f, x, y, a * (1.0f - hole), off, left);
+      if(f.amount > 0.0f) _flawed(&f, x, y, a * (1.0f - hole), left);
       if(!inside)
       {
         for(int c = 0; c < 3; c++) op[c] = shine[c] * left[c];
@@ -1372,7 +1301,7 @@ void process(dt_iop_module_t *self,
       // ends at the picture
       float film[3] = { 1.0f, 1.0f, 1.0f };
       if(l.type == DT_FILMHOLDER_FILED_SOFT && a > 0.0f && hole < 1.0f && dist > -SHADOW_REACH - l.soft
-         && (off > 0.0f || !f.framed))
+         && (off > 0.0f || !frame.drawn))
       {
         float back[3] = { 1.0f, 1.0f, 1.0f };
         if(view)
@@ -1391,7 +1320,7 @@ void process(dt_iop_module_t *self,
                                    light * here.light / (0.7f * 0.1845f), x, y, dist, &cover);
         for(int c = 0; c < 3; c++)
           film[c] = powf(powf(dark, 1.0f + l.bend[c]) * powf(back[c] / light, 0.6f * cover),
-                         (1.0f - hole) * (f.framed ? off : 1.0f));
+                         (1.0f - hole) * (frame.drawn ? off : 1.0f));
       }
       for(int c = 0; c < 3; c++)
         op[c] = ((ip[c] * film[c] + (h.light - ip[c]) * hole) * dim * a + shine[c]) * left[c];
@@ -1420,7 +1349,9 @@ int process_cl(dt_iop_module_t *self,
   dt_film_holes_t h;
   _holes_setup(piece, &g, m.to_l, &h);
   dt_film_flaws_t f;
-  _flaws_setup(piece, &h, l.seed, m.to_l, roi_out->scale, &f);
+  _flaws_setup(piece, l.seed, m.to_l, &f);
+  dt_film_frame_t frame;
+  _film_frame_setup(piece, roi_out->scale, &frame);
 
   const int ow = roi_out->width, oh = roi_out->height;
   const int iw = roi_in->width, ih = roi_in->height;
@@ -1428,7 +1359,7 @@ int process_cl(dt_iop_module_t *self,
   const int ix0 = roi_in->x, iy0 = roi_in->y;
   const float fan = _fan_share(&l);
   const float clear = g.reach + g.corner + g.soft;
-  const float gate_clear = f.gate.reach + f.gate.corner + f.gate.soft;
+  const float gate_clear = frame.gate.reach + frame.gate.corner + frame.gate.soft;
 
   const int devid = piece->pipe->devid;
   dt_film_view_t w;
@@ -1476,13 +1407,13 @@ int process_cl(dt_iop_module_t *self,
      CLARG(h.soft), CLARG(h.rim_width), CLARG(h.light), CLARG(h.rim),
      CLARG(dev_view), CLARG(w.amount), CLARG(w.plate), CLARG(w.cell), CLARG(w.x0), CLARG(w.y0),
      CLARG(w.width), CLARG(w.height), CLARG(w.levels), CLARRAY(4, w.clear),
-     CLARG(f.amount), CLARG(f.seed), CLARG(f.framed), CLARG(f.scale), CLARG(f.dx), CLARG(f.dy),
-     CLARG(f.gate.cs), CLARG(f.gate.sn), CLARG(f.gate.ax), CLARG(f.gate.ay),
-     CLARRAY(4, f.gate.over), CLARG(f.gate.wav), CLARG(f.gate.rough), CLARG(f.gate.bow),
-     CLARRAY(4, f.gate.corners), CLARG(f.gate.soft), CLARG(gate_clear), CLARG(f.gate.seed),
-     CLARG(f.gate.notch_edge), CLARG(f.gate.notch_at), CLARG(f.gate.notch_half),
-     CLARG(f.gate.notch_depth), CLARG(f.gate.notch_gap), CLARG(f.gate.long_edge),
-     CLARRAY(2, f.gate.flare), CLARRAY(2, f.gate.flare_end));
+     CLARG(f.amount), CLARG(f.seed), CLARG(frame.drawn), CLARG(frame.scale), CLARG(frame.dx), CLARG(frame.dy),
+     CLARG(frame.gate.cs), CLARG(frame.gate.sn), CLARG(frame.gate.ax), CLARG(frame.gate.ay),
+     CLARRAY(4, frame.gate.over), CLARG(frame.gate.wav), CLARG(frame.gate.rough), CLARG(frame.gate.bow),
+     CLARRAY(4, frame.gate.corners), CLARG(frame.gate.soft), CLARG(gate_clear), CLARG(frame.gate.seed),
+     CLARG(frame.gate.notch_edge), CLARG(frame.gate.notch_at), CLARG(frame.gate.notch_half),
+     CLARG(frame.gate.notch_depth), CLARG(frame.gate.notch_gap), CLARG(frame.gate.long_edge),
+     CLARRAY(2, frame.gate.flare), CLARRAY(2, frame.gate.flare_end));
 
 error:
   dt_opencl_release_mem_object(dev_view);
@@ -1587,20 +1518,6 @@ void gui_update(dt_iop_module_t *self)
   dt_gui_update_collapsible_section(&g->edge_section);
 }
 
-// new widgets go into the section from here on. each one gets a box of its own,
-// as sections put into the same box end up in reverse order
-static void _start_section(dt_iop_module_t *self,
-                           GtkWidget *const page,
-                           dt_gui_collapsible_section_t *const section,
-                           const char *const confname,
-                           const char *const label)
-{
-  GtkWidget *const box = dt_gui_vbox();
-  dt_gui_box_add(page, box);
-  dt_gui_new_collapsible_section(section, confname, label, GTK_BOX(box), DT_ACTION(self));
-  self->widget = GTK_WIDGET(section->container);
-}
-
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filmholder_gui_data_t *g = IOP_GUI_ALLOC(filmholder);
@@ -1662,8 +1579,7 @@ void gui_init(dt_iop_module_t *self)
   g->specks = _film_edge_slider(self, "specks", "%", 0, FALSE,
                                 _("dull specks on the wall and how much they clump"));
   g->flaws = _film_edge_slider(self, "flaws", "%", 0, FALSE,
-                               _("uneven light and a fine texture on the holder,\n"
-                                 "and long scratches on the film around the picture"));
+                               _("uneven light and a fine texture on the holder"));
 
   _start_section(self, page, &g->place_section, "plugins/darkroom/filmholder/expand_placement",
                  C_("section", "placement"));

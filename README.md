@@ -13,7 +13,7 @@
 - **finalize** - a simple way to get wysiwyg output sharpening on a downscaled image, resolution calculated with a simple white frame thats included in the module
 - **film gate** - adds a black frame with rough adjustable edges around your picture, with optional camera marks like on 120 film
 - **film holder** - *gimmicky* - based on the film gate module, adds the edge of a scanning holder around the black frame (machined or filed out by hand) with the light that falls on it, plus sprocket holes, should be placed after the negative from spektrafilm, but before film lab
-- **film dust** - *also gimmicky* - the tiny specks you overlook when cleaning a scan, best seen zoomed in, goes between spektrafilm and film holder
+- **film damage** - *also gimmicky* - the tiny specks of dust you overlook when cleaning a scan, best seen zoomed in, and scratches on the black frame, goes between spektrafilm and film holder
 - **bokeh** - emulates bokeh, very fun when used with the *depth mask*
 
 ### spektrafilm additions
@@ -73,16 +73,17 @@ four types to pick from: a *machined* one and three *filed out* ones (*crisp, ro
 + *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
 + *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
 + *film tint* - if the holder prints yellow (high subtractive saturation in film lab does that), this brings it back towards gray
-+ *imperfections* - uneven light and a fine texture on the holder, long scratches on the frame, so it doesnt look like an overlay
++ *imperfections* - uneven light and a fine texture on the holder, so it doesnt look like an overlay
 + *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
 
 <img width="439" height="478" alt="image" src="https://github.com/user-attachments/assets/ccb8d216-941b-4b26-a9f1-734dc4ed581c" />
 
-### film dust
+### film damage
 
 the amounts and sizes are measured from real diy scans. all of it is generated, so it stays sharp at any size and every photo gets its own.
 + *density* - above 0 the dust blocks the light, which prints white from a negative and black on a slide, 50% is like in the scans, 100% is solid. below 0 its the opposite, spots where the emulsion is gone
 + *larger bits* - flakes and short fibers, 0% leaves only the specks
++ *scratches* have their own section. they need film gate and stay on its black frame, never on the photo. *color* mixes two kinds - white ones from the back of the film (0%) and blue ones where the film rubbed along the camera before it was developed (100%). *depth* takes the blue ones to violet and then almost white, the way they go through the layers of the film
 + you can duplicate it and put the copy before spektrafilm - thats dust that sat on the film when you took the photo, prints dark and gets the grain over it
 
 if film lab measures while theres a lot of dust, the colors can shift - turn the dust off, draw the measure area over the picture, turn the dust back on.

@@ -448,6 +448,47 @@ static inline float _picture_share(const dt_dev_pixelpipe_iop_t *const piece)
   return 1.0f;
 }
 
+// the black frame that film gate drew earlier in the pipe, for the modules that
+// have to keep off the picture inside it
+typedef struct dt_film_frame_t
+{
+  gboolean drawn;
+  dt_film_edge_t gate;
+  float scale, dx, dy;     // from here to the picture that film gate got
+} dt_film_frame_t;
+
+static inline void _film_frame_setup(const dt_dev_pixelpipe_iop_t *const piece,
+                                     const float scale,
+                                     dt_film_frame_t *const f)
+{
+  memset(f, 0, sizeof(*f));
+  for(const GList *l = piece->pipe->nodes; l; l = g_list_next(l))
+  {
+    const dt_dev_pixelpipe_iop_t *const p = l->data;
+    if(p == piece) return;
+    if(!p->enabled || !dt_iop_module_is(p->module, "filmgate")) continue;
+    // something in between may have cut or turned it
+    if(abs(p->buf_out.width - piece->buf_in.width) > 2
+       || abs(p->buf_out.height - piece->buf_in.height) > 2) return;
+    const dt_film_gate_data_t *const gate = p->data;
+    const float side = MAX(p->buf_in.width, p->buf_in.height);
+    _film_edge_setup(&gate->edge, piece->pipe->image.id, p->buf_in.width, p->buf_in.height, scale, &f->gate);
+    f->scale = MAX(piece->buf_in.width, piece->buf_in.height) / side;
+    f->dx = 0.5f * (f->gate.br - f->gate.bl) / side;
+    f->dy = 0.5f * (f->gate.bb - f->gate.bt) / side;
+    f->drawn = TRUE;
+    return;
+  }
+}
+
+// from 0 on the picture to 1 on the frame around it
+static inline float _off_picture(const dt_film_frame_t *const f, const float x, const float y)
+{
+  if(!f->drawn) return 0.0f;
+  const float dist = _edge_distance(&f->gate, x * f->scale + f->dx, y * f->scale + f->dy);
+  return CLAMP((dist - f->gate.soft) / 0.0025f, 0.0f, 1.0f);
+}
+
 // small values need most of the travel
 static float _square_curve(const float value, const dt_bauhaus_curve_t dir)
 {
@@ -469,6 +510,20 @@ static inline GtkWidget *_film_edge_slider(dt_iop_module_t *self,
   if(square) dt_bauhaus_slider_set_curve(w, _square_curve);
   gtk_widget_set_tooltip_text(w, tooltip);
   return w;
+}
+
+// new widgets go into the section from here on. each one gets a box of its own,
+// as sections put into the same box end up in reverse order
+static inline void _start_section(dt_iop_module_t *self,
+                                  GtkWidget *const page,
+                                  dt_gui_collapsible_section_t *const section,
+                                  const char *const confname,
+                                  const char *const label)
+{
+  GtkWidget *const box = dt_gui_vbox();
+  dt_gui_box_add(page, box);
+  dt_gui_new_collapsible_section(section, confname, label, GTK_BOX(box), DT_ACTION(self));
+  self->widget = GTK_WIDGET(section->container);
 }
 
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh

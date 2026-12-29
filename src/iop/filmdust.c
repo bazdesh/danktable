@@ -16,7 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// film dust: the tiny specks a scan of a negative always has, seen only when
+// film damage: the tiny specks a scan of a negative always has, seen only when
 // zoomed in. dust lies on the film while it is scanned and takes some of the
 // light away, so it prints light: plain to see in an even sky, nearly lost in
 // deep shadows and highlights, where a print has little contrast. it belongs
@@ -30,6 +30,13 @@
 // when the photo was taken: it keeps the light from the film.
 //
 // numbers and sizes were measured on real scans of 35 mm film
+//
+// the scratches are of two kinds. where the film rubbed along the rails of the
+// camera before it was developed, that acted on its top layer like light: what
+// is left is mostly yellow dye, which prints blue. a scratch on the back of the
+// film scatters the light of the scanner and prints white. a scratch that takes
+// dye away would print black, which does not show on a black frame.
+// all of them keep to the frame of film gate and never touch the picture
 
 #include "bauhaus/bauhaus.h"
 #include "common/opencl.h"
@@ -43,7 +50,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(2, dt_iop_filmdust_params_t)
+DT_MODULE_INTROSPECTION(4, dt_iop_filmdust_params_t)
 
 typedef struct dt_iop_filmdust_params_t
 {
@@ -53,6 +60,12 @@ typedef struct dt_iop_filmdust_params_t
   float softness;  // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 35.0 $DESCRIPTION: "softness"
   int variant;     // $MIN: 0 $MAX: 999 $DEFAULT: 0 $DESCRIPTION: "variant"
   float density;   // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "density"
+  float scratches; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "amount"
+  float scratch_density;   // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "density"
+  float scratch_color;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "color"
+  float scratch_depth;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "depth"
+  float scratch_thickness; // $MIN: 25.0 $MAX: 400.0 $DEFAULT: 100.0 $DESCRIPTION: "thickness"
+  float scratch_length;    // $MIN: 25.0 $MAX: 400.0 $DEFAULT: 100.0 $DESCRIPTION: "length"
 } dt_iop_filmdust_params_t;
 
 typedef dt_iop_filmdust_params_t dt_iop_filmdust_data_t;
@@ -64,7 +77,9 @@ typedef struct dt_iop_filmdust_global_data_t
 
 typedef struct dt_iop_filmdust_gui_data_t
 {
+  dt_gui_collapsible_section_t dust_section, scratch_section;
   GtkWidget *amount, *density, *size, *pieces, *softness, *variant;
+  GtkWidget *scratches, *scratch_density, *scratch_color, *scratch_depth, *scratch_thickness, *scratch_length;
 } dt_iop_filmdust_gui_data_t;
 
 int legacy_params(dt_iop_module_t *self,
@@ -74,34 +89,42 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version != 1) return 1;
+  if(old_version < 1 || old_version > 3) return 1;
   dt_iop_filmdust_params_t *n = calloc(1, sizeof(dt_iop_filmdust_params_t));
   if(!n) return 1;
-  // v2 added the density at the end
-  memcpy(n, old_params, offsetof(dt_iop_filmdust_params_t, density));
-  n->density = 50.0f;
+  // v2 added the density at the end, v3 the scratches, v4 the settings for them
+  memcpy(n, old_params, old_version == 1 ? offsetof(dt_iop_filmdust_params_t, density)
+                      : old_version == 2 ? offsetof(dt_iop_filmdust_params_t, scratches)
+                                         : offsetof(dt_iop_filmdust_params_t, scratch_density));
+  if(old_version == 1) n->density = 50.0f;
+  n->scratch_density = n->scratch_depth = 50.0f;
+  // v3 had only the blue ones, and one size for everything
+  n->scratch_color = old_version == 3 ? 100.0f : 50.0f;
+  n->scratch_thickness = old_version == 3 ? n->size : 100.0f;
+  n->scratch_length = 100.0f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filmdust_params_t);
-  *new_version = 2;
+  *new_version = 4;
   return 0;
 }
 
 const char *name()
 {
-  return _("film dust");
+  return _("film damage");
 }
 
 const char *aliases()
 {
-  return _("speck|particle|dirt|fiber|scan");
+  return _("film dust|scratches|speck|particle|dirt|fiber|scan");
 }
 
 const char **description(dt_iop_module_t *self)
 {
   return dt_iop_set_description
     (self,
-     _("tiny specks of dust on film. after a film simulation it is\n"
-       "dust from the scan, before it dust from when the photo was taken"),
+     _("tiny specks of dust on film, and scratches on its black frame.\n"
+       "after a film simulation it is dust from the scan, before it\n"
+       "dust from when the photo was taken"),
      _("creative"),
      _("linear, RGB"),
      _("linear, RGB"),
@@ -131,9 +154,9 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  // input and output, and one channel for the dust
-  tiling->factor = 2.25f;
-  tiling->factor_cl = 2.25f;
+  // input and output, one channel for the dust, and the scratches
+  const dt_iop_filmdust_data_t *const d = piece->data;
+  tiling->factor = tiling->factor_cl = d->scratches > 0.0f ? 3.25f : 2.25f;
   tiling->maxbuf = 1.0f;
   tiling->maxbuf_cl = 1.0f;
   tiling->overhead = 0;
@@ -399,6 +422,128 @@ static float *_dust(const dt_dev_pixelpipe_iop_t *const piece, const dt_iop_roi_
   return left;
 }
 
+// lanes across the film and stretches along it, in mm. each lane has room for
+// one stroke per stretch, which is at most this long to either side
+#define LANE_MM 0.03f
+#define STRETCH_MM 5.0f
+// one scratch on the back of the film for every so many mm across it, at most
+#define BACK_MM 0.058f
+
+// what the scratches leave of the light, for red, green and blue. NULL if there
+// are none here
+static float *_scratches(const dt_dev_pixelpipe_iop_t *const piece, const dt_iop_roi_t *const roi)
+{
+  const dt_iop_filmdust_data_t *const d = piece->data;
+  if(d->scratches <= 0.0f) return NULL;
+  dt_film_frame_t f;
+  _film_frame_setup(piece, roi->scale, &f);
+  if(!f.drawn) return NULL;
+  float *const left = dt_alloc_align_float((size_t)4 * roi->width * roi->height);
+  if(!left) return NULL;
+
+  const float W = piece->buf_in.width, H = piece->buf_in.height;
+  const gboolean along_x = W >= H;
+  const float to_l = 1.0f / (roi->scale * fmaxf(W, H));
+  const float pixel = FRAME_MM * f.scale * to_l;
+  const float many = d->scratches / 50.0f;
+  const float press = 0.55f + 0.45f * fminf(many, 1.5f);
+  // half way they are like on real scans
+  const float times = d->scratch_density / 50.0f;
+  const float dense = times <= 1.0f ? times : powf(6.0f, times - 1.0f);
+  const float depth = d->scratch_depth / 50.0f, shallow = fminf(depth, 1.0f), deeper = depth - shallow;
+  // half way all of both kinds are there
+  const float blue = fminf(d->scratch_color / 50.0f, 1.0f), white = fminf(2.0f - d->scratch_color / 50.0f, 1.0f);
+  const float longer = d->scratch_length / 100.0f;
+  const float stretch_mm = STRETCH_MM * longer;
+  const float size = d->scratch_thickness / 100.0f;
+  const uint32_t seed = _hash((uint32_t)piece->pipe->image.id * 0x27d4eb2fU
+                              ^ _hash((uint32_t)d->variant + 0x71c9e3a7U
+                                      + 1000U * (uint32_t)piece->module->multi_priority));
+  const float widest = 1.5f * sqrtf(0.026f * 0.026f * size * size + 0.36f * pixel * pixel);
+  const int lanes = 1 + (int)ceilf(widest / LANE_MM), backs = 1 + (int)ceilf(widest / BACK_MM);
+  DT_OMP_FOR()
+  for(int j = 0; j < roi->height; j++)
+    for(int i = 0; i < roi->width; i++)
+    {
+      float *const l = left + 4 * ((size_t)j * roi->width + i);
+      for(int c = 0; c < 4; c++) l[c] = 1.0f;
+      const float x = (i + roi->x + 0.5f - 0.5f * W * roi->scale) * to_l;
+      const float y = (j + roi->y + 0.5f - 0.5f * H * roi->scale) * to_l;
+      const float gx = x * f.scale + f.dx, gy = y * f.scale + f.dy;
+      const float u = f.gate.cs * gx + f.gate.sn * gy, v = f.gate.cs * gy - f.gate.sn * gx;
+      // from the long side of the picture outward. beside its short sides they
+      // would have to go on over it
+      const float over = along_x ? fminf(f.gate.over[2], f.gate.over[3]) : fminf(f.gate.over[0], f.gate.over[1]);
+      const float out = FRAME_MM * (along_x ? fabsf(v) - f.gate.ay + over : fabsf(u) - f.gate.ax + over);
+      if(out <= 0.0f) continue;
+      const float here = fminf(out / 0.07f, 1.0f) * _off_picture(&f, x, y);
+      if(here <= 0.0f) continue;
+
+      // each side of the film runs over its own rail
+      const uint32_t own = _hash(seed + ((along_x ? v : u) > 0.0f ? 1U : 2U));
+      const float side = 0.45f + 0.55f * _cell(0, own);
+      const float along = FRAME_MM * (along_x ? u : v);
+      // the film moves a little to the side on its way, and all of them with it
+      const float across = out + 0.22f * (_smooth(along / 14.0f, 0.5f, own + 1U) - 0.5f);
+      const int lane = (int)floorf(across / LANE_MM), stretch = (int)floorf(along / stretch_mm);
+      float dye[3] = { 0.0f, 0.0f, 0.0f };
+      for(int k = lane - lanes; k <= lane + lanes; k++)
+      {
+        // most are where the rails press, some further out between the holes
+        const float at = (k + 0.5f) * LANE_MM;
+        const float a = (at - 0.37f) / 0.13f, b = (at - 1.05f) / 0.12f;
+        const float often = blue * many * side * (1.10f * exp2f(-a * a) + 0.45f * exp2f(-b * b) + 0.05f);
+        for(int n = stretch - 1; n <= stretch + 1; n++)
+        {
+          const uint32_t s = _hash((uint32_t)n * 0x9e3779b1U ^ _hash((uint32_t)k * 0x85ebca6bU ^ own));
+          // more of them only add to the ones that are there
+          if(_cell(0, s) >= often) continue;
+          const float half_way = stretch_mm * powf(0.14f, _cell(1, s));
+          const float t = (along - (n + _cell(2, s)) * stretch_mm) / half_way;
+          if(fabsf(t) >= 1.0f) continue;
+          const float middle = (k + _cell(3, s)) * LANE_MM + 0.012f * (_cell(4, s) - 0.5f) * t * fminf(half_way, STRETCH_MM);
+          // few press hard. those are wider, and get to the layers below, which
+          // turns blue to violet
+          const float hard = _cell(5, s) * _cell(5, s);
+          // thinner than a pixel it is wider and leaves less
+          const float half = size * (0.005f + 0.008f * _cell(6, s) + 0.013f * hard);
+          const float shown = sqrtf(half * half + 0.36f * pixel * pixel);
+          const float share = _fade(fabsf(across - middle) - shown, 0.5f * shown) * half / shown;
+          if(share <= 0.0f) continue;
+          const float ends = 1.0f - t * t;
+          const float much = share * dense * ends * press * (0.15f + 0.95f * hard) * (0.6f + 0.8f * _smooth(along / 0.9f, k, own + 2U));
+          const float deep = ends * (hard * _cell(7, s) * (1.0f - deeper) + (0.5f + 0.5f * _cell(7, s)) * deeper);
+          // all layers in the shares that print about white, at the very end
+          dye[0] += much * (0.04f + 0.04f * depth + deep * (0.28f * shallow * shallow + 0.14f * deeper));
+          dye[1] += much * (0.05f + 0.04f * depth + 0.55f * deep * deeper);
+          dye[2] += much;
+        }
+      }
+      // on the back they are anywhere, and most of them are long
+      float back = 0.0f;
+      const float straight = (along_x ? v : u) * FRAME_MM;
+      const int row = (int)floorf(straight / BACK_MM);
+      for(int k = row - backs; white > 0.0f && k <= row + backs; k++)
+      {
+        if(_cell(k, seed + 3U) >= 0.45f * white * many) continue;
+        const float half_way = FRAME_MM * longer * (0.10f + 0.40f * _cell(k, seed + 4U));
+        const float before_end = half_way - fabsf(along - FRAME_MM * (_cell(k, seed + 5U) - 0.5f));
+        if(before_end <= 0.0f) continue;
+        const float middle = (k + _cell(k, seed + 6U)) * BACK_MM + 0.0015f * (_cell(k, seed + 7U) - 0.5f) * along;
+        const float half = size * (0.0045f + 0.0055f * _cell(k, seed + 8U));
+        const float shown = sqrtf(half * half + 0.36f * pixel * pixel);
+        back += _fade(fabsf(straight - middle) - shown, 0.5f * shown) * half / shown
+                * dense * (0.20f + 0.32f * _cell(k, seed + 9U))
+                * fminf(before_end / (1.8f * fminf(longer, 1.0f)), 1.0f);
+      }
+      // there is only so much dye in a layer. the others stop with it, or the
+      // color would change
+      const float full = dye[2] > 1.4f ? 1.4f / dye[2] : 1.0f;
+      for(int c = 0; c < 3; c++) l[c] = exp2f(-3.3219281f * here * fminf(dye[c] * full + back, 3.0f));
+    }
+  return left;
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -414,6 +559,7 @@ void process(dt_iop_module_t *self,
     dt_iop_copy_image_roi(ovoid, ivoid, piece->colors, roi_in, roi_out);
     return;
   }
+  float *const rubbed = _scratches(piece, roi_out);
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
   const size_t pixels = (size_t)roi_out->width * roi_out->height;
@@ -422,8 +568,11 @@ void process(dt_iop_module_t *self,
   {
     for(int c = 0; c < 3; c++)
       out[4 * k + c] = in[4 * k + c] * left[k] + (bare ? fmaxf(in[4 * k + c], 1.0f) * (1.0f - left[k]) : 0.0f);
+    if(rubbed)
+      for(int c = 0; c < 3; c++) out[4 * k + c] *= rubbed[4 * k + c];
     out[4 * k + 3] = in[4 * k + 3];
   }
+  dt_free_align(rubbed);
   dt_free_align(left);
 }
 
@@ -443,13 +592,23 @@ int process_cl(dt_iop_module_t *self,
   float *const left = _dust(piece, roi_out);
   if(!left) return DT_OPENCL_SYSMEM_ALLOCATION;
 
+  float *const rubbed = _scratches(piece, roi_out);
+  const int scratched = rubbed != NULL;
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  // without scratches the kernel does not look at them
+  const float none[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+  cl_mem dev_rubbed = rubbed
+    ? dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4 * width * height, rubbed)
+    : dt_opencl_copy_host_to_device_constant(devid, sizeof(none), (void *)none);
   cl_mem dev_left = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * width * height, left);
-  if(dev_left)
+  if(dev_left && dev_rubbed)
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmdust, width, height,
                                            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-                                           CLARG(dev_left), CLARG(bare));
+                                           CLARG(dev_left), CLARG(bare),
+                                           CLARG(dev_rubbed), CLARG(scratched));
   dt_opencl_release_mem_object(dev_left);
+  dt_opencl_release_mem_object(dev_rubbed);
+  dt_free_align(rubbed);
   dt_free_align(left);
   return err;
 }
@@ -471,10 +630,28 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
+{
+  const dt_iop_filmdust_gui_data_t *const g = self->gui_data;
+  const dt_iop_filmdust_params_t *const p = self->params;
+  gtk_widget_set_sensitive(g->scratch_depth, p->scratch_color > 0.0f);
+}
+
+void gui_update(dt_iop_module_t *self)
+{
+  dt_iop_filmdust_gui_data_t *g = self->gui_data;
+  gui_changed(self, NULL, NULL);
+  dt_gui_update_collapsible_section(&g->dust_section);
+  dt_gui_update_collapsible_section(&g->scratch_section);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filmdust_gui_data_t *g = IOP_GUI_ALLOC(filmdust);
 
+  GtkWidget *const page = self->widget = dt_gui_vbox();
+  _start_section(self, page, &g->dust_section, "plugins/darkroom/filmdust/expand_dust",
+                 C_("section", "dust"));
   g->amount = _film_edge_slider(self, "amount", "%", 0, FALSE,
                                 _("how many tiny specks. 50% is a rather dusty scan"));
   g->density = _film_edge_slider(self, "density", "%", 0, FALSE,
@@ -489,8 +666,30 @@ void gui_init(dt_iop_module_t *self)
   g->softness = _film_edge_slider(self, "softness", "%", 0, FALSE,
                                   _("how far the dust is out of focus,\n"
                                     "more so on the back of the film"));
+  _start_section(self, page, &g->scratch_section, "plugins/darkroom/filmdust/expand_scratches",
+                 C_("section", "scratches"));
+  dt_iop_module_t *const scratch = DT_IOP_SECTION_FOR_PARAMS(self, N_("scratches"));
+  g->scratches = _film_edge_slider(scratch, "scratches", "%", 0, FALSE,
+                                   _("how many. they are only on the black frame from film gate,\n"
+                                     "never on the photo. 50% is like on well used film"));
+  g->scratch_density = _film_edge_slider(scratch, "scratch_density", "%", 0, FALSE,
+                                         _("how strong they are. 50% is like on real scans"));
+  g->scratch_color = _film_edge_slider(scratch, "scratch_color", "%", 0, FALSE,
+                                       _("0% is only white ones, from the back of the film.\n"
+                                         "100% is only blue ones, where the film rubbed along the\n"
+                                         "camera before it was developed. in between there are both"));
+  g->scratch_depth = _film_edge_slider(scratch, "scratch_depth", "%", 0, FALSE,
+                                       _("how deep the blue ones go into the layers of the film:\n"
+                                         "blue first, then violet, almost white at the end"));
+  g->scratch_thickness = _film_edge_slider(scratch, "scratch_thickness", "%", 0, FALSE,
+                                           _("100% is like on 35 mm film. smaller for larger film"));
+  g->scratch_length = _film_edge_slider(scratch, "scratch_length", "%", 0, FALSE,
+                                        _("100% is like on real scans: the blue ones up to 10 mm,\n"
+                                          "the white ones up to the whole frame"));
+
+  self->widget = page;
   g->variant = dt_bauhaus_slider_from_params(self, "variant");
-  gtk_widget_set_tooltip_text(g->variant, _("other dust. it also differs from image to image"));
+  gtk_widget_set_tooltip_text(g->variant, _("other dust and scratches. they also differ from image to image"));
 }
 
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh

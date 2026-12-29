@@ -640,28 +640,7 @@ static inline float3 _holder_view_at(__global const float4 *view, const int widt
   return sum;
 }
 
-static inline float _holder_scratches(const float along, const float across, const float pixel, const uint seed)
-{
-  const float apart = 0.0016f;
-  const int row = (int)floor(across / apart);
-  float most = 0.0f;
-  for(int j = row - 1; j <= row + 1; j++)
-  {
-    if(_gate_cell(j, seed) >= 0.3f) continue;
-    const float half_way = 0.10f + 0.40f * _gate_cell(j, seed + 1U);
-    const float past = fabs(along - (_gate_cell(j, seed + 2U) - 0.5f)) - half_way;
-    if(past >= 0.0f) continue;
-    const float at = (j + _gate_cell(j, seed + 3U)) * apart + 0.0015f * (_gate_cell(j, seed + 4U) - 0.5f) * along;
-    const float thick = 0.00010f + 0.00012f * _gate_cell(j, seed + 5U);
-    const float shown = fmax(thick, 0.6f * pixel);
-    most = fmax(most, _gate_fade(fabs(across - at) - shown, 0.5f * shown) * thick / shown
-                       * (0.4f + 0.6f * _gate_cell(j, seed + 6U)) * fmin(-past / 0.05f, 1.0f));
-  }
-  return most;
-}
-
-static inline float3 _holder_flawed(const float amount, const float off, const float past,
-                                    const float pixel, const int along_x, const uint seed,
+static inline float3 _holder_flawed(const float amount, const float pixel, const uint seed,
                                     const float x, const float y, const float film)
 {
   float3 left = (float3)(1.0f);
@@ -677,12 +656,6 @@ static inline float3 _holder_flawed(const float amount, const float off, const f
       + _holder_patches(0.93f * w - 0.52f * u, 0.93f * u + 0.52f * w, blur, seed + 9U) - 1.0f;
     const float all = holder * (uneven + 0.38f * fine);
     left = exp2((float3)(all + holder * hue, all, all - holder * hue));
-  }
-  if(past > 0.0f && film * off > 0.0f)
-  {
-    const float along = along_x ? x : y, across = along_x ? y : x;
-    const float scratch = _holder_scratches(along, across, pixel, seed + 11U) * clamp(past / 0.002f, 0.0f, 1.0f);
-    left *= exp2(-0.6f * amount * off * film * scratch);
   }
   return left;
 }
@@ -952,12 +925,10 @@ filmholder(read_only image2d_t in,
     const float3 change = _holder_from_picture(FROM_PICTURE, x, y, dist, through, holes ? spill : 0.0f);
     shine.xyz *= 1.0f + (change - 1.0f) * (1.0f - least / all);
   }
-  float off = inside ? 0.0f : 1.0f, past = 0.0f;
+  float off = inside ? 0.0f : 1.0f;
   if(inside && framed)
   {
     const float gx = x * gate_scale + gate_dx, gy = y * gate_scale + gate_dy;
-    past = along_x ? fabs(gate_cs * gy - gate_sn * gx) - gate_ay + fmin(gate_over.z, gate_over.w)
-                   : fabs(gate_cs * gx + gate_sn * gy) - gate_ax + fmin(gate_over.x, gate_over.y);
     const float to_gate = _gate_distance(gx, gy,
                                          gate_cs, gate_sn, gate_ax, gate_ay, gate_over, gate_wav, gate_rough,
                                          0.0f, gate_bow, gate_corners, gate_clear, gate_seed,
@@ -966,7 +937,7 @@ filmholder(read_only image2d_t in,
     off = clamp((to_gate - gate_soft) / 0.0025f, 0.0f, 1.0f);
   }
   const float3 left = flaws > 0.0f
-    ? _holder_flawed(flaws, off, past, to_l, along_x, flaws_seed, x, y, a * (1.0f - hole)) : (float3)(1.0f);
+    ? _holder_flawed(flaws, to_l, flaws_seed, x, y, a * (1.0f - hole)) : (float3)(1.0f);
   if(!inside)
   {
     shine.xyz *= left;
@@ -1010,7 +981,9 @@ filmdust(read_only image2d_t in,
          const int width,
          const int height,
          __global const float *left,
-         const int bare)
+         const int bare,
+         __global const float4 *rubbed,
+         const int scratched)
 {
   const int i = get_global_id(0);
   const int j = get_global_id(1);
@@ -1019,5 +992,6 @@ filmdust(read_only image2d_t in,
   float4 pix = read_imagef(in, sampleri, (int2)(i, j));
   const float l = left[j * width + i];
   pix.xyz = pix.xyz * l + (bare ? fmax(pix.xyz, 1.0f) * (1.0f - l) : 0.0f);
+  if(scratched) pix.xyz *= rubbed[j * width + i].xyz;
   write_imagef(out, (int2)(i, j), pix);
 }
