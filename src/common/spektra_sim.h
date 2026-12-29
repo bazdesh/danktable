@@ -503,6 +503,17 @@ typedef enum sf_output_compress_t
   SF_OUTPUT_COMPRESS_ACES_RGC = 2,
 } sf_output_compress_t;
 
+/* [dt] what a negative is scanned with, see scan_light in sf_sim_params_t */
+typedef enum sf_scan_light_t
+{
+  SF_SCAN_LIGHT_VIEWING = 0, /* the stock's viewing light, seen by the eye */
+  SF_SCAN_LIGHT_WHITE,       /* these three with a camera */
+  SF_SCAN_LIGHT_HALOGEN,
+  SF_SCAN_LIGHT_RGB,
+  SF_SCAN_LIGHT_LAB,         /* scanners: one color after the other, no camera */
+  SF_SCAN_LIGHT_CINEMA,
+} sf_scan_light_t;
+
 typedef struct sf_sim_params_t
 {
   /* camera / filming */
@@ -651,6 +662,22 @@ typedef struct sf_sim_params_t
   double input_rgb_to_xyz[9];
   double input_white_xy[2];
   bool input_gamut_compress;       /* true — radial xy Reinhard (0,1,6) */
+
+  /* [dt] read the colors as the camera saw them: the response of its red,
+   * green and blue pixels (NULL = off, only read by sf_sim_build()), and the
+   * matrix from the linear input RGB back to camera RGB. The film's exposure
+   * is then looked up by camera color, so no camera matrix and no gamut
+   * compression come between the sensor and the film. */
+  const float (*camera_response)[3];
+  double input_rgb_to_camera[9];
+
+  /* [dt] scan a negative with a camera on a light table or in a scanner: the
+   * light, and the response of the camera's red, green and blue pixels (only
+   * read by sf_sim_build(), scanners need none). What the pixels record is the output RGB, with no
+   * camera matrix and no gamut compression. Slides and prints are for the eye
+   * and ignore this. */
+  sf_scan_light_t scan_light;
+  const float (*scan_response)[3];
 
   /* output colour handling: XYZ (output-white relative) <-> linear output
    * RGB and the output whitepoint xy. The engine prepends a CAT02

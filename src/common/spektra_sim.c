@@ -362,6 +362,7 @@ struct sf_sim_t
   float m_in_f[9];   /* float copy for fast per-pixel path */
   float ev_scale_f;
   double ev_scale;
+  bool camera_direct; /* m_in and tc_lut take camera RGB, see camera_tc_lut() */
   /* [cr] black_white_filming_exposure_correction: the exposure factor a
      positive scan's black/white fit asks of the film, applied to the raw after
      the pre-film spatial effects, as filming.expose does; 1 otherwise */
@@ -3142,6 +3143,68 @@ static double interp_finite(const double x,
   return fp[last];
 }
 
+/* a peak of light at one color */
+static double light_peak(const double nm,
+                         const double center,
+                         const double width)
+{
+  return exp(-0.5 * pow((nm - center) / width, 2.0));
+}
+
+/* how much of each color a scan light gives off, for one of the three channels */
+static double scan_light_power(const sf_scan_light_t light,
+                               const int channel,
+                               const double nm)
+{
+  /* the red, green and blue LEDs: of light panels made for film; of lab
+     scanners, as measured on a Frontier SP-3000 and Nikon Coolscans; of the
+     Scanity cinema scanner. The widths are typical for such LEDs */
+  static const double led[3][3]
+      = { { 665.0, 525.0, 450.0 }, { 650.0, 540.0, 450.0 }, { 660.0, 530.0, 445.0 } };
+  static const double width[3] = { 9.0, 14.0, 9.0 };
+  switch(light)
+  {
+    case SF_SCAN_LIGHT_WHITE:
+      /* a good white LED, 5200 K and CRI 96: a blue LED and its phosphors */
+      return 0.73 * light_peak(nm, 450.0, 9.0) + 0.29 * light_peak(nm, 485.0, 21.9)
+             + 0.51 * light_peak(nm, 541.5, nm < 541.5 ? 45.0 : 55.0)
+             + 0.45 * light_peak(nm, 640.0, 38.0);
+    case SF_SCAN_LIGHT_HALOGEN:
+      /* a glowing filament at 3200 K */
+      return pow(nm / 560.0, -5.0) / (exp(1.4388e7 / (nm * 3200.0)) - 1.0);
+    case SF_SCAN_LIGHT_RGB:
+      return light_peak(nm, led[0][0], width[0]) + light_peak(nm, led[0][1], width[1])
+             + light_peak(nm, led[0][2], width[2]);
+    case SF_SCAN_LIGHT_LAB: return light_peak(nm, led[1][channel], width[channel]);
+    case SF_SCAN_LIGHT_CINEMA: return light_peak(nm, led[2][channel], width[channel]);
+    default: return 0.0;
+  }
+}
+
+/* scan with a light and a camera, or a scanner (no response), in place of the
+   viewing light and the eye. The three numbers per pixel are then what was
+   recorded, white where there is no film, instead of XYZ */
+static void scan_with_light(sf_sim_t *s,
+                            const sf_scan_light_t light,
+                            const float (*response)[3])
+{
+  for(int c = 0; c < 3; c++)
+  {
+    double sum = 0.0;
+    for(int l = 0; l < SF_NWL; l++)
+    {
+      s->cmfs[l][c]
+          = scan_light_power(light, c, 380.0 + 5.0 * l) * (response ? response[l][c] : 1.0);
+      sum += s->cmfs[l][c];
+    }
+    for(int l = 0; l < SF_NWL; l++) s->cmfs[l][c] /= sum;
+  }
+  for(int l = 0; l < SF_NWL; l++) s->illum_view[l] = 1.0;
+  s->xyz_norm = 1.0;
+  for(int i = 0; i < 9; i++) s->m_out[i] = i % 4 == 0 ? 1.0 : 0.0;
+  s->out_compress = SF_OUTPUT_COMPRESS_OFF;
+}
+
 /* [st] scanning cmy_to_log_xyz */
 static void cmy_to_log_xyz(const sf_sim_t *s,
                            const double cmy[3],
@@ -3482,6 +3545,218 @@ static void expose_pixel_f(const float m_in[9],
   for(int c = 0; c < 3; c++) raw[c] *= bb;
 }
 
+/* strong colors keep no light much below this, in nm */
+#define SF_CAMERA_VIOLET 430.0
+
+/* [dt] turn the exposure table around so that it is looked up by camera color.
+
+   The table holds the film's exposure to one spectrum per cell. The same
+   spectrum also gives a camera color, so each patch of the old table lands
+   somewhere in the new one and carries its exposure there. Where two patches
+   land on the same spot (deepest red and the green edge) they are averaged.
+   Colors no spectrum of the table gives take after the nearest that one does.
+
+   Camera colors are ordered green, red, blue: tri2quad() cannot tell colors
+   apart where the first one stands alone, and green never does.
+
+   The table's spectra of strong purples and blues hold a lot of deep violet.
+   Film sees that well and a camera hardly, so the film would get far too much
+   blue from a red light with a trace of blue in it. Neither stage lights nor
+   most strong colors have any, so it is taken out as colors get stronger.
+
+   white is the table's own neutral. Returns false when out of memory. */
+static bool camera_tc_lut(sf_sim_t *s,
+                          const sf_pack_t *pack,
+                          const float *spectra,
+                          const double *relight,
+                          const double sensitivity[SF_NWL][3],
+                          const double white[2])
+{
+  const float (*const response)[3] = s->p.camera_response;
+  static const int order[3] = { 1, 0, 2 };
+  const int n = s->tc_n;
+  const double scale = (double)(n - 1);
+
+  /* the camera's answer to neutral light, which its white balance evens out */
+  double tc_white[2], neutral[SF_NWL], cam_white[3] = { 0.0, 0.0, 0.0 };
+  tri2quad(tc_white, white);
+  cubic_interp_2d_nf(neutral, spectra, n, SF_NWL, tc_white[0] * scale, tc_white[1] * scale);
+  for(int l = 0; l < SF_NWL; l++)
+    for(int c = 0; c < 3; c++)
+      cam_white[c] += neutral[l] * (relight ? relight[l] : 1.0) * response[l][order[c]];
+
+  /* how much of each color of light the strongest colors keep */
+  double keep[SF_NWL];
+  for(int l = 0; l < SF_NWL; l++)
+    keep[l] = 1.0 / (1.0 + exp((SF_CAMERA_VIOLET - pack->wavelengths[l]) / 5.0));
+
+  /* where each cell lands (at, in cells of the new table) and its exposure per
+     unit of camera light; at[0] < 0 marks colors that do not exist */
+  double (*at)[2] = malloc(sizeof(double) * 2 * n * n);
+  double (*exposure)[3] = malloc(sizeof(double) * 3 * n * n);
+  double (*sum)[4] = calloc((size_t)n * n, sizeof(double) * 4);
+  if(!at || !exposure || !sum)
+  {
+    free(at);
+    free(exposure);
+    free(sum);
+    return false;
+  }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
+#endif
+  for(int i = 0; i < n; i++)
+    for(int j = 0; j < n; j++)
+    {
+      const size_t k = (size_t)i * n + j;
+      const double tc[2] = { i / scale, j / scale };
+      double xy[2];
+      quad2tri(xy, tc);
+      at[k][0] = -1.0;
+      const double dx = xy[0] - white[0], dy = xy[1] - white[1];
+      const double dist = sqrt(dx * dx + dy * dy);
+      double strength = 0.0; /* of the color, 0 at gray to 1 at the strongest there is */
+      if(dist > 1e-9)
+      {
+        const double dir[2] = { dx / dist, dy / dist };
+        strength = dist / ray_polygon_distance(white, dir, pack->locus, pack->locus_n);
+        if(!(strength < 1.0)) continue;
+      }
+      const double t = CLAMP((strength - 0.2) / 0.5, 0.0, 1.0);
+      const double trim = t * t * (3.0 - 2.0 * t);
+      double cam[3] = { 0.0, 0.0, 0.0 };
+      double film[3] = { 0.0, 0.0, 0.0 }, film_all[3] = { 0.0, 0.0, 0.0 };
+      for(int l = 0; l < SF_NWL; l++)
+      {
+        const double all = (double)spectra[k * SF_NWL + l] * (relight ? relight[l] : 1.0);
+        const double kept = all * (1.0 - trim * (1.0 - keep[l]));
+        for(int c = 0; c < 3; c++)
+        {
+          cam[c] += kept * response[l][order[c]];
+          film[c] += kept * sensitivity[l][c];
+          film_all[c] += all * sensitivity[l][c];
+        }
+      }
+      for(int c = 0; c < 3; c++) cam[c] /= cam_white[c];
+      const double light = cam[0] + cam[1] + cam[2];
+      if(!(light > 1e-9) || !isfinite(light)) continue;
+      const double share[2] = { cam[0] / light, cam[1] / light };
+      double to[2];
+      tri2quad(to, share);
+      at[k][0] = to[0] * scale;
+      at[k][1] = to[1] * scale;
+      for(int c = 0; c < 3; c++)
+        exposure[k][c] = film_all[c] > 0.0
+                             ? s->tc_lut[k * 3 + c] * film[c] / film_all[c] / light : 0.0;
+    }
+
+  /* carry every patch over, as two triangles */
+  for(int i = 0; i + 1 < n; i++)
+    for(int j = 0; j + 1 < n; j++)
+      for(int half = 0; half < 2; half++)
+      {
+        const size_t a = (size_t)i * n + j;
+        const size_t v[3] = { half ? a + n + 1 : a, a + n, a + 1 };
+        if(at[v[0]][0] < 0.0 || at[v[1]][0] < 0.0 || at[v[2]][0] < 0.0) continue;
+        const double *const p0 = at[v[0]], *const p1 = at[v[1]], *const p2 = at[v[2]];
+        const double area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if(fabs(area) < 1e-12) continue;
+        const int x0 = (int)ceil(fmin(p0[0], fmin(p1[0], p2[0])) - 1e-6);
+        const int x1 = (int)floor(fmax(p0[0], fmax(p1[0], p2[0])) + 1e-6);
+        const int y0 = (int)ceil(fmin(p0[1], fmin(p1[1], p2[1])) - 1e-6);
+        const int y1 = (int)floor(fmax(p0[1], fmax(p1[1], p2[1])) + 1e-6);
+        for(int x = MAX(x0, 0); x <= MIN(x1, n - 1); x++)
+          for(int y = MAX(y0, 0); y <= MIN(y1, n - 1); y++)
+          {
+            const double w1 = ((x - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (y - p0[1])) / area;
+            const double w2 = ((p1[0] - p0[0]) * (y - p0[1]) - (x - p0[0]) * (p1[1] - p0[1])) / area;
+            const double w0 = 1.0 - w1 - w2;
+            if(w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+            double *const dst = sum[(size_t)x * n + y];
+            for(int c = 0; c < 3; c++)
+              dst[c] += w0 * exposure[v[0]][c] + w1 * exposure[v[1]][c] + w2 * exposure[v[2]][c];
+            dst[3] += 1.0;
+          }
+      }
+  free(at);
+  free(exposure);
+
+  /* fill the rest from the nearest colors along the edge, blended so that it
+     runs on smoothly */
+  int edges = 0;
+  int (*edge)[2] = malloc(sizeof(int) * 2 * n * n);
+  if(!edge)
+  {
+    free(sum);
+    return false;
+  }
+  for(int x = 0; x < n; x++)
+    for(int y = 0; y < n; y++)
+      if(sum[(size_t)x * n + y][3] > 0.0
+         && ((x > 0 && sum[(size_t)(x - 1) * n + y][3] == 0.0)
+             || (x < n - 1 && sum[(size_t)(x + 1) * n + y][3] == 0.0)
+             || (y > 0 && sum[(size_t)x * n + y - 1][3] == 0.0)
+             || (y < n - 1 && sum[(size_t)x * n + y + 1][3] == 0.0)))
+      {
+        edge[edges][0] = x;
+        edge[edges++][1] = y;
+      }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
+#endif
+  for(int x = 0; x < n; x++)
+    for(int y = 0; y < n; y++)
+    {
+      double *const dst = s->tc_lut + ((size_t)x * n + y) * 3;
+      const double *const here = sum[(size_t)x * n + y];
+      dst[0] = dst[1] = dst[2] = 0.0;
+      if(here[3] > 0.0)
+      {
+        for(int c = 0; c < 3; c++) dst[c] = here[c] / here[3];
+        continue;
+      }
+      const double tc[2] = { x / scale, y / scale };
+      double share[2], total = 0.0;
+      quad2tri(share, tc);
+      for(int e = 0; e < edges; e++)
+      {
+        const double etc[2] = { edge[e][0] / scale, edge[e][1] / scale };
+        double at_edge[2];
+        quad2tri(at_edge, etc);
+        const double d0 = share[0] - at_edge[0], d1 = share[1] - at_edge[1];
+        /* distance squared over all three shares, falling off steeply */
+        const double d2 = d0 * d0 + d1 * d1 + (d0 + d1) * (d0 + d1) + 1e-7;
+        const double w = 1.0 / (d2 * d2 * d2 * d2 * d2);
+        const double *const src = sum[(size_t)edge[e][0] * n + edge[e][1]];
+        for(int c = 0; c < 3; c++) dst[c] += w * src[c] / src[3];
+        total += w;
+      }
+      if(total > 0.0)
+        for(int c = 0; c < 3; c++) dst[c] /= total;
+    }
+  free(edge);
+
+  /* even out the seams of the averaged and filled parts */
+  for(int pass = 0; pass < 2; pass++)
+  {
+    for(int x = 0; x < n; x++)
+      for(int y = 0; y < n; y++)
+        for(int c = 0; c < 3; c++)
+        {
+          double acc = 0.0;
+          for(int dx = -1; dx <= 1; dx++)
+            for(int dy = -1; dy <= 1; dy++)
+              acc += (2 - abs(dx)) * (2 - abs(dy))
+                     * s->tc_lut[((size_t)CLAMP(x + dx, 0, n - 1) * n + CLAMP(y + dy, 0, n - 1)) * 3 + c];
+          sum[(size_t)x * n + y][c] = acc / 16.0;
+        }
+    for(size_t k = 0; k < (size_t)n * n; k++)
+      for(int c = 0; c < 3; c++) s->tc_lut[k * 3 + c] = sum[k][c];
+  }
+  free(sum);
+  return true;
+}
+
 /* [st] filming._simple_rgb_to_density_spectral: the gray reference used to
  * balance the print exposure. NOTE the reference computes this in *sRGB*
  * (the _rgb_to_film_raw defaults), independent of the io input space. */
@@ -3495,6 +3770,9 @@ static void midgray_density_spectral(const sf_sim_t *s,
   double m_srgb[9], cat[9];
   cat_matrix(cat, SF_M_CAT16, SF_SRGB_WHITE_XY, film_ref_xy);
   mat3_mul(m_srgb, cat, SF_M_SRGB_TO_XYZ);
+  /* a gray has equal camera values too, whatever their order */
+  if(s->camera_direct)
+    for(int c = 0; c < 9; c++) m_srgb[c] = c % 4 == 0 ? 1.0 : 0.0;
 
   const double rgb[3] = { gray, gray, gray };
   double raw[3];
@@ -3915,8 +4193,42 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
           }
         }
     }
+    if(p->camera_response)
+    {
+      /* what a gray exposes now, so that it still does afterwards */
+      double tc[2], gray[3], got[3];
+      tri2quad(tc, proj_xy);
+      const double scale = (double)(n - 1);
+      cubic_interp_2d(gray, s->tc_lut, n, tc[0] * scale, tc[1] * scale);
+      if(!camera_tc_lut(s, pack, table->spectra, reflectance ? illu_ref : NULL,
+                        (const double (*)[3])sens_w, proj_xy))
+      {
+        set_error(errmsg, "spektra_sim: out of memory for the camera color table");
+        sf_sim_free(s);
+        return NULL;
+      }
+      const double third[2] = { 1.0 / 3.0, 1.0 / 3.0 };
+      tri2quad(tc, third);
+      cubic_interp_2d(got, s->tc_lut, n, tc[0] * scale, tc[1] * scale);
+      for(int c = 0; c < 3; c++)
+      {
+        /* X+Y+Z of a white is 1 / y, the three camera values of one add to 3 */
+        const double k = got[c] > 0.0 ? gray[c] / (3.0 * proj_xy[1] * got[c]) : 0.0;
+        for(size_t i = 0; i < (size_t)n * n; i++) s->tc_lut[i * 3 + c] *= k;
+      }
+      /* green, red, blue, as the table is ordered; a white stays a white */
+      static const int order[3] = { 1, 0, 2 };
+      for(int r = 0; r < 3; r++)
+      {
+        const double *const row = p->input_rgb_to_camera + 3 * order[r];
+        const double white = row[0] + row[1] + row[2];
+        for(int c = 0; c < 3; c++) s->m_in[r * 3 + c] = row[c] / white;
+      }
+      s->camera_direct = true;
+      s->p.camera_response = NULL; /* the caller's memory, done with */
+    }
     /* [gc] remap_tc_lut_for_compression: new_lut[tc] = old_lut[compress(tc)] */
-    if(p->input_gamut_compress)
+    else if(p->input_gamut_compress)
     {
       double *old = malloc((size_t)n * n * 3 * sizeof(double));
       if(!old)
@@ -4500,6 +4812,9 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
     double cat[9];
     cat_matrix(cat, SF_M_CAT02, view_xy, p->output_white_xy);
     mat3_mul(s->m_out, p->output_xyz_to_rgb, cat);
+    if(p->scan_light != SF_SCAN_LIGHT_VIEWING && !s->has_print && !s->film_positive)
+      scan_with_light(s, p->scan_light, p->scan_response);
+    s->p.scan_response = NULL; /* the caller's memory, done with */
     cp9f(s->m_out_f, s->m_out);
   }
 

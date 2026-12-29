@@ -72,6 +72,7 @@
 #include "common/imagebuf.h"
 #include "common/math.h"
 #include "common/iop_profile.h"
+#include "common/spektra_cameras.h"
 #include "common/spektra_fetch.h"
 #include "common/opencl.h"
 #include "common/presets.h"
@@ -97,7 +98,13 @@
 #include "common/spektra_core.h"
 #include "common/spektra_sim.h"
 
-DT_MODULE_INTROSPECTION(14, dt_iop_spektrafilm_params_t)
+DT_MODULE_INTROSPECTION(16, dt_iop_spektrafilm_params_t)
+
+/* camera_colors and scan_camera: anything else is sf_camera_hash() of a camera
+   picked by hand */
+#define SF_CAMERA_PROFILE 0u
+#define SF_CAMERA_AUTO 1u
+#define SF_CAMERA_TYPICAL 1u /* scan_camera, the average of all */
 
 /* clump variation: the coarse copy's blur as a multiple of the clump sigma
    is the "clump range" slider (4 by default, the v12 fixed value, held in
@@ -219,6 +226,17 @@ typedef enum dt_iop_spektrafilm_diffusion_family_t
   DT_SPEKTRAFILM_DIFF_PRO_MIST = 2,       // $DESCRIPTION: "pro-mist"
   DT_SPEKTRAFILM_DIFF_CINEBLOOM = 3,      // $DESCRIPTION: "cinebloom"
 } dt_iop_spektrafilm_diffusion_family_t;
+
+/* in the order of sf_scan_light_t */
+typedef enum dt_iop_spektrafilm_scan_light_t
+{
+  DT_SPEKTRAFILM_SCAN_VIEWING = 0,      // $DESCRIPTION: "daylight, seen by eye"
+  DT_SPEKTRAFILM_SCAN_WHITE = 1,        // $DESCRIPTION: "camera, white LED"
+  DT_SPEKTRAFILM_SCAN_HALOGEN = 2,      // $DESCRIPTION: "camera, halogen"
+  DT_SPEKTRAFILM_SCAN_RGB = 3,          // $DESCRIPTION: "camera, RGB LED"
+  DT_SPEKTRAFILM_SCAN_LAB = 4,          // $DESCRIPTION: "lab scanner"
+  DT_SPEKTRAFILM_SCAN_CINEMA = 5,       // $DESCRIPTION: "cinema scanner"
+} dt_iop_spektrafilm_scan_light_t;
 
 typedef struct dt_iop_spektrafilm_params_t
 {
@@ -531,6 +549,14 @@ typedef struct dt_iop_spektrafilm_params_t
   float grain_clump_range;     // $MIN: 1.5 $MAX: 16.0 $DEFAULT: 4.0 $DESCRIPTION: "clump range"
   /* v14: uneven development (grain_mottle() in grain.h), 0 = off */
   float film_mottle;           // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "mottle"
+  /* v15: whose measured colors the film sees the photo through: the input
+     profile's (SF_CAMERA_PROFILE), the photo's own camera (SF_CAMERA_AUTO) or a
+     camera by hash */
+  uint32_t camera_colors;      // $DEFAULT: 0
+  /* v16: the light a negative is scanned with, and the camera that takes the
+     scan: a typical one (SF_CAMERA_TYPICAL) or a camera by hash */
+  dt_iop_spektrafilm_scan_light_t scan_light; // $DEFAULT: DT_SPEKTRAFILM_SCAN_VIEWING $DESCRIPTION: "scan with"
+  uint32_t scan_camera;        // $DEFAULT: 1
 } dt_iop_spektrafilm_params_t;
 
 /* one discovered profile: stock (= file base name), display name, stage */
@@ -560,6 +586,9 @@ typedef struct dt_iop_spektrafilm_gui_data_t
       *film_mottle;
   GtkWidget *adaptation_bandwidth, *adaptation_surface;
   GtkWidget *upsampling;
+  GtkWidget *camera_colors;
+  GtkWidget *scan_section, *scan_light, *scan_camera;
+  GtkWidget *camera_status;
   GList *tables; /* sf_table_entry_t*, owned; the loaded pack's tables */
   GtkWidget *gamut_compress;
   /* Last status the preview pipe reported, copied out of piece->data at the
@@ -737,6 +766,8 @@ typedef struct dt_iop_spektrafilm_data_t
      Letting every pipe write would have them racing over the same buffers for
      no gain -- they all reach the same verdict from the same params. */
   dt_iop_module_t *self;
+  /* the camera whose colors to use, NULL for the input profile's */
+  const sf_camera_t *camera;
   /* the constant tables of process_cl() on the device, indexed by
      dt_iop_spektrafilm_cl_table_t: built from d->gpu, whose tables only
      change when d->gpu itself is rebuilt (a new film/paper choice), never
@@ -1088,7 +1119,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version < 1 || old_version > 13) return 1;
+  if(old_version < 1 || old_version > 15) return 1;
 
   dt_iop_spektrafilm_params_t *n = calloc(1, sizeof(dt_iop_spektrafilm_params_t));
   if(!n) return 1;
@@ -1116,13 +1147,24 @@ int legacy_params(dt_iop_module_t *self,
   const size_t v12_size = offsetof(dt_iop_spektrafilm_params_t, grain_clump_range);
   /* v13 -> v14: mottle appended at 0 (off, as calloc left it) */
   const size_t v13_size = offsetof(dt_iop_spektrafilm_params_t, film_mottle);
-  if(old_version == 12 || old_version == 13)
+  /* v14 -> v15: camera colors appended at 0 (the input profile, as calloc left
+     it) */
+  const size_t v14_size = offsetof(dt_iop_spektrafilm_params_t, camera_colors);
+  /* v15 -> v16: the scan's light and camera appended, the light at 0 (as the
+     film was scanned before) */
+  const size_t v15_size = offsetof(dt_iop_spektrafilm_params_t, scan_light);
+  n->scan_camera = SF_CAMERA_TYPICAL;
+  if(old_version >= 12)
   {
-    memcpy(n, old_params, old_version == 12 ? v12_size : v13_size);
+    memcpy(n, old_params,
+           old_version == 12 ? v12_size
+           : old_version == 13 ? v13_size
+           : old_version == 14 ? v14_size
+                               : v15_size);
     if(old_version == 12) n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 14;
+    *new_version = 16;
     return 0;
   }
   if(old_version >= 3)
@@ -1151,7 +1193,7 @@ int legacy_params(dt_iop_module_t *self,
     n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 14;
+    *new_version = 16;
     return 0;
   }
   const size_t head = offsetof(dt_iop_spektrafilm_params_v2_t, quality);
@@ -1191,7 +1233,7 @@ int legacy_params(dt_iop_module_t *self,
 
   *new_params = n;
   *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-  *new_version = 14;
+  *new_version = 16;
   return 0;
 }
 
@@ -1781,6 +1823,57 @@ void cleanup_pipe(dt_iop_module_t *self,
   piece->data = NULL;
 }
 
+/* the camera whose colors an edit asks for, NULL for the input profile's. Only a
+   raw still has the colors its camera recorded */
+static const sf_camera_t *_wanted_camera(const dt_iop_spektrafilm_params_t *p,
+                                         const dt_image_t *img,
+                                         gboolean *stand_in)
+{
+  if(stand_in) *stand_in = FALSE;
+  if(p->camera_colors == SF_CAMERA_PROFILE || !dt_image_is_matrix_correction_supported(img))
+    return NULL;
+  return p->camera_colors == SF_CAMERA_AUTO
+             ? sf_camera_find(img->camera_maker, img->camera_model, stand_in)
+             : sf_camera_by_hash(p->camera_colors);
+}
+
+/* whether the scan is taken with a camera, not a scanner or the eye */
+static gboolean _scans_with_camera(const dt_iop_spektrafilm_params_t *p)
+{
+  return p->scan_light == DT_SPEKTRAFILM_SCAN_WHITE || p->scan_light == DT_SPEKTRAFILM_SCAN_HALOGEN
+         || p->scan_light == DT_SPEKTRAFILM_SCAN_RGB;
+}
+
+/* whether the input profile is one plain matrix, which can be undone. A DNG's
+   forward matrix can come with a table of hue shifts, which cannot */
+static gboolean _is_camera_matrix(const dt_colorspaces_color_profile_type_t type)
+{
+  return type >= DT_COLORSPACE_EMBEDDED_MATRIX && type <= DT_COLORSPACE_ALTERNATE_MATRIX;
+}
+
+/* the way back from the working profile to what the camera recorded: undo the
+   input profile's matrix. FALSE when it has none */
+static gboolean _work_to_camera(double out[9],
+                                const dt_iop_order_iccprofile_info_t *work_profile,
+                                const dt_iop_order_iccprofile_info_t *input_profile)
+{
+  if(!input_profile || !_is_camera_matrix(input_profile->type)) return FALSE;
+  for(int r = 0; r < 3; r++)
+  {
+    double white = 0.0;
+    for(int c = 0; c < 3; c++)
+    {
+      double v = 0.0;
+      for(int k = 0; k < 3; k++)
+        v += (double)input_profile->matrix_out[r][k] * work_profile->matrix_in[k][c];
+      out[r * 3 + c] = v;
+      white += v;
+    }
+    if(!isfinite(white) || white < 1e-3) return FALSE;
+  }
+  return TRUE;
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -1792,6 +1885,7 @@ void commit_params(dt_iop_module_t *self,
   /* Only the preview pipe reports status to the module banner; see the field's
      declaration. Re-set on every commit because a pipe can be rebuilt. */
   d->self = dt_pipe_is_preview(pipe) ? self : NULL;
+  d->camera = _wanted_camera(&d->p, &pipe->image, NULL);
   /* the sim itself is (re)built lazily in process(), where the pipe's work
      profile is reliably known; a stale sim is detected via sim_key there. */
 }
@@ -1870,9 +1964,14 @@ static void _apply_output_gain(dt_iop_spektrafilm_data_t *d)
 }
 
 static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
-                             const dt_iop_order_iccprofile_info_t *work_profile)
+                             const dt_iop_order_iccprofile_info_t *work_profile,
+                             const dt_iop_order_iccprofile_info_t *input_profile)
 {
   const dt_iop_spektrafilm_params_t *p = &d->p;
+
+  double to_camera[9] = { 0.0 };
+  const sf_camera_t *const camera
+      = d->camera && _work_to_camera(to_camera, work_profile, input_profile) ? d->camera : NULL;
 
   /* the work profile's RGB<->XYZ matrices feed the engine; include them in
      the cache key so a work-profile change rebuilds the sim */
@@ -1956,6 +2055,14 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &p->push_pull_stops, sizeof p->push_pull_stops);
   key = _mix64(key, m_in, sizeof m_in);
   key = _mix64(key, m_out, sizeof m_out);
+  if(camera)
+  {
+    const uint32_t camera_hash = sf_camera_hash(camera);
+    key = _mix64(key, &camera_hash, sizeof camera_hash);
+    key = _mix64(key, to_camera, sizeof to_camera);
+  }
+  key = _mix64(key, &p->scan_light, sizeof p->scan_light);
+  if(_scans_with_camera(p)) key = _mix64(key, &p->scan_camera, sizeof p->scan_camera);
   /* Installing a data pack changes no parameter, but it changes the data the sim
      was built from and any mismatch warning it recorded, so the generation has
      to be part of the key. It is bumped once per successful install, which
@@ -2286,6 +2393,17 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     }
     sp.input_white_xy[0] = sp.output_white_xy[0] = d50_xy[0];
     sp.input_white_xy[1] = sp.output_white_xy[1] = d50_xy[1];
+    if(camera)
+    {
+      sp.camera_response = camera->response;
+      memcpy(sp.input_rgb_to_camera, to_camera, sizeof to_camera);
+    }
+    sp.scan_light = (sf_scan_light_t)p->scan_light;
+    if(_scans_with_camera(p))
+    {
+      const sf_camera_t *scan_camera = sf_camera_by_hash(p->scan_camera);
+      sp.scan_response = (scan_camera ? scan_camera : sf_camera_typical())->response;
+    }
 
     /* Compare what this edit was developed against with what is installed. Only
        when the edit actually recorded one -- a 0 means the field predates the
@@ -2898,7 +3016,8 @@ void process(dt_iop_module_t *self,
 
   const dt_iop_order_iccprofile_info_t *const work_profile
       = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  sf_sim_t *sim = (d && work_profile) ? _ensure_sim(d, work_profile) : NULL;
+  sf_sim_t *sim = (d && work_profile)
+      ? _ensure_sim(d, work_profile, dt_ioppr_get_pipe_input_profile_info(piece->pipe)) : NULL;
   if(!sim)
   {
     _passthrough(in, out, w, oh, ow, ox, oy);
@@ -3945,7 +4064,8 @@ int process_cl(dt_iop_module_t *self,
 
   const dt_iop_order_iccprofile_info_t *const work_profile
       = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  sf_sim_t *sim = work_profile ? _ensure_sim(d, work_profile) : NULL;
+  sf_sim_t *sim = work_profile
+      ? _ensure_sim(d, work_profile, dt_ioppr_get_pipe_input_profile_info(piece->pipe)) : NULL;
   const sf_sim_gpu_t *g = d->gpu;
 
   if(!sim) /* no data pack / profiles: crop passthrough */
@@ -4867,6 +4987,125 @@ static void _update_adaptation_sensitivity(const dt_iop_spektrafilm_gui_data_t *
   gtk_widget_set_sensitive(g->adaptation_surface, !reflectance);
 }
 
+/* what keeps the camera's colors from reaching this module untouched, or NULL */
+static const char *_camera_colors_blocked(const dt_iop_module_t *self)
+{
+  for(const GList *l = self->dev->iop; l; l = g_list_next(l))
+  {
+    const dt_iop_module_t *m = l->data;
+    if(!m->enabled || m->iop_order >= self->iop_order) continue;
+    if(dt_iop_module_is(m, "channelmixerrgb"))
+      return _("turn color calibration off: it changes colors the film should\n"
+               "see as they are. then set \"white balance\" and untick\n"
+               "\"prepare data for color calibration\" there");
+    if(dt_iop_module_is(m, "colorin"))
+    {
+      const int *clipping = m->so->get_p(m->params, "normalize");
+      if(clipping && *clipping)
+        return _("turn gamut clipping off in \"input color profile\":\n"
+                 "it cuts off colors the film should see");
+    }
+  }
+  dt_dev_wb_t wb;
+  dt_dev_get_gui_wb(self->dev, &wb);
+  if(wb.late_correction)
+    return _("untick \"prepare data for color calibration\" in \"white balance\":\n"
+             "without color calibration the white balance is off");
+  return NULL;
+}
+
+/* say below the menu whose colors are used */
+static void _update_camera_row(dt_iop_module_t *self)
+{
+  dt_iop_spektrafilm_gui_data_t *g = self->gui_data;
+  const dt_iop_spektrafilm_params_t *p = self->params;
+  if(!g || !g->camera_status) return;
+  const dt_image_t *img = &self->dev->image_storage;
+  gboolean stand_in = FALSE;
+  const sf_camera_t *camera = _wanted_camera(p, img, &stand_in);
+  char text[256] = { 0 };
+  if(p->camera_colors != SF_CAMERA_PROFILE)
+  {
+    const dt_iop_module_t *colorin = dt_iop_get_module_from_list(self->dev->iop, "colorin");
+    const int *type = colorin ? colorin->so->get_p(colorin->params, "type") : NULL;
+    if(!dt_image_is_matrix_correction_supported(img))
+      g_strlcpy(text, _("not a raw photo, using the input profile"), sizeof text);
+    else if(!camera && p->camera_colors == SF_CAMERA_AUTO)
+      snprintf(text, sizeof text, _("no data for %s, using the input profile"),
+               img->camera_model);
+    else if(!camera)
+      g_strlcpy(text, _("unknown camera, using the input profile"), sizeof text);
+    else if(type && !_is_camera_matrix(*type))
+      g_strlcpy(text, _("the input profile is not a camera matrix, using it as it is"),
+                sizeof text);
+    else if(stand_in)
+      snprintf(text, sizeof text, _("no data for %s, using the similar %s"),
+               img->camera_model, camera->model);
+    else if(p->camera_colors == SF_CAMERA_AUTO)
+      snprintf(text, sizeof text, _("measured data of the %s %s"), camera->maker, camera->model);
+  }
+  gtk_label_set_text(GTK_LABEL(g->camera_status), text);
+  gtk_widget_set_visible(g->camera_status, text[0] != 0);
+}
+
+/* the menu entries for the cameras with data, behind the first ones of its own */
+static void _add_cameras(GtkWidget *combo)
+{
+  for(int i = 0; i < sf_camera_count(); i++)
+  {
+    const sf_camera_t *camera = sf_camera_get(i);
+    if(i == 0 || strcmp(camera->maker, sf_camera_get(i - 1)->maker))
+      dt_bauhaus_combobox_add_section(combo, camera->maker);
+    gchar *name = g_strdup_printf("%s %s", camera->maker, camera->model);
+    dt_bauhaus_combobox_add_full(combo, name, DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
+                                 GINT_TO_POINTER(i + 2), NULL, TRUE);
+    g_free(name);
+  }
+}
+
+/* what such a menu stands for in an edit, and back */
+static uint32_t _camera_from_menu(GtkWidget *combo)
+{
+  const int pos = GPOINTER_TO_INT(dt_bauhaus_combobox_get_data(combo));
+  return pos < 2 ? (uint32_t)pos : sf_camera_hash(sf_camera_get(pos - 2));
+}
+
+static void _camera_to_menu(GtkWidget *combo,
+                            const uint32_t value)
+{
+  int pos = value == SF_CAMERA_AUTO ? 1 : 0;
+  for(int i = 0; i < sf_camera_count() && value > SF_CAMERA_AUTO; i++)
+    if(sf_camera_hash(sf_camera_get(i)) == value) pos = i + 2;
+  dt_bauhaus_combobox_set_from_value(combo, pos);
+}
+
+static void _camera_colors_changed(GtkWidget *w,
+                                   dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  dt_iop_spektrafilm_params_t *p = self->params;
+  p->camera_colors = _camera_from_menu(w);
+  _update_trouble_message(self);
+  dt_dev_add_history_item(darktable.develop, self, TRUE);
+}
+
+static void _scan_camera_changed(GtkWidget *w,
+                                 dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  dt_iop_spektrafilm_params_t *p = self->params;
+  p->scan_camera = _camera_from_menu(w);
+  dt_dev_add_history_item(darktable.develop, self, TRUE);
+}
+
+/* the modules before this one can start or stop getting in the way */
+static void _preview_finished(gpointer instance,
+                              dt_iop_module_t *self)
+{
+  const dt_iop_spektrafilm_params_t *p = self->params;
+  if(self->gui_data && p->camera_colors != SF_CAMERA_PROFILE) _update_trouble_message(self);
+}
+
 static void _upsampling_changed(GtkWidget *w,
                                 dt_iop_module_t *self)
 {
@@ -5491,6 +5730,12 @@ static void _update_print_sensitivity(dt_iop_module_t *self)
   /* a level does nothing while its correction is off */
   gtk_widget_set_sensitive(g->scan_black_level, bw_point && p->scan_black_correction);
   gtk_widget_set_sensitive(g->scan_white_level, bw_point && p->scan_white_correction);
+  /* only a negative is scanned to be printed later, slides and prints are for
+     the eye */
+  const gboolean negative = !printing && !(film_now && film_now->positive);
+  gtk_widget_set_visible(g->scan_section, negative);
+  gtk_widget_set_visible(g->scan_light, negative);
+  gtk_widget_set_visible(g->scan_camera, negative && _scans_with_camera(p));
   gtk_widget_set_sensitive(g->filter_m, printing);
   gtk_widget_set_sensitive(g->filter_y, printing);
   gtk_widget_set_sensitive(g->print_diffusion_on, printing);
@@ -5631,7 +5876,7 @@ void gui_changed(dt_iop_module_t *self,
 
      boost_ev is in this list for the same reason the master toggles are: it
      gates the two sliders under it. */
-  if(w == g->scan_black_correction || w == g->scan_white_correction)
+  if(w == g->scan_black_correction || w == g->scan_white_correction || w == g->scan_light)
     _update_print_sensitivity(self);
   /* clump range only acts while clump variation is on */
   if(w == g->grain_clump_spread)
@@ -6037,6 +6282,11 @@ static void _update_trouble_message(dt_iop_module_t *self)
       (const dt_iop_spektrafilm_gui_data_t *)self->gui_data;
   _update_data_row(self);
   if(!g) return;
+  _update_camera_row(self);
+  const dt_iop_spektrafilm_params_t *p = self->params;
+  const char *blocked
+      = self->enabled && _wanted_camera(p, &self->dev->image_storage, NULL)
+            ? _camera_colors_blocked(self) : NULL;
   /* Snapshot under the same section _publish_status() writes in: the writer is
      a pixelpipe thread and this runs on GTK, so reading the arrays directly
      races the copy. */
@@ -6049,6 +6299,9 @@ static void _update_trouble_message(dt_iop_module_t *self)
     dt_iop_set_module_trouble_message(self, _("cannot render"), err, NULL);
   else if(warn[0])
     dt_iop_set_module_trouble_message(self, _("data mismatch"), warn, NULL);
+  else if(blocked)
+    dt_iop_set_module_trouble_message(self, _("camera colors are changed before the film"),
+                                      blocked, NULL);
   else
     dt_iop_set_module_trouble_message(self, NULL, NULL, NULL);
 }
@@ -6775,6 +7028,9 @@ void gui_update(dt_iop_module_t *self)
     _update_adaptation_sensitivity(g, sel);
   }
 
+  _camera_to_menu(g->camera_colors, p->camera_colors);
+  _camera_to_menu(g->scan_camera, p->scan_camera);
+
   /* Select the saved film. On no hash match -- a fresh param with film_hash 0,
      or a stock that vanished from the pack -- mirror _resolve_stock's fallback
      so the combobox agrees with what the pipeline actually renders, instead of
@@ -6939,7 +7195,8 @@ void color_picker_apply(dt_iop_module_t *self,
   memset(&d_tmp, 0, sizeof(d_tmp));
   d_tmp.p = *(dt_iop_spektrafilm_params_t *)self->params;
   dt_pthread_mutex_init(&d_tmp.lock);
-  sf_sim_t *sim = _ensure_sim(&d_tmp, work_profile);
+  d_tmp.camera = _wanted_camera(&d_tmp.p, &pipe->image, NULL);
+  sf_sim_t *sim = _ensure_sim(&d_tmp, work_profile, dt_ioppr_get_pipe_input_profile_info(pipe));
   if(!sim)
   {
     dt_pthread_mutex_destroy(&d_tmp.lock);
@@ -7499,6 +7756,28 @@ void gui_init(dt_iop_module_t *self)
      the model is, not what the look is. */
   _section_add(self, C_("section", "advanced"), "plugins/darkroom/spektrafilm/expand_film_advanced");
 
+  g->camera_colors = dt_bauhaus_combobox_new(self);
+  dt_bauhaus_widget_set_label(g->camera_colors, NULL, N_("camera colors"));
+  gtk_widget_set_tooltip_text(
+      g->camera_colors,
+      _("show the film the colors the camera recorded, using its measured\n"
+        "sensitivity instead of the input profile. best for colored LED light.\n"
+        "needs color calibration to be off."));
+  dt_bauhaus_combobox_add_full(g->camera_colors, _("input profile"),
+                               DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(0), NULL, TRUE);
+  dt_bauhaus_combobox_add_full(g->camera_colors, _("automatic"),
+                               DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(1), NULL, TRUE);
+  _add_cameras(g->camera_colors);
+  g_signal_connect(G_OBJECT(g->camera_colors), "value-changed",
+                   G_CALLBACK(_camera_colors_changed), self);
+  dt_gui_box_add(self->widget, g->camera_colors);
+  g->camera_status = gtk_label_new("");
+  gtk_label_set_line_wrap(GTK_LABEL(g->camera_status), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(g->camera_status), 0.0);
+  gtk_widget_set_no_show_all(g->camera_status, TRUE);
+  dt_gui_box_add(self->widget, g->camera_status);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _preview_finished);
+
   /* not dt_bauhaus_combobox_from_params: the entries are whatever the installed
      packs carry, which is not knowable at build time. Populated in
      gui_update(), and insensitive while there is nothing to choose */
@@ -7948,6 +8227,33 @@ void gui_init(dt_iop_module_t *self)
 
   /* ---- tab 5: scanner ---- */
   self->widget = dt_ui_notebook_page(g->notebook, N_("scanner"), NULL);
+
+  g->scan_section = _section_add(self, C_("section", "light and camera"), NULL);
+
+  g->scan_light = dt_bauhaus_combobox_from_params(self, "scan_light");
+  gtk_widget_set_tooltip_text(
+      g->scan_light,
+      _("what the negative is scanned with:\n"
+        "- daylight, seen by eye: the original look, not a real device\n"
+        "- camera, white LED: calm colors, golden greens, warm yellows\n"
+        "- camera, halogen: nearly the same, a bit more muted\n"
+        "- camera, RGB LED: calm too, but greener and with darker reds\n"
+        "- lab scanner: one color at a time, strong and clean colors\n"
+        "  (LEDs as in a Frontier or Coolscan)\n"
+        "- cinema scanner: the same with slightly different LEDs (Scanity)\n"
+        "film lab has to measure the film again after a change."));
+
+  g->scan_camera = dt_bauhaus_combobox_new(self);
+  dt_bauhaus_widget_set_label(g->scan_camera, NULL, N_("scan camera"));
+  gtk_widget_set_tooltip_text(
+      g->scan_camera,
+      _("the camera that takes the scan. typical is the average of all of them."));
+  dt_bauhaus_combobox_add_full(g->scan_camera, _("typical"),
+                               DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(1), NULL, TRUE);
+  _add_cameras(g->scan_camera);
+  g_signal_connect(G_OBJECT(g->scan_camera), "value-changed",
+                   G_CALLBACK(_scan_camera_changed), self);
+  dt_gui_box_add(self->widget, g->scan_camera);
 
   /* Pre-compression boost lives here, not in the header. It acts in the scan
      stage, immediately before the OkLCh gamut compressor -- the last thing the

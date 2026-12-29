@@ -3,6 +3,7 @@
 - default "darktable" style folder is no longer imported at every startup (export all your styles to a folder, reset the style module, import the exported styles, the darktable folder never comes back)
 - style list: interactive search off (upstream PR #23160)
 - **depth masks** in the masks panel - an ai model works out whats near and whats far, you pick the range with a slider. needs the model from [dt-depth-models](https://github.com/bazdesh/dt-depth-models)
+- the "none" workflow now uses scene-ref masks
 - **spektrafilm**: major additions, see below
  
 #### new modules
@@ -20,6 +21,8 @@
 
 the module now has all the features that sit in pack.json adjustable in the gui ( = most of the sliders that are in the 0.3.3 version of spektrafilm reference: *lens blur, donor couplers, the full coupler matrix* - grain is measured in rms as in the 0.3.4 experimental version and has the *density/uniformity adjustable per rgb channel*)
 now it also comes with new features/sliders - *luma grain and sparkle* (allows you to add some luminance variation to the grain), *clump variation and range* (instantly transforms the grain into something much more film looking), *scanner grain* (one simple slider to add some extra pixel variance, placed after scan blur but before scan sharpening), a *grain per EV* slider group (grouped by 2EV) that allows you to add/reduce the grain amount based on the tone of the image, finally a *mottle* slider that adds slight unevenness to the denser areas.
++ *camera colors* - the film sees the raw sensor colors instead of the input profile, great for led stage lights. uses measured data of 52 cameras ([rawtoaces-data](https://github.com/AcademySoftwareFoundation/rawtoaces-data)), needs color calibration off
++ *scan with* - scan the negative with a camera (white led, halogen, rgb led) or a lab/cinema scanner instead of the default daylight. only without print paper, measure again in film lab after changing it
 
 <img width="346" height="470" alt="image" src="https://github.com/user-attachments/assets/291db4bc-95ff-4f6e-8438-d5de89a08951" /><img width="346" height="652" alt="image" src="https://github.com/user-attachments/assets/b622ba13-d081-46f4-a776-8921d820ab99" />
 
@@ -72,7 +75,7 @@ goes before spektrafilm, so the frame is just film that got no light and the sim
 four types to pick from: a *machined* one and three *filed out* ones (*crisp, rough, soft*), all made to look like real scans. picking a type also sets the sizes and light to start from. with film gate on, nothing in this module touches the picture itself, only whats around it.
 + *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
 + *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
-+ *film tint* - if the holder prints yellow (high subtractive saturation in film lab does that), this brings it back towards gray
++ *film tint* - gives the holder the color of the film, so it doesnt print yellow
 + *imperfections* - uneven light and a fine texture on the holder, so it doesnt look like an overlay
 + *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
 
