@@ -283,6 +283,12 @@ static float _plate_height(const dt_iop_filmholder_data_t *const d)
   return 0.015f + 0.06f * d->depth / 100.0f;
 }
 
+// the light on the holder needs the picture next to it, and its tint the frame
+static gboolean _needs_view(const dt_iop_filmholder_data_t *const d)
+{
+  return d->holder && (d->picture_light > 0.0f || d->light_tint > 0.0f);
+}
+
 void modify_roi_in(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out,
@@ -292,9 +298,8 @@ void modify_roi_in(dt_iop_module_t *self,
   _setup(piece, piece->buf_in.width, piece->buf_in.height, 1.0f, &g);
   _film_edge_roi_in(&g, piece, roi_out, roi_in);
 
-  // the light on the holder needs the picture next to it
   const dt_iop_filmholder_data_t *const d = piece->data;
-  if(!d->holder || d->picture_light <= 0.0f) return;
+  if(!_needs_view(d)) return;
   dt_film_edge_grid_t m;
   _film_edge_grid(&g, piece, roi_out->scale, &m);
   const float x0 = (roi_out->x - m.ox - m.cx) * m.to_l;
@@ -404,11 +409,9 @@ typedef struct dt_film_shine_t
   float own;               // the setting of this type, 1 is like on scans
   float ax, ay;            // half the size of the opening
   float gain[3], bend[3];  // tint of the light, and how it changes with it
+  float base;              // green light through the clear film
   uint32_t seed;
 } dt_film_shine_t;
-
-// green light through unexposed color negative film
-#define FILM_BASE_GREEN 0.28f
 
 // never quite no light: that would be an endless density after the inversion,
 // and sharpening there turns the end of the soft edge into jagged pixels
@@ -433,15 +436,6 @@ static void _shine_setup(const dt_iop_filmholder_data_t *const d,
   s->depth = d->depth / 100.0f;
   s->ax = g->ax;
   s->ay = g->ay;
-  // fitted to Kodak's color negative films, which are all much alike: their
-  // orange base, and that they get denser in blue than in red
-  static const float base[] = { 0.26f, 0.0f, -0.29f };
-  static const float bend[] = { -0.17f, 0.0f, 0.20f };
-  for(int c = 0; c < 3; c++)
-  {
-    s->gain[c] = powf(10.0f, base[c] * d->light_tint / 100.0f);
-    s->bend[c] = bend[c] * d->light_tint / 100.0f;
-  }
   s->seed = g->seed ^ 0x3c6ef372U;
 }
 
@@ -922,7 +916,7 @@ static inline void _tint(const dt_film_shine_t *const s, const float shine, cons
     rgb[0] = rgb[1] = rgb[2] = shine;
     return;
   }
-  const float level = shine / (fmaxf(share, 1e-3f) * FILM_BASE_GREEN);
+  const float level = shine / (fmaxf(share, 1e-3f) * s->base);
   const float much = 1.0f - 0.5f * hole;
   for(int c = 0; c < 3; c++)
     rgb[c] = shine * powf(s->gain[c] * powf(level, s->bend[c]), much);
@@ -1004,13 +998,67 @@ static const float _view_point[VIEW_POINTS][3] =
     { 2.289f, -1.838f, 1.401f }, { 2.479f, 1.908f, 1.487f }, { 3.302f, -0.515f, 1.584f },
     { 1.420f, -3.287f, 1.691f }, { 3.651f, 1.225f, 1.813f } };
 
+// Kodak's color negative films, which are all much alike, for every way
+// spektrafilm can scan them: light through the clear film, and how the other
+// colors change against green where the film gets denser
+typedef struct dt_film_base_t
+{
+  float clear[3], bend[3];
+} dt_film_base_t;
+
+static const dt_film_base_t _film_base[] = {
+  { { 0.51f, 0.28f, 0.144f }, { -0.17f, 0.0f, 0.20f } },  // daylight, seen by eye
+  { { 0.48f, 0.26f, 0.169f }, { -0.17f, 0.0f, 0.14f } },  // camera, white LED
+  { { 0.51f, 0.28f, 0.189f }, { -0.13f, 0.0f, 0.13f } },  // camera, halogen
+  { { 0.40f, 0.22f, 0.161f }, { -0.04f, 0.0f, 0.01f } },  // camera, RGB LED
+  { { 0.63f, 0.25f, 0.132f }, { -0.14f, 0.0f, 0.05f } },  // lab scanner
+  { { 0.62f, 0.23f, 0.131f }, { -0.08f, 0.0f, 0.04f } },  // cinema scanner
+};
+
+static const dt_film_base_t *_usual_base(const dt_dev_pixelpipe_iop_t *const piece)
+{
+  int scan = 0;
+  for(const GList *l = piece->pipe->nodes; l; l = g_list_next(l))
+  {
+    const dt_dev_pixelpipe_iop_t *const p = l->data;
+    if(p == piece) break;
+    if(!p->enabled || !dt_iop_module_is(p->module, "spektrafilm")) continue;
+    // its data starts with its settings
+    const int *const with = p->module->so->get_p(p->data, "scan_light");
+    if(with) scan = *with;
+  }
+  return &_film_base[scan >= 0 && scan < (int)G_N_ELEMENTS(_film_base) ? scan : 0];
+}
+
+// the tint gives the light the color of the film next to it
+static void _tint_setup(const dt_iop_filmholder_data_t *const d,
+                        const dt_dev_pixelpipe_iop_t *const piece,
+                        const dt_film_view_t *const w,
+                        dt_film_shine_t *const s)
+{
+  const dt_film_base_t *const usual = _usual_base(piece);
+  const float tint = d->light_tint / 100.0f;
+  // black & white film has no color to change
+  const float color = CLAMP(5.0f * log10f(w->clear[0] / w->clear[2]), 0.0f, 1.0f);
+  for(int c = 0; c < 3; c++)
+  {
+    s->gain[c] = powf(w->clear[c] / w->clear[1], tint);
+    s->bend[c] = usual->bend[c] * tint * color;
+  }
+  s->base = w->clear[1];
+}
+
 static size_t _view_setup(const dt_iop_filmholder_data_t *const d,
+                          const dt_dev_pixelpipe_iop_t *const piece,
                           const dt_film_edge_grid_t *const m,
                           const dt_iop_roi_t *const roi_in,
                           dt_film_view_t *const w)
 {
   w->amount = d->holder ? d->picture_light / 100.0f : 0.0f;
   w->plate = _plate_height(d);
+  // for when there is no frame to measure
+  const dt_film_base_t *const usual = _usual_base(piece);
+  for(int c = 0; c < 4; c++) w->clear[c] = c < 3 ? usual->clear[c] : 1.0f;
   const int cell = MAX(1, (int)roundf(0.003f / m->to_l));
   const int x0 = roi_in->x / cell, y0 = roi_in->y / cell;
   w->cell = cell;
@@ -1062,9 +1110,6 @@ static void _view_finish(const dt_dev_pixelpipe_iop_t *const piece,
     ih = nh;
   }
 
-  // unexposed Kodak color negative film, when there is no frame to measure
-  static const float base[] = { 0.51f, FILM_BASE_GREEN, 0.144f, 1.0f };
-  for(int c = 0; c < 4; c++) w->clear[c] = base[c];
   if(_picture_share(piece) > 0.999f) return;
 
   // film gate's frame: the outermost cells of the film
@@ -1073,6 +1118,7 @@ static void _view_finish(const dt_dev_pixelpipe_iop_t *const piece,
   const int x0 = (int)w->x0 / (int)w->cell, y0 = (int)w->y0 / (int)w->cell;
   float *const cells = malloc(sizeof(float) * w->width * w->height);
   if(!cells) return;
+  float clear[3] = { 0.0f };
   for(int c = 0; c < 3; c++)
   {
     size_t n = 0;
@@ -1081,11 +1127,17 @@ static void _view_finish(const dt_dev_pixelpipe_iop_t *const piece,
         if(i + x0 < ring || j + y0 < ring || i + x0 > right - ring || j + y0 > bottom - ring)
           cells[n++] = view[((size_t)j * w->width + i) * 4 + c];
     if(n < 8) break;
-    // flares and notches only make the film denser. without a film simulation
-    // the frame is black, and nothing to go by
+    // flares and notches only make the film denser
     qsort(cells, n, sizeof(float), _compare);
-    if(cells[n * 3 / 4] < 0.01f) break;
-    w->clear[c] = cells[n * 3 / 4];
+    clear[c] = cells[n * 3 / 4];
+    if(c == 2)
+    {
+      // slides, or no film simulation: the frame is black, and there is no
+      // orange film either
+      const gboolean black = clear[0] < 0.01f || clear[1] < 0.01f || clear[2] < 0.01f;
+      const float gray = w->clear[1];
+      for(int k = 0; k < 3; k++) w->clear[k] = black ? gray : clear[k];
+    }
   }
   free(cells);
 }
@@ -1194,8 +1246,9 @@ void process(dt_iop_module_t *self,
   const float fan = _fan_share(&l);
 
   dt_film_view_t w;
-  const size_t cells = _view_setup(d, &m, roi_in, &w);
-  float *const view = w.amount > 0.0f ? dt_alloc_align_float(cells * 4) : NULL;
+  const size_t cells = _view_setup(d, piece, &m, roi_in, &w);
+  const gboolean looks = _needs_view(d);
+  float *const view = looks ? dt_alloc_align_float(cells * 4) : NULL;
   if(view)
   {
     const int cell = w.cell;
@@ -1215,6 +1268,7 @@ void process(dt_iop_module_t *self,
       }
     _view_finish(piece, &m, &w, view);
   }
+  _tint_setup(d, piece, &w, &l);
 
   DT_OMP_FOR()
   for(int j = 0; j < oh; j++)
@@ -1244,7 +1298,8 @@ void process(dt_iop_module_t *self,
         const float some = f.amount > 0.0f
           ? CLAMP(1.0f + f.amount * (2.2f * _patches(x / 0.012f, y / 0.012f, 0.0f, f.seed + 23U) - 1.3f), 0.1f, 1.4f)
           : 1.0f;
-        dim = fmaxf(1.0f - h.rim * some * expf(-r * r), 0.0f);
+        // never all of it: no light at all turns into jagged white after the inversion
+        dim = powf(1.0f - 0.97f * h.rim * expf(-r * r), some);
       }
 
       const float dist = _edge_distance(&g, x, y);
@@ -1280,7 +1335,7 @@ void process(dt_iop_module_t *self,
       _tint(&l, all, 1.0f - a, bare, shine);
       // the least light stays, or this could get below it
       const float least = LEAST_LIGHT * (1.0f - a);
-      if(view && all > 1.001f * least && a < 1.0f)
+      if(view && w.amount > 0.0f && all > 1.001f * least && a < 1.0f)
       {
         float change[3];
         _from_picture(&here, &g, &m, &w, view, x, y, dist, through, h.on ? spill : 0.0f, change);
@@ -1304,7 +1359,7 @@ void process(dt_iop_module_t *self,
          && (off > 0.0f || !frame.drawn))
       {
         float back[3] = { 1.0f, 1.0f, 1.0f };
-        if(view)
+        if(view && w.amount > 0.0f)
         {
           float u, v, fx, fy;
           _facing(&g, x, y, &u, &v, &fx, &fy);
@@ -1363,14 +1418,15 @@ int process_cl(dt_iop_module_t *self,
 
   const int devid = piece->pipe->devid;
   dt_film_view_t w;
-  const size_t cells = _view_setup(d, &m, roi_in, &w);
+  const size_t cells = _view_setup(d, piece, &m, roi_in, &w);
   const size_t first = (size_t)w.width * w.height * 4 * sizeof(float);
-  const size_t all = w.amount > 0.0f ? cells * 4 * sizeof(float) : 4 * sizeof(float);
+  const gboolean looks = _needs_view(d);
+  const size_t all = looks ? cells * 4 * sizeof(float) : 4 * sizeof(float);
   cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
   cl_mem dev_view = NULL;
   float *const view = dt_calloc_align_float(all / sizeof(float));
   if(!view) goto error;
-  if(w.amount > 0.0f)
+  if(looks)
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     cl_mem dev_first = dt_opencl_alloc_device_buffer(devid, first);
@@ -1385,6 +1441,7 @@ int process_cl(dt_iop_module_t *self,
     if(err != CL_SUCCESS) goto error;
     _view_finish(piece, &m, &w, view);
   }
+  _tint_setup(d, piece, &w, &l);
   dev_view = dt_opencl_copy_host_to_device_constant(devid, all, view);
   err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   if(!dev_view) goto error;

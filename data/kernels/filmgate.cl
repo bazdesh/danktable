@@ -302,9 +302,6 @@ static inline void _holder_look_at(const float depth, const uint light_seed,
   *light *= exp2(depth * 1.2f * (lean[4] * fx + lean[5] * fy));
 }
 
-// green light through unexposed color negative film
-#define FILM_BASE_GREEN 0.28f
-
 #define BLUR_POINTS 12
 __constant float _blur_point[BLUR_POINTS] =
   { -0.7540f, -0.5579f, -0.4122f, -0.2855f, -0.1683f, -0.0556f,
@@ -589,10 +586,10 @@ static inline float _holder_shadow(const float own, const float wear, const floa
 }
 
 static inline float4 _holder_tint(const float shine, const float share, const float hole,
-                                  const float4 gain, const float4 bend)
+                                  const float4 gain, const float4 bend, const float base)
 {
   if(gain.x == 1.0f || shine <= 0.0f) return (float4)(shine, shine, shine, 0.0f);
-  const float level = shine / (fmax(share, 1e-3f) * FILM_BASE_GREEN);
+  const float level = shine / (fmax(share, 1e-3f) * base);
   return shine * (float4)(pow(gain.xyz * pow((float3)(level), bend.xyz), (float3)(1.0f - 0.5f * hole)), 0.0f);
 }
 
@@ -887,7 +884,7 @@ filmholder(read_only image2d_t in,
     const float some = flaws > 0.0f
       ? clamp(1.0f + flaws * (2.2f * _holder_patches(x / 0.012f, y / 0.012f, 0.0f, flaws_seed + 23U) - 1.3f), 0.1f, 1.4f)
       : 1.0f;
-    dim = fmax(1.0f - rim * some * exp(-r * r), 0.0f);
+    dim = pow(1.0f - 0.97f * rim * exp(-r * r), some);
   }
 
   const float through = hole_light * glow;
@@ -918,7 +915,7 @@ filmholder(read_only image2d_t in,
   const float all = type
     ? _holder_shine_filed(type, own, light_here, width_here, gap_here, depth, wear, to_l, soft, light_seed, ax, ay, x, y, dist, through, spill)
     : _holder_shine(own, light_here, width_here, depth, wear, to_l, soft, light_seed, x, y, dist, spill);
-  float4 shine = _holder_tint(all, 1.0f - a, bare, gain, bend);
+  float4 shine = _holder_tint(all, 1.0f - a, bare, gain, bend, view_clear.y);
   const float least = LEAST_LIGHT * (1.0f - a);
   if(amount > 0.0f && all > 1.001f * least && a < 1.0f)
   {
