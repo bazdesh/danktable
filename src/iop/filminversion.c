@@ -596,6 +596,8 @@ typedef struct dt_iop_filminversion_gui_data_t
   dt_imgid_t auto_imgid;
   dt_iop_filminversion_measurement_t auto_m;
   gboolean picked_valid;
+  dt_pickerbox_t picked_box; // where picked_m was measured
+  dt_pickerbox_t stored_box; // the same for the measurement in use, GUI thread only
   // the strongest colors, handed over in the same way as auto_m
   gboolean hold_valid;
   dt_imgid_t hold_imgid;
@@ -2910,8 +2912,9 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
   if(in && _picker_active(self, piece))
   {
     int box[4];
-    if(!dt_color_picker_box(self, roi_in, darktable.lib->proxy.colorpicker.primary_sample,
-                            PIXELPIPE_PICKER_INPUT, box))
+    // the user may still be drawing: work on the box as it is now
+    const dt_colorpicker_sample_t sample = *darktable.lib->proxy.colorpicker.primary_sample;
+    if(!dt_color_picker_box(self, roi_in, &sample, PIXELPIPE_PICKER_INPUT, box))
     {
       dt_iop_filminversion_measurement_t pm;
       if(_is_positive(d->mode) && d->measured)
@@ -2923,6 +2926,7 @@ static gboolean _resolve_measurement(dt_iop_module_t *const self,
         _measure(in, width, whole, box, _is_positive(d->mode), &pm);
       dt_iop_gui_enter_critical_section(self);
       g->picked_m = pm;
+      memcpy(g->picked_box, sample.box, sizeof(g->picked_box));
       g->picked_imgid = imgid;
       g->picked_valid = TRUE;
       dt_iop_gui_leave_critical_section(self);
@@ -3908,7 +3912,11 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   dt_iop_filminversion_measurement_t m;
   dt_iop_gui_enter_critical_section(self);
   const gboolean have = g->picked_valid && g->picked_imgid == self->dev->image_storage.id;
-  if(have) m = g->picked_m;
+  if(have)
+  {
+    m = g->picked_m;
+    memcpy(g->stored_box, g->picked_box, sizeof(g->stored_box));
+  }
   g->picked_valid = FALSE;
   dt_iop_gui_leave_critical_section(self);
   if(!have) return;
@@ -3921,6 +3929,10 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     _store_measurement(p, &m);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
   _sync_sliders(self);
+
+  // the box stays for the next time: the picker shows it again then, so it
+  // should also measure it right away
+  dt_iop_color_picker_reuse_area(g->picker, darktable.lib->proxy.colorpicker.primary_sample->box);
 }
 
 // Stores the whole-frame measurement of an unmeasured instance, once, and
@@ -3930,8 +3942,27 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
   dt_iop_filminversion_params_t *p = self->params;
   dt_develop_t *dev = self->dev;
+  if(!g || !self->enabled) return;
+
+  // darktable takes the box for measured when the mouse moved on during a
+  // measurement: use the last one of the drawn box then
+  if(self->request_color_pick != DT_REQUEST_COLORPICK_OFF
+     && darktable.lib->proxy.colorpicker.picker_proxy
+     && darktable.lib->proxy.colorpicker.picker_proxy->colorpick == g->picker)
+  {
+    dt_iop_gui_enter_critical_section(self);
+    const gboolean newer = g->picked_valid
+                           && memcmp(g->picked_box, g->stored_box, sizeof(g->stored_box));
+    dt_iop_gui_leave_critical_section(self);
+    if(newer)
+    {
+      color_picker_apply(self, g->picker, dev->preview_pipe);
+      return;
+    }
+  }
+
   const gboolean hold = _holds_color(p) && !_hold_is_stored(p, &dev->image_storage);
-  if(!g || (p->measured && !hold) || !self->enabled) return;
+  if(p->measured && !hold) return;
 
   // storing adds a history item, which would discard everything above an
   // earlier history step the user is looking at
