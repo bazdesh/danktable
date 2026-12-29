@@ -137,5 +137,15 @@ spektrafilm with portra 800 and no paper -> film lab
 bokeh with a depth map mask (crazy anamorphic settings) -> spektrafilm with portra 800 and no paper -> film lab (the foreground looking bad here is fixed now)
 <img width="2048" height="1353" alt="DSC_7715b" src="https://github.com/user-attachments/assets/bee80f60-0767-4820-bf3b-1c5e843acd9a" />
 
+### example 4 (over the top)
+
+clean image
+<img width="1280" height="853" alt="DSC_25862" src="https://github.com/user-attachments/assets/e786e71f-f85f-40c3-a8e2-c19713bc4f3e" />
+
+film highlights -> film gate -> spektrafilm with measured Zf data input, portra 400, no paper, RGB scan (one layer at a time) -> film damage -> film holder -> film lab 
+<img width="1280" height="886" alt="DSC_2586" src="https://github.com/user-attachments/assets/317b4ef5-bbcf-4608-95be-a0550b1c6ecc" />
+
+(some of the screenshots of the interface here are old versions, some of the text here is also claude speak)
+
 
 
