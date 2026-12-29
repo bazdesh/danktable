@@ -2800,6 +2800,18 @@
     <shortdescription>default algorithm for the retouch module</shortdescription>
   </dtconfig>
   <dtconfig>
+    <name>plugins/darkroom/retouch/fuzz_finder_size</name>
+    <type min="0.002" max="0.05">float</type>
+    <default>0.02</default>
+    <shortdescription>dust size of the fuzz finder in the retouch module</shortdescription>
+  </dtconfig>
+  <dtconfig>
+    <name>plugins/darkroom/retouch/fuzz_finder_power</name>
+    <type min="0.0" max="1.0">float</type>
+    <default>0.9</default>
+    <shortdescription>power of the fuzz finder in the retouch module</shortdescription>
+  </dtconfig>
+  <dtconfig>
     <name>plugins/darkroom/demosaic/fdc_xover_iso</name>
     <type>int</type>
     <default>1600</default>

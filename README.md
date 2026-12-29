@@ -4,6 +4,7 @@
 - style list: interactive search off (upstream PR #23160)
 - **depth masks** in the masks panel - an ai model works out whats near and whats far, you pick the range with a slider. needs the model from [dt-depth-models](https://github.com/bazdesh/dt-depth-models)
 - the "none" workflow now uses scene-ref masks
+- **fuzz finder** in retouch - makes sensor dust easy to spot
 - **spektrafilm**: major additions, see below
  
 #### new modules

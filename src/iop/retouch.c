@@ -31,6 +31,7 @@
 #include "develop/imageop_gui.h"
 #include "develop/masks.h"
 #include "develop/tiling.h"
+#include "iop/fuzz_finder.h"
 #include "iop/iop_api.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
@@ -44,6 +45,9 @@ DT_MODULE_INTROSPECTION(3, dt_iop_retouch_params_t)
 #define RETOUCH_NO_FORMS 300
 #define RETOUCH_MAX_SCALES 15
 #define RETOUCH_NO_SCALES (RETOUCH_MAX_SCALES + 2)
+
+#define RT_FUZZ_SIZE "plugins/darkroom/retouch/fuzz_finder_size"
+#define RT_FUZZ_POWER "plugins/darkroom/retouch/fuzz_finder_power"
 
 #define RETOUCH_PREVIEW_LVL_MIN -3.0f
 #define RETOUCH_PREVIEW_LVL_MAX 3.0f
@@ -123,6 +127,7 @@ typedef struct dt_iop_retouch_gui_data_t
   gboolean mask_display; // should we expose masks?
   gboolean suppress_mask;    // do not process masks
   gboolean display_wavelet_scale; // display current wavelet scale
+  gboolean fuzz_finder;      // show the dust instead of the picture
   int displayed_wavelet_scale; // was display wavelet scale already used?
   int preview_auto_levels;   // should we calculate levels automatically?
   float preview_levels[3];   // values for the levels
@@ -170,6 +175,9 @@ typedef struct dt_iop_retouch_gui_data_t
   GtkWidget *sl_fill_brightness;
 
   GtkWidget *sl_mask_opacity; // draw mask opacity
+
+  GtkWidget *bt_fuzz_finder;
+  GtkWidget *vbox_fuzz_finder;
 } dt_iop_retouch_gui_data_t;
 
 typedef struct dt_iop_retouch_params_t dt_iop_retouch_data_t;
@@ -1708,6 +1716,80 @@ static void rt_copypaste_scale_callback(GtkGestureSingle *gesture,
   if(scale_copied) dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
+// switches the button and the state only, the caller redraws the center
+static void rt_set_fuzz_finder(dt_iop_module_t *self, const gboolean on)
+{
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+
+  g->fuzz_finder = on;
+
+  DT_ENTER_GUI_UPDATE();
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_fuzz_finder), on);
+  DT_LEAVE_GUI_UPDATE();
+
+  gtk_widget_set_sensitive(g->vbox_fuzz_finder, on);
+}
+
+static void rt_fuzz_finder_callback(GtkToggleButton *button, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+
+  dt_iop_retouch_gui_data_t *g = self->gui_data;
+  const gboolean on = gtk_toggle_button_get_active(button);
+
+  if(on)
+  {
+    if(self->off)
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
+    dt_iop_request_focus(self);
+
+    // only one view at a time
+    g->mask_display = FALSE;
+    g->display_wavelet_scale = FALSE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), FALSE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_display_wavelet_scale), FALSE);
+  }
+
+  rt_set_fuzz_finder(self, on);
+  rt_show_hide_controls(self);
+  dt_iop_refresh_center(self);
+}
+
+// more room for the small sizes
+static float rt_fuzz_size_curve(const float value, const dt_bauhaus_curve_t dir)
+{
+  return dir == DT_BAUHAUS_SET ? sqrtf(value) : value * value;
+}
+
+static void rt_fuzz_slider_callback(GtkWidget *slider, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+
+  dt_conf_set_float(g_object_get_data(G_OBJECT(slider), "conf"), dt_bauhaus_slider_get(slider));
+  dt_iop_refresh_center(self);
+}
+
+// the setting is remembered for all pictures, it is not part of the edit
+static GtkWidget *rt_fuzz_slider(dt_iop_module_t *self,
+                                 const char *label,
+                                 const char *conf,
+                                 const int digits,
+                                 const char *tooltip)
+{
+  GtkWidget *slider =
+    dt_bauhaus_slider_new_with_range(self,
+                                     dt_confgen_get_float(conf, DT_MIN),
+                                     dt_confgen_get_float(conf, DT_MAX), 0,
+                                     dt_confgen_get_float(conf, DT_DEFAULT), digits);
+  dt_bauhaus_widget_set_label(slider, NULL, label);
+  dt_bauhaus_slider_set_format(slider, "%");
+  dt_bauhaus_slider_set(slider, dt_conf_get_float(conf));
+  gtk_widget_set_tooltip_text(slider, tooltip);
+  g_object_set_data(G_OBJECT(slider), "conf", (gpointer)conf);
+  g_signal_connect(G_OBJECT(slider), "value-changed", G_CALLBACK(rt_fuzz_slider_callback), self);
+  return slider;
+}
+
 static void rt_display_wavelet_scale_callback(GtkGestureSingle *gesture,
                                               int n_press,
                                               double x,
@@ -1738,6 +1820,7 @@ static void rt_display_wavelet_scale_callback(GtkGestureSingle *gesture,
   dt_iop_request_focus(self);
 
   g->display_wavelet_scale = !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
+  if(g->display_wavelet_scale) rt_set_fuzz_finder(self, FALSE);
 
   rt_show_hide_controls(self);
 
@@ -2119,6 +2202,7 @@ static void rt_showmask_callback(GtkGestureSingle *gesture,
   }
 
   g->mask_display = !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
+  if(g->mask_display) rt_set_fuzz_finder(self, FALSE);
 
   if(self->off)
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
@@ -2254,6 +2338,10 @@ void cleanup_global(dt_iop_module_so_t *self)
 
 void gui_focus(dt_iop_module_t *self, const gboolean in)
 {
+  dt_iop_retouch_gui_data_t *gd = self->gui_data;
+  const gboolean leave_fuzz_finder = !in && gd->fuzz_finder;
+  if(leave_fuzz_finder) rt_set_fuzz_finder(self, FALSE);
+
   if(self->enabled
      && !darktable.develop->full.pipe->loading)
   {
@@ -2303,7 +2391,8 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
     // if we are switching between display modes we have to reprocess the main image
     if(g->display_wavelet_scale
        || g->mask_display
-       || g->suppress_mask)
+       || g->suppress_mask
+       || leave_fuzz_finder)
       dt_iop_refresh_center(self);
   }
 }
@@ -2409,6 +2498,8 @@ void gui_update(dt_iop_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), g->mask_display);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), g->suppress_mask);
 
+  rt_set_fuzz_finder(self, g->fuzz_finder);
+
   // update the rest of the fields
   gtk_widget_queue_draw(GTK_WIDGET(g->wd_bar));
 
@@ -2464,6 +2555,7 @@ void change_image(dt_iop_module_t *self)
     g->mask_display = FALSE;
     g->suppress_mask = FALSE;
     g->display_wavelet_scale = FALSE;
+    g->fuzz_finder = FALSE;
     g->displayed_wavelet_scale = 0;
     g->first_scale_visible = RETOUCH_MAX_SCALES + 1;
 
@@ -2737,6 +2829,26 @@ void gui_init(dt_iop_module_t *self)
   g_signal_connect(G_OBJECT(g->sl_mask_opacity), "value-changed",
                    G_CALLBACK(rt_mask_opacity_callback), self);
 
+  // fuzz finder
+  g->bt_fuzz_finder = gtk_check_button_new_with_label(_("show the dust"));
+  gtk_widget_set_tooltip_text(g->bt_fuzz_finder,
+                              _("makes dust on the sensor visible.\n"
+                                "only a view, spots disappear once they are retouched"));
+  g_signal_connect(G_OBJECT(g->bt_fuzz_finder), "toggled",
+                   G_CALLBACK(rt_fuzz_finder_callback), self);
+  dt_action_define_iop(self, NULL, N_("fuzz finder"),
+                       g->bt_fuzz_finder, &dt_action_def_toggle);
+
+  GtkWidget *fuzz_size =
+    rt_fuzz_slider(self, N_("dust size"), RT_FUZZ_SIZE, 3,
+                   _("tune in to the dust, it is all about as big in one picture.\n"
+                     "the wider the aperture, the bigger it is"));
+  dt_bauhaus_slider_set_curve(fuzz_size, rt_fuzz_size_curve);
+  g->vbox_fuzz_finder =
+    dt_gui_vbox(fuzz_size,
+                rt_fuzz_slider(self, N_("power"), RT_FUZZ_POWER, 2,
+                               _("flattens the picture and brings out the dust")));
+
   // start building top level widget
   self->widget = dt_gui_vbox
     (dt_ui_section_label_new(C_("section", "retouch tools")),
@@ -2746,7 +2858,9 @@ void gui_init(dt_iop_module_t *self)
      dt_gui_hbox(scale_start, dt_gui_expand(scale_middle), dt_gui_expand(scale_end)),
      g->vbox_preview_scale,
      dt_ui_section_label_new(C_("section", "shapes")),
-     hbox_shape_sel, g->vbox_blur, g->vbox_fill, g->sl_mask_opacity);
+     hbox_shape_sel, g->vbox_blur, g->vbox_fill, g->sl_mask_opacity,
+     dt_ui_section_label_new(C_("section", "fuzz finder")),
+     g->bt_fuzz_finder, g->vbox_fuzz_finder);
 
   /* add signal handler for preview pipe finish to redraw the preview */
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, rt_develop_ui_pipe_finished_callback);
@@ -3951,6 +4065,29 @@ static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int s
   }
 }
 
+static gboolean rt_fuzz_finder_is_on(dt_iop_module_t *self,
+                                     const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_iop_retouch_gui_data_t *g = self->gui_data;
+  return g && g->fuzz_finder
+    && dt_iop_has_focus(self)
+    && dt_pipe_is_full(piece->pipe)
+    && (piece->pipe == self->dev->full.pipe);
+}
+
+static void rt_show_fuzz(const dt_dev_pixelpipe_iop_t *piece,
+                         float *const out,
+                         const dt_iop_roi_t *const roi_out)
+{
+  const float long_side = MAX(piece->buf_in.width, piece->buf_in.height) * roi_out->scale;
+  dt_fuzz_finder(out, roi_out->width, roi_out->height,
+                 long_side * dt_conf_get_float(RT_FUZZ_SIZE),
+                 CLIP(dt_conf_get_float(RT_FUZZ_POWER)));
+
+  piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  piece->pipe->bypass_blendif = TRUE;
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -4084,6 +4221,8 @@ void process(dt_iop_module_t *self,
 
   // return final image
   rt_copy_in_to_out(in_retouch, roi_rt, ovoid, roi_out, 4, 0, 0, 0.0f, 0.0f, 0.0f);
+
+  if(rt_fuzz_finder_is_on(self, piece)) rt_show_fuzz(piece, ovoid, roi_out);
 
 cleanup:
   dt_free_align(in_retouch);
@@ -4926,6 +5065,26 @@ int process_cl(dt_iop_module_t *self,
   // return final image
   err = rt_copy_in_to_out_cl(devid, in_retouch, roi_in, dev_out, roi_out, 0, 0, 0.0f, 0.0f, 0.0f,
                              gd->kernel_retouch_copy_buffer_to_image);
+
+  // the fuzz finder runs on the cpu
+  if(err == CL_SUCCESS && rt_fuzz_finder_is_on(self, piece))
+  {
+    const int width = roi_out->width, height = roi_out->height;
+    const int bpp = 4 * sizeof(float);
+    float *out = dt_alloc_align_float((size_t)4 * width * height);
+    if(!out)
+      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    else
+    {
+      err = dt_opencl_copy_image_to_host(devid, out, dev_out, width, height, bpp);
+      if(err == CL_SUCCESS)
+      {
+        rt_show_fuzz(piece, out, roi_out);
+        err = dt_opencl_write_host_to_image(devid, out, dev_out, width, height, bpp);
+      }
+      dt_free_align(out);
+    }
+  }
 
 cleanup:
   if(dwt_p) dt_dwt_free_cl(dwt_p);
