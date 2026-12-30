@@ -30,8 +30,8 @@
 // the sliders both modules have, sizes in percent of the long side
 typedef struct dt_film_edge_params_t
 {
-  float sides, top_bottom, overlap;
-  float shift_x, shift_y, rotation, jitter;
+  float short_sides, long_sides, overlap;
+  float shift_along, shift_across, rotation, jitter;
   float corner, softness, waviness, roughness, bow;
   int variant;
   uint32_t salt;           // keeps the two modules from drawing the same edge
@@ -41,6 +41,8 @@ typedef struct dt_film_edge_params_t
   float flare;
   float corner_uneven;     // how much the corners differ from each other
   gboolean turned_cw;      // which way the camera was turned for a vertical
+  float skew;              // how far the short sides lean, in degrees
+  float sides_uneven;      // angle of each side on its own, in degrees
 } dt_film_edge_params_t;
 
 // what film gate keeps for a pipe. film holder reads it to know where the
@@ -63,6 +65,7 @@ typedef struct dt_film_edge_t
   float wav, rough, corner, soft;  // in long sides, corner is the largest
   float corners[4];        // left and right at the top, then at the bottom
   float bow;
+  float lean[4];           // slope of each side
   float blur;              // of the small bumps, in lengths of them
   int notch_edge;          // the side with the notch, -1 for none
   float notch_at, notch_half, notch_depth, notch_gap;
@@ -178,6 +181,13 @@ static inline float _marks(const dt_film_edge_t *const g, const int e, const flo
   return out;
 }
 
+// how far a side with this slope comes in at position t. like the bow it never
+// goes out past where it was, so one end stays and the other one comes in
+static inline float _lean(const float slope, const float t, const float end)
+{
+  return slope * t + fabsf(slope) * end;
+}
+
 // how far the edge comes into the opening at position t along edge e
 static inline float _edge(const dt_film_edge_t *const g, const int e, const float t)
 {
@@ -185,7 +195,8 @@ static inline float _edge(const dt_film_edge_t *const g, const int e, const floa
   return g->over[e] - _marks(g, e, t)
     + g->wav * _wobble(t / FILM_EDGE_WAVE_LENGTH, 2, 0.0f, s)
     + g->rough * _wobble(t / FILM_EDGE_ROUGH_LENGTH, 3, g->blur, s ^ 0x5bd1e995U)
-    + (e < 2 ? _bow(g->bow, g->ax, t, g->ay) : _bow(g->bow, g->ay, t, g->ax));
+    + (e < 2 ? _bow(g->bow, g->ax, t, g->ay) : _bow(g->bow, g->ay, t, g->ax))
+    + _lean(g->lean[e], t, e < 2 ? g->ay : g->ax);
 }
 
 // distance of (x, y) from the opening's edge, negative inside, all in long
@@ -246,10 +257,16 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
   const float amount = d->jitter / 100.0f;
   g->phase = amount * (2.0f * _cell(4, pseed) - 1.0f);
 
-  const float sx = CLAMP(d->shift_x / 100.0f + amount * jx, -1.0f, 1.0f);
-  const float sy = CLAMP(d->shift_y / 100.0f + amount * jy, -1.0f, 1.0f);
-  const float side = L * d->sides / 100.0f;
-  const float tb = L * d->top_bottom / 100.0f;
+  // widths and shifts belong to the film, so they turn with the camera. turned
+  // counterclockwise it has its bottom on the right and its right side on top
+  const gboolean tall = height > width;
+  const float turned = d->turned_cw ? -1.0f : 1.0f;
+  const float mx = (tall ? turned * d->shift_across : d->shift_along) / 100.0f;
+  const float my = (tall ? -turned * d->shift_along : d->shift_across) / 100.0f;
+  const float sx = CLAMP(mx + amount * jx, -1.0f, 1.0f);
+  const float sy = CLAMP(my + amount * jy, -1.0f, 1.0f);
+  const float side = L * (tall ? d->long_sides : d->short_sides) / 100.0f;
+  const float tb = L * (tall ? d->short_sides : d->long_sides) / 100.0f;
   const float cx = d->shift_opening ? 0.0f : sx;
   const float cy = d->shift_opening ? 0.0f : sy;
 
@@ -286,9 +303,7 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
     g->over[3] = fmaxf(overlap * (1.0f - sy), least);
   }
 
-  // the marks are part of the camera, so they turn with it. a camera turned
-  // counterclockwise has its bottom on the right and its right side on top
-  const gboolean tall = hy > hx;
+  // the marks are part of the camera, so they turn with it too
   g->notch_edge = -1;
   if(d->notch > 0)
   {
@@ -338,6 +353,24 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
   g->reach = fmaxf(fmaxf(g->over[0], g->over[1]), fmaxf(g->over[2], g->over[3]))
     + g->wav + g->rough + fabsf(d->bow) / 100.0f;
   g->seed = _hash((uint32_t)d->variant * 0x85ebca6bU + 1U + d->salt);
+
+  // cut by hand along a line, a long side comes out straighter than a short
+  // one: on scans of filed out holders 0.2 to 0.4 degrees against 1 to 2
+  const float degrees = (float)M_PI / 180.0f;
+  const float straighter = (hs * hs) / (hl * hl);
+  float most = 0.0f;
+  for(int e = 0; e < 4; e++)
+  {
+    const gboolean is_long = (e & 2) == g->long_edge;
+    // never close to 0, or there would be nothing to see
+    const float c = 2.0f * _cell(e, g->seed ^ 0x1b56c4e9U) - 1.0f;
+    const float own = c < 0.0f ? 0.6f * c - 0.4f : 0.6f * c + 0.4f;
+    // both short sides lean the same way, which is in on one and out on the other
+    const float both = is_long ? 0.0f : tanf(d->skew * degrees) * (e & 1 ? -1.0f : 1.0f);
+    g->lean[e] = both + tanf(d->sides_uneven * degrees) * own * (is_long ? straighter : 1.0f);
+    most = fmaxf(most, 2.0f * fabsf(g->lean[e]) * (e < 2 ? g->ay : g->ax));
+  }
+  g->reach += most;
   g->corner = 0.0f;
   for(int k = 0; k < 4; k++)
   {
@@ -481,12 +514,17 @@ static inline void _film_frame_setup(const dt_dev_pixelpipe_iop_t *const piece,
   }
 }
 
+// how far the picture is away, below 0 on it
+static inline float _to_picture(const dt_film_frame_t *const f, const float x, const float y)
+{
+  return f->drawn
+    ? _edge_distance(&f->gate, x * f->scale + f->dx, y * f->scale + f->dy) - f->gate.soft : 0.0f;
+}
+
 // from 0 on the picture to 1 on the frame around it
 static inline float _off_picture(const dt_film_frame_t *const f, const float x, const float y)
 {
-  if(!f->drawn) return 0.0f;
-  const float dist = _edge_distance(&f->gate, x * f->scale + f->dx, y * f->scale + f->dy);
-  return CLAMP((dist - f->gate.soft) / 0.0025f, 0.0f, 1.0f);
+  return CLAMP(_to_picture(f, x, y) / 0.0025f, 0.0f, 1.0f);
 }
 
 // small values need most of the travel

@@ -34,7 +34,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(9, dt_iop_filmholder_params_t)
+DT_MODULE_INTROSPECTION(12, dt_iop_filmholder_params_t)
 
 typedef enum dt_iop_filmholder_shape_t
 {
@@ -54,11 +54,11 @@ typedef enum dt_iop_filmholder_type_t
 typedef struct dt_iop_filmholder_params_t
 {
   gboolean holder;      // $DEFAULT: TRUE $DESCRIPTION: "film holder"
-  float sides;          // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 0.8 $DESCRIPTION: "sides"
-  float top_bottom;     // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 0.8 $DESCRIPTION: "top and bottom"
+  float short_sides;    // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 0.8 $DESCRIPTION: "short sides"
+  float long_sides;     // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 0.8 $DESCRIPTION: "long sides"
   float overlap;        // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.3 $DESCRIPTION: "overlap"
-  float shift_x;        // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "horizontal shift"
-  float shift_y;        // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "vertical shift"
+  float shift_along;    // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "shift along the film"
+  float shift_across;   // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "shift across the film"
   float rotation;       // $MIN: -5.0 $MAX: 5.0 $DEFAULT: 0.0 $DESCRIPTION: "rotation"
   float jitter;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 20.0 $DESCRIPTION: "random placement"
   float corner;         // $MIN: 0.0 $MAX: 5.0 $DEFAULT: 1.5 $DESCRIPTION: "corner radius"
@@ -78,7 +78,7 @@ typedef struct dt_iop_filmholder_params_t
   float hole_reach;     // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.2 $DESCRIPTION: "reach"
   float hole_offset;    // $MIN: -50.0 $MAX: 50.0 $DEFAULT: 0.0 $DESCRIPTION: "offset"
   float hole_light;     // $MIN: 0.0 $MAX: 200.0 $DEFAULT: 100.0 $DESCRIPTION: "light"
-  float hole_rim;       // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 60.0 $DESCRIPTION: "rim"
+  float hole_rim;       // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 60.0 $DESCRIPTION: "edge line"
   float hole_size;      // $MIN: 75.0 $MAX: 125.0 $DEFAULT: 100.0 $DESCRIPTION: "size"
   float light_tint;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "film tint"
   float hole_shift;     // $MIN: -3.0 $MAX: 3.0 $DEFAULT: 0.0 $DESCRIPTION: "asymmetry"
@@ -92,8 +92,12 @@ typedef struct dt_iop_filmholder_params_t
   float marks;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "tool marks"
   float torn;           // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "torn patches"
   float specks;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "specks"
-  float shadow;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "frame shadow"
+  float shadow;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 15.0 $DESCRIPTION: "frame shadow"
   float flaws;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "imperfections"
+  float skew;           // $MIN: -3.0 $MAX: 3.0 $DEFAULT: 0.0 $DESCRIPTION: "skew"
+  float sides_uneven;   // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.3 $DESCRIPTION: "uneven sides"
+  float hole_rough;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "ragged edge"
+  float hole_marks;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "tooth marks"
 } dt_iop_filmholder_params_t;
 
 typedef dt_iop_filmholder_params_t dt_iop_filmholder_data_t;
@@ -107,13 +111,13 @@ typedef struct dt_iop_filmholder_gui_data_t
 {
   GtkNotebook *notebook;
   dt_gui_collapsible_section_t light_section, texture_section, place_section, edge_section;
-  GtkWidget *holder, *type, *sides, *top_bottom, *overlap, *gap, *depth;
+  GtkWidget *holder, *type, *short_sides, *long_sides, *overlap, *gap, *depth;
   GtkWidget *light, *light_width, *picture_light, *light_tint, *shadow;
   GtkWidget *wear, *marks, *torn, *specks, *flaws;
-  GtkWidget *shift_x, *shift_y, *rotation, *jitter;
-  GtkWidget *corner, *corner_uneven, *softness, *waviness, *roughness, *bow, *variant;
+  GtkWidget *shift_along, *shift_across, *rotation, *jitter;
+  GtkWidget *corner, *corner_uneven, *skew, *sides_uneven, *softness, *waviness, *roughness, *bow, *variant;
   GtkWidget *holes, *hole_shape, *hole_round, *hole_softness, *hole_count, *hole_size;
-  GtkWidget *hole_reach, *hole_offset, *hole_shift, *hole_tilt, *hole_light, *hole_rim;
+  GtkWidget *hole_reach, *hole_offset, *hole_shift, *hole_tilt, *hole_light, *hole_rim, *hole_rough, *hole_marks;
 } dt_iop_filmholder_gui_data_t;
 
 // the two rows of holes along the long sides, all sizes in long sides
@@ -124,8 +128,13 @@ typedef struct dt_film_holes_t
   float half, end;         // from the center to a row's side and to its ends
   float reach, width, depth, pitch, radius, offset;
   float shift, cs, sn;     // the film is one piece, so both rows move together
-  float bow, soft, rim_width;
+  float bow, soft, mm;     // a mm of film
   float light, rim;
+  float rough;             // 1 is like on scans
+  float marks[2];          // so are these, for each row. below 0 at the other end
+  float look[2];           // which side of the edge shows more
+  float pixel;
+  uint32_t seed;
 } dt_film_holes_t;
 
 int legacy_params(dt_iop_module_t *self,
@@ -135,14 +144,16 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version < 1 || old_version > 8) return 1;
+  if(old_version < 1 || old_version > 11) return 1;
   dt_iop_filmholder_params_t *n = calloc(1, sizeof(dt_iop_filmholder_params_t));
   if(!n) return 1;
   // each version added something at the end: v2 the size of the holes, v3 the
   // tint of the light and where the film lies, v4 the type of the holder, v5
   // the uneven corners, which filed out ones always had, v6 the thickness,
   // v7 the light from the picture, v8 one setting for each type,
-  // v9 the imperfections
+  // v9 the imperfections, v10 the angles of the sides,
+  // v11 the ragged edge of the holes and the marks next to them. v12 gave every
+  // type a frame shadow, only the matte one had it before
   const size_t size[] = { offsetof(dt_iop_filmholder_params_t, hole_size),
                           offsetof(dt_iop_filmholder_params_t, light_tint),
                           offsetof(dt_iop_filmholder_params_t, type),
@@ -150,7 +161,10 @@ int legacy_params(dt_iop_module_t *self,
                           offsetof(dt_iop_filmholder_params_t, depth),
                           offsetof(dt_iop_filmholder_params_t, picture_light),
                           offsetof(dt_iop_filmholder_params_t, marks),
-                          offsetof(dt_iop_filmholder_params_t, flaws) };
+                          offsetof(dt_iop_filmholder_params_t, flaws),
+                          offsetof(dt_iop_filmholder_params_t, skew),
+                          offsetof(dt_iop_filmholder_params_t, hole_rough),
+                          sizeof(dt_iop_filmholder_params_t) };
   n->hole_size = 100.0f;
   memcpy(n, old_params, size[old_version - 1]);
   if(old_version < 8) n->marks = n->torn = n->specks = n->shadow = 50.0f;
@@ -159,9 +173,10 @@ int legacy_params(dt_iop_module_t *self,
     if(old_version < 5) n->corner_uneven = 55.0f;
     if(old_version < 6) n->depth = 50.0f;
   }
+  if(n->type != DT_FILMHOLDER_FILED_SOFT) n->shadow = 0.0f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filmholder_params_t);
-  *new_version = 9;
+  *new_version = 12;
   return 0;
 }
 
@@ -213,6 +228,62 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 
 // the furthest the shadow of a matte holder gets into the frame
 #define SHADOW_REACH 0.045f
+// the half shadow of the others at 50%, about 1.4 mm. it was 0.55 mm on the one
+// raw scan it was measured on, which looked harsh; a bigger lamp makes it longer
+#define SHADE_REACH 0.038f
+// how much more red and blue it takes from color film than green, so it prints
+// as pink as on that scan
+#define SHADE_RED 1.05f
+#define SHADE_BLUE 1.13f
+
+// how wide the half shadow is to each side of its middle. the higher the holder
+// is above the lamp side of the film, the wider. the filed ones on the scans
+// have none
+static inline float _shade_reach(const dt_iop_filmholder_data_t *const d)
+{
+  return d->holder && d->type != DT_FILMHOLDER_FILED_SOFT ? SHADE_REACH * d->shadow / 50.0f : 0.0f;
+}
+
+// how far its middle is inside the edge: a little at most, or it gets too dark
+// there. half of the light is left at the edge at first, and a quarter at 100%
+static inline float _shade_in(const float reach)
+{
+  return 0.2f * reach * reach / SHADE_REACH;
+}
+
+// how much of a round lamp the film still sees past the edge of the holder:
+// half of it in the middle of the half shadow, all of it further in
+static inline float _shade(const float dist, const float reach, const float in)
+{
+  if(reach <= 0.0f || dist <= -reach - in) return 1.0f;
+  const float t = CLAMP(-(dist + in) / reach, -1.0f, 1.0f);
+  const float lamp = 0.5f + (asinf(t) + t * sqrtf(1.0f - t * t)) / (float)M_PI;
+  // a very narrow one fades out instead of ending in a line
+  return 1.0f - (1.0f - lamp) * fminf(10.0f * reach / SHADE_REACH, 1.0f);
+}
+
+// the same from all four sides. in a corner two of them take their share of the
+// light. it ends at the picture, which is this far away, and on a narrow frame
+// it gets weaker over the half next to that. too soft for the small bumps of the
+// edge to show
+static inline float _shades(const dt_film_edge_t *const g, const float x, const float y,
+                            const float reach, const float in, const float away)
+{
+  if(reach <= 0.0f || away <= 0.0f) return 1.0f;
+  const float u = g->cs * x + g->sn * y, v = g->cs * y - g->sn * x;
+  float left = 1.0f;
+  for(int e = 0; e < 4; e++)
+  {
+    const float half = e < 2 ? g->ax : g->ay, end = e < 2 ? g->ay : g->ax;
+    const float out = (e & 1 ? 1.0f : -1.0f) * (e < 2 ? u : v), t = e < 2 ? v : u;
+    const float dist = out - half + g->over[e] + 0.5f * (g->wav + g->rough)
+      + _bow(g->bow, half, t, end) + _lean(g->lean[e], t, end);
+    if(dist <= -reach - in) continue;
+    const float close = fmaxf(1.0f - 2.0f * away / (away + fmaxf(-dist, 0.0f)), 0.0f);
+    left *= 1.0f - (1.0f - _shade(dist, reach, in)) * (1.0f - close * close);
+  }
+  return left;
+}
 
 static void _setup(const dt_dev_pixelpipe_iop_t *const piece,
                    const int width,
@@ -222,14 +293,16 @@ static void _setup(const dt_dev_pixelpipe_iop_t *const piece,
 {
   const dt_iop_filmholder_data_t *const d = piece->data;
   const dt_film_edge_params_t e = {
-    .sides = d->holder ? d->sides : 0.0f,
-    .top_bottom = d->holder ? d->top_bottom : 0.0f, .overlap = d->overlap,
-    .shift_x = d->shift_x, .shift_y = d->shift_y,
+    .short_sides = d->holder ? d->short_sides : 0.0f,
+    .long_sides = d->holder ? d->long_sides : 0.0f, .overlap = d->overlap,
+    .shift_along = d->shift_along, .shift_across = d->shift_across,
     .rotation = d->rotation, .jitter = d->jitter,
     .corner = d->corner, .softness = d->softness,
     .corner_uneven = d->corner_uneven,
+    .skew = d->skew, .sides_uneven = d->sides_uneven,
     .waviness = d->waviness, .roughness = d->roughness, .bow = d->bow,
-    .variant = d->variant, .salt = 0x51ed270bU, .shift_opening = TRUE };
+    .variant = d->variant, .salt = 0x51ed270bU, .shift_opening = TRUE,
+    .turned_cw = dt_image_orientation(&piece->pipe->image) == ORIENTATION_ROTATE_CW_90_DEG };
   _film_edge_setup(&e, piece->pipe->image.id, width, height, scale, g);
   // without a holder the opening is far bigger than the film
   if(!d->holder) g->ax = g->ay = 100.0f;
@@ -391,13 +464,27 @@ static void _holes_setup(const dt_dev_pixelpipe_iop_t *const piece,
   h->sn = h->along_x ? sinf(tilt) : -sinf(tilt);
   h->bow = g->bow;
   // the film is in focus, so by default its holes are sharper than the
-  // holder's edge. the rim goes with it, or a soft hole would swallow it
+  // holder's edge
   const float soft = d->hole_softness / 100.0f;
   h->soft = fmaxf(soft, 0.7f * pixel);
-  h->rim_width = fmaxf(1.5f * soft, 0.8f * pixel);
+  h->mm = h->pitch / HOLE_PITCH_MM;
+  h->pixel = pixel;
   h->light = d->hole_light / 100.0f;
-  h->rim = d->hole_rim / 100.0f;
+  // where the slider starts it is as on scans
+  h->rim = d->hole_rim / 60.0f;
+  h->rough = d->hole_rough / 50.0f;
+  // which end of the holes and which row more depends on the camera
+  for(int k = 0; k < 2; k++)
+    h->marks[k] = d->hole_marks / 50.0f * (0.45f + 0.55f * _cell(k, g->seed + 0x31U))
+      * (_cell(k + 2, g->seed + 0x31U) < 0.5f ? -1.0f : 1.0f);
+  const float look = 2.0f * (float)M_PI * _cell(4, g->seed + 0x31U);
+  h->look[0] = cosf(look);
+  h->look[1] = sinf(look);
+  h->seed = _hash((uint32_t)piece->pipe->image.id * 0x9e3779b9U ^ g->seed) + 0x7a1c3e5bU;
 }
+
+// what the cut edge of a hole lets through, next to clear film in green light
+#define EDGE_LIGHT 0.5f
 
 // the light a holder shows. it is opaque, but the cut wall of its opening
 // catches some of the light from below: a thin strip along the edge, with
@@ -447,8 +534,10 @@ static inline int _facing(const dt_film_edge_t *const g, const float x, const fl
   *u = g->cs * x + g->sn * y;
   *v = -g->sn * x + g->cs * y;
   const int k = (*v > 0.0f ? 2 : 0) + (*u > 0.0f ? 1 : 0);
-  const float qx = fabsf(*u) - g->ax + (*u > 0.0f ? g->over[1] : g->over[0]) + g->corners[k];
-  const float qy = fabsf(*v) - g->ay + (*v > 0.0f ? g->over[3] : g->over[2]) + g->corners[k];
+  const float qx = fabsf(*u) - g->ax + (*u > 0.0f ? g->over[1] : g->over[0]) + g->corners[k]
+                   + _lean(g->lean[*u > 0.0f ? 1 : 0], *v, g->ay);
+  const float qy = fabsf(*v) - g->ay + (*v > 0.0f ? g->over[3] : g->over[2]) + g->corners[k]
+                   + _lean(g->lean[*v > 0.0f ? 3 : 2], *u, g->ax);
   *fx = fmaxf(qx, 0.0f);
   *fy = fmaxf(qy, 0.0f);
   if(*fx + *fy <= 0.0f)
@@ -852,24 +941,107 @@ static inline float _shadow(const dt_film_shine_t *const s, const float wide,
   return exp2f(-*cover * (0.95f + 0.8f * dull + seen * (1.6f * speck + 0.5f * scratch)) - dim * all);
 }
 
-// distance to the nearest hole, negative inside
-static inline float _hole_distance(const dt_film_holes_t *const h, const float x, const float y)
+// distance to the nearest hole, negative inside, and which part of the film
+// that is
+typedef struct dt_film_at_hole_t
 {
+  float dist;
+  float p, across;         // from the middle of the hole, along and across the film
+  int number, row;
+  float nx, ny;            // away from the hole, along and across the film
+} dt_film_at_hole_t;
+
+static inline dt_film_at_hole_t _at_hole(const dt_film_holes_t *const h, const float x, const float y)
+{
+  dt_film_at_hole_t a;
   const float along = h->along_x ? x : y;
   const float over = h->along_x ? y : x;
   const float t = h->cs * along + h->sn * over;
-  const float n = fabsf(h->cs * over - h->sn * along - h->shift);
-  const float p = t - h->offset;
-  const float side = fabsf(p - h->pitch * floorf(p / h->pitch + 0.5f));
-  // from the middle of the hole, across the film
-  const float across = n - (h->half - h->reach - _bow(h->bow, h->half, t, h->end) + h->depth);
-  if(h->arc > 0.0f)
-    return fmaxf(side - h->width, sqrtf(side * side + across * across) - h->arc);
-
+  const float v = h->cs * over - h->sn * along - h->shift;
+  a.number = (int)floorf((t - h->offset) / h->pitch + 0.5f);
+  a.row = v > 0.0f;
+  a.p = t - h->offset - h->pitch * a.number;
+  a.across = fabsf(v) - (h->half - h->reach - _bow(h->bow, h->half, t, h->end) + h->depth);
+  const float side = fabsf(a.p);
   const float qt = side - h->width + h->radius;
-  const float qn = fabsf(across) - h->depth + h->radius;
-  const float ot = fmaxf(qt, 0.0f), on = fmaxf(qn, 0.0f);
-  return sqrtf(ot * ot + on * on) + fminf(fmaxf(qt, qn), 0.0f) - h->radius;
+  const float qn = fabsf(a.across) - h->depth + h->radius;
+  if(h->arc > 0.0f)
+    a.dist = fmaxf(side - h->width, sqrtf(side * side + a.across * a.across) - h->arc);
+  else
+  {
+    const float ot = fmaxf(qt, 0.0f), on = fmaxf(qn, 0.0f);
+    a.dist = sqrtf(ot * ot + on * on) + fminf(fmaxf(qt, qn), 0.0f) - h->radius;
+  }
+
+  const float nx = fmaxf(qt, 0.0f) + (qt > qn ? 1e-6f : 0.0f), ny = fmaxf(qn, 0.0f) + (qt > qn ? 0.0f : 1e-6f);
+  const float len = sqrtf(nx * nx + ny * ny);
+  a.nx = (a.p > 0.0f ? nx : -nx) / len;
+  a.ny = ((a.across > 0.0f) == a.row ? ny : -ny) / len;
+
+  // a punched edge is straight, but bits of film stick out of it, a bit more
+  // of them on the two sides across the film. all sizes measured on scans
+  if(h->rough > 0.0f && fabsf(a.dist) < 0.15f * h->mm)
+  {
+    const float size = 0.026f * h->mm, blur = (h->pixel + 0.5f * h->soft) / size;
+    const float some = h->rough * (qt > qn ? 1.0f : 0.6f) * h->mm;
+    const float n = _patches(x / size, y / size, blur, h->seed + 21U);
+    const float bits = _patches(0.7f * x / size - 0.5f * y / size, 0.5f * x / size + 0.7f * y / size,
+                                blur, h->seed + 25U);
+    a.dist += some * (0.014f * (n - 0.5f) + 0.17f * fmaxf(bits - 0.64f, 0.0f));
+  }
+  return a;
+}
+
+// the cut edge of the film lets hardly any light through, whatever its color: a
+// thin dark line around the hole, all of it on the film. it is seen at a slight
+// angle, so one side of the hole has more of it. returns its share, and in cut
+// how much light it lets through
+static inline float _edge_line(const dt_film_holes_t *const h, const float x, const float y,
+                               const dt_film_at_hole_t *const a, float *const cut)
+{
+  const float dist = a->dist;
+  if(h->rim <= 0.0f || dist > 0.3f * h->mm + 3.0f * h->pixel + h->soft) return 0.0f;
+  const float uneven = _patches(x / (0.13f * h->mm), y / (0.13f * h->mm), 0.0f, h->seed + 23U) - 0.5f;
+  const float seen = 0.5f + 0.5f * (a->nx * h->look[0] + a->ny * h->look[1]);
+  const float n = _patches(x / (0.05f * h->mm), y / (0.05f * h->mm), h->pixel / (0.05f * h->mm), h->seed + 27U) - 0.5f;
+  *cut *= exp2f(0.35f - 1.1f * seen - 1.6f * fminf(h->rough, 2.0f) * n);
+  const float wide = fmaxf(h->rim, 1.0f) * fmaxf(1.0f + 0.6f * fminf(h->rough, 1.5f) * uneven, 0.2f) * h->mm;
+  // thinner than a pixel it is wider and lighter
+  const float line = 0.032f * wide;
+  const float blur = sqrtf(0.25f * h->soft * h->soft + 0.5f * h->pixel * h->pixel);
+  const float shown = sqrtf(line * line + blur * blur);
+  return (0.6f + 0.36f * seen) * fminf(h->rim, 1.0f) * line / shown * _fade(dist - shown, 0.55f * shown);
+}
+
+// where the teeth of the camera pulled at the film it has small creases, drop
+// shaped, at the same corner of one hole after the other. they let less green
+// and blue through. density for red, green and blue
+static inline void _tooth_marks(const dt_film_holes_t *const h, const dt_film_at_hole_t *const a, float dye[3])
+{
+  dye[0] = dye[1] = dye[2] = 0.0f;
+  const float row = h->marks[a->row];
+  if(row == 0.0f || a->dist < -h->soft - h->pixel || a->dist > 0.25f * h->mm || a->across > 0.0f) return;
+  const float end = row < 0.0f ? -1.0f : 1.0f;
+  const uint32_t own = _hash((uint32_t)a->number * 0x9e3779b1U ^ (h->seed + 31U + 7U * (uint32_t)a->row));
+  const float much = fabsf(row) * (0.35f + 0.9f * _cell(0, own));
+  const float size = (0.75f + 0.5f * _cell(1, own)) * fminf(0.7f + 0.3f * fabsf(row), 1.2f);
+  // in mm from the tip, which is at the side of the hole, towards the picture
+  const float from_side = (h->width - a->p * end) / h->mm;
+  const float down = (-a->across - h->depth + 0.37f * h->mm) / h->mm / size;
+  const float middle = 0.035f + 0.05f * (_cell(2, own) - 0.5f) + 0.10f * down * (_cell(3, own) - 0.2f);
+  const float off = (from_side - middle) / size;
+  const float blur = sqrtf(0.010f * 0.010f + (h->pixel * h->pixel + 0.25f * h->soft * h->soft) / (h->mm * h->mm));
+  // it gets wider from the tip on and ends round
+  const float half = 0.33f * CLAMP(down, 0.0f, 0.22f) + 0.004f;
+  const float low = 0.23f - 1.1f * off * off / 0.07f - 0.25f * off;
+  const float in = _fade(fabsf(off) - half, 1.6f * blur) * _fade(-down, 0.05f + blur) * _fade(down - low, 2.2f * blur);
+  if(in <= 0.0f) return;
+  const float fold = expf(-off * off / (0.0004f + blur * blur));
+  const float hue = CLAMP(off / fmaxf(half, 0.01f), -1.0f, 1.0f);
+  const float all = much * in * (0.95f + 0.9f * fold);
+  dye[0] = all * (0.40f - 0.14f * hue);
+  dye[1] = all * 0.70f;
+  dye[2] = all * (0.64f + 0.26f * hue);
 }
 
 // how much light from the holes falls on the wall at this place along the film,
@@ -1269,6 +1441,8 @@ void process(dt_iop_module_t *self,
     _view_finish(piece, &m, &w, view);
   }
   _tint_setup(d, piece, &w, &l);
+  const float edge_light = EDGE_LIGHT * l.base;
+  const float shade_reach = _shade_reach(d), shade_in = _shade_in(shade_reach);
 
   DT_OMP_FOR()
   for(int j = 0; j < oh; j++)
@@ -1285,31 +1459,30 @@ void process(dt_iop_module_t *self,
       float *const op = o + (size_t)i * 4;
       const float x = (px + 0.5f - m.cx) * m.to_l;
 
-      float hole = 0.0f, glow = 0.0f, dim = 1.0f;
+      float hole = 0.0f, glow = 0.0f, line = 0.0f, cut = edge_light;
+      float marks[3] = { 0.0f, 0.0f, 0.0f };
       if(h.on)
       {
-        // no edge of a hole is quite clean
-        const float to_hole = _hole_distance(&h, x, y)
-          + f.amount * 0.0003f * (_patches(x / 0.005f, y / 0.005f, h.soft / 0.005f, f.seed + 21U) - 0.5f);
-        hole = _fade(to_hole, h.soft);
-        glow = _fade(to_hole, 0.0015f + h.soft + g.soft);
-        // the cut edge of the film scatters some of the light away
-        const float r = to_hole / h.rim_width;
-        const float some = f.amount > 0.0f
-          ? CLAMP(1.0f + f.amount * (2.2f * _patches(x / 0.012f, y / 0.012f, 0.0f, f.seed + 23U) - 1.3f), 0.1f, 1.4f)
-          : 1.0f;
-        // never all of it: no light at all turns into jagged white after the inversion
-        dim = powf(1.0f - 0.97f * h.rim * expf(-r * r), some);
+        const dt_film_at_hole_t at = _at_hole(&h, x, y);
+        hole = _fade(at.dist, h.soft);
+        glow = _fade(at.dist, 0.0015f + h.soft + g.soft);
+        line = _edge_line(&h, x, y, &at, &cut);
+        _tooth_marks(&h, &at, marks);
       }
 
       const float dist = _edge_distance(&g, x, y);
       dt_film_shine_t here = l;
+      // the corners, where the marks change sides, move with the lean
+      here.ax -= _lean(g.lean[x > 0.0f ? 1 : 0], y, g.ay);
+      here.ay -= _lean(g.lean[y > 0.0f ? 3 : 2], x, g.ax);
       if(dist > -0.05f) _look_at(&l, &g, x, y, &here.gap, &here.width, &here.light);
 
       // right at the film the holder shows through the holes. on the wall it is
       // their light that falls on it
-      const float through = h.light * glow;
       const float high = (dist - here.gap) / fmaxf(l.width, 1e-6f);
+      // before the wall the film lies on the holder and is in focus
+      glow = hole + (glow - hole) * CLAMP(10.0f * high + 1.0f, 0.0f, 1.0f);
+      const float through = h.light * glow;
       // without holes the light comes from all around
       float bare = glow, spill = l.type == DT_FILMHOLDER_FILED_ROUGH ? 0.6f : 0.0f;
       if(h.on)
@@ -1327,7 +1500,8 @@ void process(dt_iop_module_t *self,
       // past the film there is only the holder
       const gboolean inside = row_in && ix >= 0 && ix < roi_in->width;
       const float a = inside ? _fade(dist, g.soft) : 0.0f;
-      const float off = inside ? _off_picture(&frame, x, y) : 1.0f;
+      const float away = inside ? _to_picture(&frame, x, y) : 1.0f;
+      const float off = CLAMP(away / 0.0025f, 0.0f, 1.0f);
 
       const float all = l.type == DT_FILMHOLDER_MACHINED ? _shine(&here, x, y, dist, spill)
                                                          : _shine_filed(&here, x, y, dist, through, spill);
@@ -1343,7 +1517,7 @@ void process(dt_iop_module_t *self,
       }
 
       float left[3] = { 1.0f, 1.0f, 1.0f };
-      if(f.amount > 0.0f) _flawed(&f, x, y, a * (1.0f - hole), left);
+      if(f.amount > 0.0f) _flawed(&f, x, y, a, left);
       if(!inside)
       {
         for(int c = 0; c < 3; c++) op[c] = shine[c] * left[c];
@@ -1377,8 +1551,21 @@ void process(dt_iop_module_t *self,
           film[c] = powf(powf(dark, 1.0f + l.bend[c]) * powf(back[c] / light, 0.6f * cover),
                          (1.0f - hole) * (frame.drawn ? off : 1.0f));
       }
+      // the lamp does not reach the film next to the holder from all sides. the
+      // open holes stay clear: on a real scan it is too short to get there
+      const float shade = _shades(&g, x, y, shade_reach, shade_in, away);
+      const float color = marks[1] > 0.0f || shade < 1.0f
+        ? CLAMP(5.0f * log10f(fmaxf(ip[0], 1e-6f) / fmaxf(ip[2], 1e-6f)), 0.0f, 1.0f) : 0.0f;
       for(int c = 0; c < 3; c++)
-        op[c] = ((ip[c] * film[c] + (h.light - ip[c]) * hole) * dim * a + shine[c]) * left[c];
+      {
+        // black & white film has no color to lose
+        const float dye = marks[1] + (marks[c] - marks[1]) * color;
+        const float here_film = ip[c] * film[c] * (dye > 0.0f ? exp2f(-3.3219281f * dye) : 1.0f);
+        const float lit = c == 1 || shade >= 1.0f
+          ? shade : powf(shade, 1.0f + ((c ? SHADE_BLUE : SHADE_RED) - 1.0f) * color);
+        const float edge = (here_film + (cut - here_film) * line) * lit;
+        op[c] = ((edge + (h.light - edge) * hole) * a + shine[c]) * left[c];
+      }
       op[3] = ip[3];
     }
   }
@@ -1413,6 +1600,7 @@ int process_cl(dt_iop_module_t *self,
   const int dx = roi_out->x - m.ox, dy = roi_out->y - m.oy;
   const int ix0 = roi_in->x, iy0 = roi_in->y;
   const float fan = _fan_share(&l);
+  const float shade_reach = _shade_reach(d), shade_in = _shade_in(shade_reach);
   const float clear = g.reach + g.corner + g.soft;
   const float gate_clear = frame.gate.reach + frame.gate.corner + frame.gate.soft;
 
@@ -1424,6 +1612,7 @@ int process_cl(dt_iop_module_t *self,
   const size_t all = looks ? cells * 4 * sizeof(float) : 4 * sizeof(float);
   cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
   cl_mem dev_view = NULL;
+  float cut = 0.0f;
   float *const view = dt_calloc_align_float(all / sizeof(float));
   if(!view) goto error;
   if(looks)
@@ -1442,6 +1631,7 @@ int process_cl(dt_iop_module_t *self,
     _view_finish(piece, &m, &w, view);
   }
   _tint_setup(d, piece, &w, &l);
+  cut = EDGE_LIGHT * l.base;
   dev_view = dt_opencl_copy_host_to_device_constant(devid, all, view);
   err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   if(!dev_view) goto error;
@@ -1453,7 +1643,7 @@ int process_cl(dt_iop_module_t *self,
      CLARG(m.to_l), CLARG(m.cx), CLARG(m.cy),
      CLARG(g.cs), CLARG(g.sn), CLARG(g.ax), CLARG(g.ay),
      CLARRAY(4, g.over), CLARG(g.wav), CLARG(g.rough), CLARG(g.bow),
-     CLARRAY(4, g.corners), CLARG(g.soft), CLARG(clear), CLARG(g.seed),
+     CLARRAY(4, g.lean), CLARRAY(4, g.corners), CLARG(g.soft), CLARG(clear), CLARG(g.seed),
      CLARG(l.type), CLARG(l.light), CLARG(l.width), CLARG(l.gap), CLARG(l.depth), CLARG(fan),
      CLARG(l.wear), CLARG(l.own), CLARG(l.seed),
      CLARG(l.gain[0]), CLARG(l.gain[1]), CLARG(l.gain[2]),
@@ -1461,7 +1651,9 @@ int process_cl(dt_iop_module_t *self,
      CLARG(h.on), CLARG(h.along_x), CLARG(h.half), CLARG(h.end),
      CLARG(h.reach), CLARG(h.width), CLARG(h.depth), CLARG(h.pitch), CLARG(h.radius), CLARG(h.arc),
      CLARG(h.offset), CLARG(h.shift), CLARG(h.cs), CLARG(h.sn),
-     CLARG(h.soft), CLARG(h.rim_width), CLARG(h.light), CLARG(h.rim),
+     CLARG(h.soft), CLARG(h.mm), CLARG(h.light), CLARG(h.rim),
+     CLARG(h.rough), CLARRAY(2, h.marks), CLARRAY(2, h.look), CLARG(h.seed), CLARG(cut),
+     CLARG(shade_reach), CLARG(shade_in),
      CLARG(dev_view), CLARG(w.amount), CLARG(w.plate), CLARG(w.cell), CLARG(w.x0), CLARG(w.y0),
      CLARG(w.width), CLARG(w.height), CLARG(w.levels), CLARRAY(4, w.clear),
      CLARG(f.amount), CLARG(f.seed), CLARG(frame.drawn), CLARG(frame.scale), CLARG(frame.dx), CLARG(frame.dy),
@@ -1513,23 +1705,26 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(w == g->type)
   {
     // sizes and light like on scans with such a holder, to start from
-    static const float start[][10] = {
-      // light, width, gap, tint, wear, softness, corner, waviness, uneven corners, size
-      { 7.0f, 0.5f, 0.0f, 0.0f, 50.0f, 0.12f, 1.5f, 0.15f, 0.0f, 0.8f },
-      { 90.0f, 0.9f, 0.0f, 100.0f, 60.0f, 0.12f, 3.0f, 0.4f, 55.0f, 3.0f },
-      { 100.0f, 1.6f, 0.9f, 100.0f, 60.0f, 0.04f, 2.5f, 0.3f, 55.0f, 4.0f },
-      { 70.0f, 1.5f, 0.9f, 100.0f, 50.0f, 0.12f, 2.0f, 0.3f, 55.0f, 4.0f },
+    static const float start[][13] = {
+      // light, width, gap, tint, wear, softness, corner, waviness, uneven corners,
+      // skew, uneven sides, frame shadow, size
+      { 7.0f, 0.5f, 0.0f, 0.0f, 50.0f, 0.12f, 1.5f, 0.15f, 0.0f, 0.0f, 0.3f, 15.0f, 0.8f },
+      { 90.0f, 0.9f, 0.0f, 100.0f, 60.0f, 0.12f, 3.0f, 0.4f, 55.0f, 0.4f, 0.2f, 0.0f, 3.0f },
+      { 100.0f, 1.6f, 0.9f, 100.0f, 60.0f, 0.04f, 2.5f, 0.3f, 55.0f, 0.0f, 0.8f, 0.0f, 4.0f },
+      { 70.0f, 1.5f, 0.9f, 100.0f, 50.0f, 0.12f, 2.0f, 0.3f, 55.0f, 0.0f, 1.0f, 50.0f, 4.0f },
     };
     const float *const v = start[CLAMP(p->type, DT_FILMHOLDER_MACHINED, DT_FILMHOLDER_FILED_SOFT)];
     GtkWidget *const sliders[] = { g->light, g->light_width, g->gap, g->light_tint, g->wear, g->softness,
-                                   g->corner, g->waviness, g->corner_uneven, g->sides, g->top_bottom };
+                                   g->corner, g->waviness, g->corner_uneven, g->skew, g->sides_uneven, g->shadow,
+                                   g->short_sides, g->long_sides };
     float *const values[] = { &p->light, &p->light_width, &p->gap, &p->light_tint, &p->wear, &p->softness,
-                              &p->corner, &p->waviness, &p->corner_uneven, &p->sides, &p->top_bottom };
+                              &p->corner, &p->waviness, &p->corner_uneven, &p->skew, &p->sides_uneven, &p->shadow,
+                              &p->short_sides, &p->long_sides };
     // all in one step of the history, together with the type
     DT_ENTER_GUI_UPDATE();
     for(size_t i = 0; i < G_N_ELEMENTS(sliders); i++)
     {
-      *values[i] = v[MIN(i, 9)];
+      *values[i] = v[MIN(i, 12)];
       dt_bauhaus_slider_set(sliders[i], *values[i]);
     }
     DT_LEAVE_GUI_UPDATE();
@@ -1539,26 +1734,33 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     gtk_widget_set_visible(g->marks, p->type == DT_FILMHOLDER_MACHINED);
     gtk_widget_set_visible(g->torn, p->type == DT_FILMHOLDER_FILED_CRISP);
     gtk_widget_set_visible(g->specks, p->type == DT_FILMHOLDER_FILED_ROUGH);
-    gtk_widget_set_visible(g->shadow, p->type == DT_FILMHOLDER_FILED_SOFT);
   }
   if(!w || w == g->type || w == g->holder)
     gtk_widget_set_sensitive(g->gap, p->holder && p->type != DT_FILMHOLDER_MACHINED);
   if(!w || w == g->holder)
   {
     // random placement, bow and variant also go for the holes
-    GtkWidget *const widgets[] = { g->type, g->sides, g->top_bottom, g->overlap, g->light,
+    GtkWidget *const widgets[] = { g->type, g->short_sides, g->long_sides, g->overlap, g->light,
                                    g->light_width, g->depth, g->picture_light, g->light_tint, g->wear,
-                                   g->marks, g->torn, g->specks, g->shadow, g->shift_x, g->shift_y,
-                                   g->rotation, g->corner, g->corner_uneven, g->softness, g->waviness,
-                                   g->roughness };
+                                   g->marks, g->torn, g->specks, g->shadow, g->rotation, g->corner,
+                                   g->corner_uneven, g->skew, g->sides_uneven, g->softness,
+                                   g->waviness, g->roughness };
     for(size_t i = 0; i < G_N_ELEMENTS(widgets); i++)
       gtk_widget_set_sensitive(widgets[i], p->holder);
+  }
+  if(!w || w == g->holder || w == g->overlap || w == g->softness || w == g->type)
+  {
+    // the holder moves within the overlap, and every side covers at least the
+    // softness (see _film_edge_setup()), so it may have nowhere to go
+    const gboolean room = p->holder && 2.0f * p->overlap > p->softness;
+    gtk_widget_set_sensitive(g->shift_along, room);
+    gtk_widget_set_sensitive(g->shift_across, room);
   }
   if(!w || w == g->holes || w == g->hole_shape)
   {
     GtkWidget *const widgets[] = { g->hole_shape, g->hole_softness, g->hole_count, g->hole_size,
                                    g->hole_reach, g->hole_offset, g->hole_shift, g->hole_tilt,
-                                   g->hole_light, g->hole_rim };
+                                   g->hole_light, g->hole_rim, g->hole_rough, g->hole_marks };
     for(size_t i = 0; i < G_N_ELEMENTS(widgets); i++)
       gtk_widget_set_sensitive(widgets[i], p->holes);
     gtk_widget_set_sensitive(g->hole_round, p->holes && p->hole_shape != DT_FILMHOLDER_BH);
@@ -1592,10 +1794,11 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->type,
                               _("how the opening was made. also sets sizes and light\n"
                                 "to start from"));
-  g->sides = _film_edge_slider(self, "sides", "%", 2, FALSE,
-                               _("width of the holder left and right"));
-  g->top_bottom = _film_edge_slider(self, "top_bottom", "%", 2, FALSE,
-                                    _("height of the holder above and below"));
+  g->short_sides = _film_edge_slider(self, "short_sides", "%", 2, FALSE,
+                                     _("width of the holder beside the short sides of the photo"));
+  g->long_sides = _film_edge_slider(self, "long_sides", "%", 2, FALSE,
+                                    _("width of the holder along the long sides of the photo.\n"
+                                      "both turn with the camera on vertical photos"));
   g->overlap = _film_edge_slider(self, "overlap", "%", 2, TRUE,
                                  _("how far the holder covers the film"));
   g->gap = _film_edge_slider(self, "gap", "%", 2, TRUE,
@@ -1620,8 +1823,9 @@ void gui_init(dt_iop_module_t *self)
                                       "from yellow toward gray"));
   // only soft holders have one
   g->shadow = _film_edge_slider(self, "shadow", "%", 0, FALSE,
-                                _("how far the shadow of the holder gets into the frame.\n"
-                                  "it gets further in where the holder throws back more light"));
+                                _("the film gets darker towards the holder, which prints lighter.\n"
+                                  "a raised holder has more of it. needs film gate, and never\n"
+                                  "gets to the photo"));
 
   _start_section(self, page, &g->texture_section, "plugins/darkroom/filmholder/expand_texture",
                  C_("section", "texture"));
@@ -1640,10 +1844,12 @@ void gui_init(dt_iop_module_t *self)
 
   _start_section(self, page, &g->place_section, "plugins/darkroom/filmholder/expand_placement",
                  C_("section", "placement"));
-  g->shift_x = _film_edge_slider(self, "shift_x", "%", 0, FALSE,
-                                 _("moves the holder left or right"));
-  g->shift_y = _film_edge_slider(self, "shift_y", "%", 0, FALSE,
-                                 _("moves the holder up or down"));
+  g->shift_along = _film_edge_slider(self, "shift_along", "%", 0, FALSE,
+                                     _("moves the holder left or right, within the overlap.\n"
+                                       "turns with the camera on vertical photos"));
+  g->shift_across = _film_edge_slider(self, "shift_across", "%", 0, FALSE,
+                                      _("moves the holder up or down, within the overlap.\n"
+                                        "turns with the camera on vertical photos"));
   g->rotation = _film_edge_slider(self, "rotation", "°", 2, FALSE,
                                   _("tilts the holder"));
   g->jitter = _film_edge_slider(self, "jitter", "%", 0, FALSE,
@@ -1651,6 +1857,13 @@ void gui_init(dt_iop_module_t *self)
 
   _start_section(self, page, &g->edge_section, "plugins/darkroom/filmholder/expand_edge",
                  C_("section", "edge"));
+  g->skew = _film_edge_slider(self, "skew", "°", 2, FALSE,
+                              _("the opening leans to one side, its corners are not quite square"));
+  g->sides_uneven = _film_edge_slider(self, "sides_uneven", "°", 2, FALSE,
+                                      _("every side has its own angle, like cut by hand. the short\n"
+                                        "sides are up to this far off, the long ones less.\n"
+                                        "they come in for it: a wider frame in film gate gives them\n"
+                                        "room. edge variant picks another set"));
   g->corner = _film_edge_slider(self, "corner", "%", 2, TRUE,
                                 _("roundness of the corners"));
   g->corner_uneven = _film_edge_slider(self, "corner_uneven", "%", 0, FALSE,
@@ -1695,7 +1908,14 @@ void gui_init(dt_iop_module_t *self)
                                     _("light through the holes, and what they throw on the holder.\n"
                                       "more is darker in the print"));
   g->hole_rim = _film_edge_slider(self, "hole_rim", "%", 0, FALSE,
-                                  _("thin light line around the holes"));
+                                  _("thin line where the film was cut. 60% is like on real scans,\n"
+                                    "above that it gets wider"));
+  g->hole_rough = _film_edge_slider(self, "hole_rough", "%", 0, FALSE,
+                                    _("bits of film along the edge, best seen zoomed in.\n"
+                                      "50% is like on real scans"));
+  g->hole_marks = _film_edge_slider(self, "hole_marks", "%", 0, FALSE,
+                                    _("small creases at one corner of the holes, where the\n"
+                                      "camera pulled at the film. 50% is like on real scans"));
 
   self->widget = GTK_WIDGET(g->notebook);
 }

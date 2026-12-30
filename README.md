@@ -67,7 +67,7 @@ streak/motion/halation/bloom stayls inspired by the new LrC update, with more sl
 
 ### film gate
 
-goes before spektrafilm, so the frame is just film that got no light and the simulation does the rest. *fog* lifts the frame and the darkest blacks together. for 120 film theres a *notch* (one round or a double V) and *corner flare*, they turn with the camera on vertical photos.
+goes before spektrafilm, so the frame is just film that got no light and the simulation does the rest. *fog* lifts the frame and the darkest blacks together. for 120 film theres a *notch* (one round or a double V) and *corner flare*. the frame turns with the camera, same in film holder, so one style works for both horizontal and vertical shots.
 
 <img width="331" height="392" alt="image" src="https://github.com/user-attachments/assets/9b2df501-9559-40ba-888b-11547731c967" />
 
@@ -77,6 +77,8 @@ four types to pick from: a *machined* one and three *filed out* ones (*crisp, ro
 + *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
 + *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
 + *film tint* - gives the holder the color of the film, so it doesnt print yellow
++ *frame shadow* - makes the black frame lighter towards the holder
++ *skew*, *uneven sides* - for holders cut by hand, big angles need a wider frame in film gate
 + *imperfections* - uneven light and a fine texture on the holder, so it doesnt look like an overlay
 + *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
 
@@ -86,8 +88,10 @@ four types to pick from: a *machined* one and three *filed out* ones (*crisp, ro
 
 the amounts and sizes are measured from real diy scans. all of it is generated, so it stays sharp at any size and every photo gets its own.
 + *density* - above 0 the dust blocks the light, which prints white from a negative and black on a slide, 50% is like in the scans, 100% is solid. below 0 its the opposite, spots where the emulsion is gone
-+ *larger bits* - flakes and short fibers, 0% leaves only the specks
-+ *scratches* have their own section. they need film gate and stay on its black frame, never on the photo. *color* mixes two kinds - white ones from the back of the film (0%) and blue ones where the film rubbed along the camera before it was developed (100%). *depth* takes the blue ones to violet and then almost white, the way they go through the layers of the film
++ every type of dust has its own slider, 50% is a pretty dirty scan
++ *color spots* - blue marks from pressure on the undeveloped film, only on the black frame
++ *on the black frame* - more or less dust there than on the photo, 3x is what a real scan had
++ *scratches* are only on the black frame, so they need film gate. *color* goes from white to blue ones, *long ones* adds longer and deeper ones
 + you can duplicate it and put the copy before spektrafilm - thats dust that sat on the film when you took the photo, prints dark and gets the grain over it
 
 if film lab measures while theres a lot of dust, the colors can shift - turn the dust off, draw the measure area over the picture, turn the dust back on.

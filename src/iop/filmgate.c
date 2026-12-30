@@ -44,11 +44,11 @@ typedef enum dt_iop_filmgate_notch_t
 
 typedef struct dt_iop_filmgate_params_t
 {
-  float sides;          // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "sides"
-  float top_bottom;     // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "top and bottom"
+  float short_sides;    // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "short sides"
+  float long_sides;     // $MIN: 0.0 $MAX: 10.0 $DEFAULT: 1.5 $DESCRIPTION: "long sides"
   float overlap;        // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.2 $DESCRIPTION: "overlap"
-  float shift_x;        // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "horizontal shift"
-  float shift_y;        // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "vertical shift"
+  float shift_along;    // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "shift along the film"
+  float shift_across;   // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "shift across the film"
   float rotation;       // $MIN: -5.0 $MAX: 5.0 $DEFAULT: 0.0 $DESCRIPTION: "rotation"
   float jitter;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 20.0 $DESCRIPTION: "random placement"
   float corner;         // $MIN: 0.0 $MAX: 5.0 $DEFAULT: 0.3 $DESCRIPTION: "corner radius"
@@ -72,8 +72,8 @@ typedef struct dt_iop_filmgate_global_data_t
 
 typedef struct dt_iop_filmgate_gui_data_t
 {
-  GtkWidget *sides, *top_bottom, *overlap, *fog;
-  GtkWidget *shift_x, *shift_y, *rotation, *jitter;
+  GtkWidget *short_sides, *long_sides, *overlap, *fog;
+  GtkWidget *shift_along, *shift_across, *rotation, *jitter;
   GtkWidget *corner, *softness, *waviness, *roughness, *bow, *variant;
   GtkWidget *notch, *notch_position, *flare;
 } dt_iop_filmgate_gui_data_t;
@@ -88,8 +88,8 @@ int legacy_params(dt_iop_module_t *self,
   // v2 had a frame light at the end, which is film holder's job now
   typedef struct dt_iop_filmgate_params_v1_t
   {
-    float sides, top_bottom, overlap;
-    float shift_x, shift_y, rotation, jitter;
+    float short_sides, long_sides, overlap;
+    float shift_along, shift_across, rotation, jitter;
     float corner, softness, waviness, roughness;
     int variant;
     float fog;
@@ -182,8 +182,8 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_filmgate_params_t *const p = (dt_iop_filmgate_params_t *)p1;
   dt_iop_filmgate_data_t *const d = piece->data;
   d->edge = (dt_film_edge_params_t) {
-    .sides = p->sides, .top_bottom = p->top_bottom, .overlap = p->overlap,
-    .shift_x = p->shift_x, .shift_y = p->shift_y,
+    .short_sides = p->short_sides, .long_sides = p->long_sides, .overlap = p->overlap,
+    .shift_along = p->shift_along, .shift_across = p->shift_across,
     .rotation = p->rotation, .jitter = p->jitter,
     .corner = p->corner, .softness = p->softness,
     .waviness = p->waviness, .roughness = p->roughness, .bow = p->bow,
@@ -399,20 +399,23 @@ void gui_init(dt_iop_module_t *self)
   self->widget = dt_gui_vbox();
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "frame")));
-  g->sides = _film_edge_slider(self, "sides", "%", 2, FALSE,
-                               _("width of the frame left and right"));
-  g->top_bottom = _film_edge_slider(self, "top_bottom", "%", 2, FALSE,
-                                    _("height of the frame above and below"));
+  g->short_sides = _film_edge_slider(self, "short_sides", "%", 2, FALSE,
+                                     _("width of the frame beside the short sides of the photo"));
+  g->long_sides = _film_edge_slider(self, "long_sides", "%", 2, FALSE,
+                                    _("width of the frame along the long sides of the photo.\n"
+                                      "both turn with the camera on vertical photos"));
   g->overlap = _film_edge_slider(self, "overlap", "%", 2, TRUE,
                                  _("how far the frame covers the image"));
   g->fog = _film_edge_slider(self, "fog", "%", 2, TRUE,
                              _("lifts the frame and the darkest blacks together"));
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "placement")));
-  g->shift_x = _film_edge_slider(self, "shift_x", "%", 0, FALSE,
-                                 _("moves the image left or right"));
-  g->shift_y = _film_edge_slider(self, "shift_y", "%", 0, FALSE,
-                                 _("moves the image up or down"));
+  g->shift_along = _film_edge_slider(self, "shift_along", "%", 0, FALSE,
+                                     _("moves the image left or right.\n"
+                                       "turns with the camera on vertical photos"));
+  g->shift_across = _film_edge_slider(self, "shift_across", "%", 0, FALSE,
+                                      _("moves the image up or down.\n"
+                                        "turns with the camera on vertical photos"));
   g->rotation = _film_edge_slider(self, "rotation", "°", 2, FALSE,
                                   _("tilts the frame"));
   g->jitter = _film_edge_slider(self, "jitter", "%", 0, FALSE,
