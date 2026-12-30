@@ -24,6 +24,7 @@
 #include "common/opencl.h"
 #include "common/image_cache.h"
 #include "common/math.h"
+#include "common/noiseprofiles.h"
 #include "common/imagebuf.h"
 #include "common/gaussian.h"
 #include "control/conf.h"
@@ -61,6 +62,7 @@ typedef enum dt_iop_demosaic_method_t
   DT_IOP_DEMOSAIC_VNG4 = 2,  // $DESCRIPTION: "VNG4"
   DT_IOP_DEMOSAIC_RCD = 5,   // $DESCRIPTION: "RCD"
   DT_IOP_DEMOSAIC_LMMSE = 6, // $DESCRIPTION: "LMMSE"
+  DT_IOP_DEMOSAIC_RCD_IGV = 100, // $DESCRIPTION: "RCD + IGV"
   DT_IOP_DEMOSAIC_RCD_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_RCD, // $DESCRIPTION: "RCD (dual)"
   DT_IOP_DEMOSAIC_AMAZE_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_AMAZE, // $DESCRIPTION: "AMaZE (dual)""
   DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME = 3, // $DESCRIPTION: "passthrough (monochrome)"
@@ -91,6 +93,8 @@ static const char *_method_str(const int method)
       return "RCD";
     case DT_IOP_DEMOSAIC_LMMSE:
       return "LMMSE";
+    case DT_IOP_DEMOSAIC_RCD_IGV:
+      return "RCD_IGV";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME:
       return "PASSTHROUGH_MONOCHROME";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR:
@@ -269,6 +273,16 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_lmmse_refine_rb_at_g;
   int kernel_lmmse_refine_rb_at_rb;
   int kernel_lmmse_output;
+  int kernel_igv_init;
+  int kernel_igv_diff;
+  int kernel_igv_chroma;
+  int kernel_igv_diagonal;
+  int kernel_igv_cross;
+  int kernel_igv_output;
+  int kernel_igv_share;
+  int kernel_igv_color;
+  int kernel_igv_shrink;
+  int kernel_igv_blur;
   int kernel_demosaic_box3;
   int kernel_write_blended_dual;
   int gaussian_9x9_mul;
@@ -298,6 +312,8 @@ typedef struct dt_iop_demosaic_data_t
   int cs_iter;
   float cs_center;
   gboolean cs_enabled;
+  float noise_a;
+  float noise_b;
   gboolean dng_gainmap;
 } dt_iop_demosaic_data_t;
 
@@ -345,6 +361,8 @@ void amaze_demosaic(const float *const in,
 #include "iop/demosaicing/dual.c"
 #include "iop/demosaicing/amaze_cl.c"
 #include "iop/demosaicing/lmmse_cl.c"
+#include "iop/demosaicing/igv.c"
+#include "iop/demosaicing/rcd_igv.c"
 
 const char *name()
 {
@@ -662,6 +680,10 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   if(gpu && (method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3))
     avail -= (int64_t)256 * DT_MEGA;
 
+  // RCD + IGV works in bands with buffers of its own
+  if(method == DT_IOP_DEMOSAIC_RCD_IGV)
+    avail -= (int64_t)(gpu ? 22 * 592 : 9 * 1104) * sizeof(float) * width;
+
   int64_t untiled_avail = avail;
   if(dual) untiled_avail -= psize * 5;
 
@@ -691,6 +713,10 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       // tiles, and its passes reach 25 pixels from a tile edge in refine mode
       perpix = gpu ? 8 : 2;
       border = gpu ? 26 : 10;
+      break;
+    case DT_IOP_DEMOSAIC_RCD_IGV:
+      perpix = 2;
+      border = 40;
       break;
     case DT_IOP_DEMOSAIC_PPG:
       perpix = 4;
@@ -1077,6 +1103,11 @@ void process(dt_iop_module_t *self,
           rcd_demosaic(t_out, t_in, width, t_rows, filters, procmax);
         else if(method == DT_IOP_DEMOSAIC_LMMSE)
           lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
+        else if(method == DT_IOP_DEMOSAIC_RCD_IGV)
+        {
+          const dt_iop_roi_t part = { roi_in->x, roi_in->y + first_in, width, t_rows, 1.0f };
+          rcd_igv_demosaic(self, piece, t_out, t_in, &part, filters, procmax);
+        }
         else if(method != DT_IOP_DEMOSAIC_AMAZE)
           demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000);
         else
@@ -1402,6 +1433,11 @@ int process_cl(dt_iop_module_t *self,
         err = process_amaze_cl(self, piece, t_in, t_high, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_LMMSE)
         err = process_lmmse_cl(self, piece, t_in, t_high, iwidth, t_rows, filters, d->lmmse_refine);
+      else if(method == DT_IOP_DEMOSAIC_RCD_IGV)
+      {
+        const dt_iop_roi_t part = { roi_in->x, roi_in->y + first_in, iwidth, t_rows, 1.0f };
+        err = process_rcd_igv_cl(self, piece, t_in, t_high, &part, filters);
+      }
       else if(method == DT_IOP_DEMOSAIC_VNG4 || method == DT_IOP_DEMOSAIC_VNG)
         err = process_vng_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows, filters, 0, FALSE);
       else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
@@ -1604,6 +1640,18 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_lmmse_refine_rb_at_g = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_g");
   gd->kernel_lmmse_refine_rb_at_rb = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_rb");
   gd->kernel_lmmse_output = dt_opencl_create_kernel(lmmse, "lmmse_output");
+  const int igv = 54; // from programs.conf
+  gd->kernel_igv_init = dt_opencl_create_kernel(igv, "igv_init");
+  gd->kernel_igv_diff = dt_opencl_create_kernel(igv, "igv_diff");
+  gd->kernel_igv_chroma = dt_opencl_create_kernel(igv, "igv_chroma");
+  gd->kernel_igv_diagonal = dt_opencl_create_kernel(igv, "igv_diagonal");
+  gd->kernel_igv_cross = dt_opencl_create_kernel(igv, "igv_cross");
+  gd->kernel_igv_output = dt_opencl_create_kernel(igv, "igv_output");
+  gd->kernel_igv_share = dt_opencl_create_kernel(igv, "igv_share");
+  gd->kernel_igv_color = dt_opencl_create_kernel(igv, "igv_color");
+  gd->kernel_igv_shrink = dt_opencl_create_kernel(igv, "igv_shrink");
+  gd->kernel_igv_blur = dt_opencl_create_kernel(igv, "igv_blur");
+
   gd->kernel_demosaic_box3 = dt_opencl_create_kernel(rcd, "demosaic_box3");
   gd->kernel_write_blended_dual  = dt_opencl_create_kernel(rcd, "write_blended_dual");
 
@@ -1691,6 +1739,16 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_lmmse_refine_rb_at_g);
   dt_opencl_free_kernel(gd->kernel_lmmse_refine_rb_at_rb);
   dt_opencl_free_kernel(gd->kernel_lmmse_output);
+  dt_opencl_free_kernel(gd->kernel_igv_init);
+  dt_opencl_free_kernel(gd->kernel_igv_diff);
+  dt_opencl_free_kernel(gd->kernel_igv_chroma);
+  dt_opencl_free_kernel(gd->kernel_igv_diagonal);
+  dt_opencl_free_kernel(gd->kernel_igv_cross);
+  dt_opencl_free_kernel(gd->kernel_igv_output);
+  dt_opencl_free_kernel(gd->kernel_igv_share);
+  dt_opencl_free_kernel(gd->kernel_igv_color);
+  dt_opencl_free_kernel(gd->kernel_igv_shrink);
+  dt_opencl_free_kernel(gd->kernel_igv_blur);
   dt_opencl_free_kernel(gd->kernel_demosaic_box3);
   dt_opencl_free_kernel(gd->kernel_write_blended_dual);
   dt_opencl_free_kernel(gd->gaussian_9x9_mul);
@@ -1775,6 +1833,9 @@ void commit_params(dt_iop_module_t *self,
     d->color_smoothing = DT_DEMOSAIC_SMOOTH_OFF;
 
   d->demosaicing_method = use_method;
+
+  if(use_method == DT_IOP_DEMOSAIC_RCD_IGV)
+    _igv_noise(d, img);
 
   // as some demosaicers don't have OpenCL implementations
   switch(d->demosaicing_method)
@@ -2130,7 +2191,7 @@ void gui_init(dt_iop_module_t *self)
   const int xtranspos = dt_bauhaus_combobox_get_from_value(g->demosaic_method_bayer, DT_DEMOSAIC_XTRANS);
 
   for(int i=0;i<8;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayer, xtranspos);
-  gtk_widget_set_tooltip_text(g->demosaic_method_bayer, _("Bayer sensor demosaicing method, PPG and RCD are fast, AMaZE and LMMSE are slow.\nLMMSE is suited best for high ISO images.\nVNG4 is good in rare cases avoiding maze patterns.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
+  gtk_widget_set_tooltip_text(g->demosaic_method_bayer, _("Bayer sensor demosaicing method, PPG and RCD are fast, AMaZE and LMMSE are slow.\nLMMSE is suited best for high ISO images.\nRCD + IGV takes the brightness from RCD and the colors from IGV, for less moire in fine patterns.\nVNG4 is good in rare cases avoiding maze patterns.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
 
   g->demosaic_method_xtrans = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
   for(int i=0;i<xtranspos;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_xtrans, 0);
@@ -2140,7 +2201,7 @@ void gui_init(dt_iop_module_t *self)
   g->demosaic_method_bayerfour = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
   for(int i=0;i<8;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, xtranspos);
   for(int i=0;i<2;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 0);
-  for(int i=0;i<4;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
+  for(int i=0;i<5;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
   gtk_widget_set_tooltip_text(g->demosaic_method_bayerfour, _("Bayer4 sensor demosaicing methods."));
 
   g->demosaic_method_mono = dt_bauhaus_combobox_from_params(self, "demosaicing_method");

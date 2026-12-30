@@ -5,6 +5,7 @@
 - **depth masks** in the masks panel - an ai model works out whats near and whats far, you pick the range with a slider. needs the model from [dt-depth-models](https://github.com/bazdesh/dt-depth-models)
 - the "none" workflow now uses scene-ref masks
 - **fuzz finder** in retouch - makes sensor dust easy to spot
+- **RCD + IGV** demosaic method - detail from RCD, colors from IGV (taken from [RawTherapee](https://github.com/RawTherapee/RawTherapee)), a lot less moire. also less color noise at high iso. tiny colorful things can get paler, so not really an always on thing
 - **spektrafilm**: major additions, see below
  
 #### new modules
@@ -17,6 +18,7 @@
 - **film holder** - *gimmicky* - based on the film gate module, adds the edge of a scanning holder around the black frame (machined or filed out by hand) with the light that falls on it, plus sprocket holes, should be placed after the negative from spektrafilm, but before film lab
 - **film damage** - *also gimmicky* - the tiny specks of dust you overlook when cleaning a scan, best seen zoomed in, and scratches on the black frame, goes between spektrafilm and film holder
 - **bokeh** - emulates bokeh, very fun when used with the *depth mask*
+- **moire removal** - evens out the false colors in fabric, tiles and so on, use it with a mask. if wide bands of color stay, raise the size
 
 ### spektrafilm additions
 

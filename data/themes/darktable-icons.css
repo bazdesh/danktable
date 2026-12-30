@@ -348,6 +348,11 @@
     background-image: url('../pixmaps/plugins/darkroom/glow.svg');
 }
 
+#iop-panel-icon-moire
+{
+    background-image: url('../pixmaps/plugins/darkroom/moire.svg');
+}
+
 #iop-panel-icon-spektrafilm
 {
     background-image: url('../pixmaps/plugins/darkroom/spektrafilm.svg');
