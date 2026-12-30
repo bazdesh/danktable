@@ -310,9 +310,10 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
     const float at = d->notch_at / 50.0f - 1.0f;
     if(d->notch == 1)
     {
-      // measured on two 6x7 frames: at the bottom, near the right
-      g->notch_edge = !tall ? 3 : d->turned_cw ? 0 : 1;
-      g->notch_at = !tall ? at * g->ax : d->turned_cw ? at * g->ay : -at * g->ay;
+      // measured on two 6x7 frames: at the bottom, near the right. on vertical
+      // photos always on the right, whichever way the camera was turned
+      g->notch_edge = tall ? 1 : 3;
+      g->notch_at = tall ? -at * g->ay : at * g->ax;
       g->notch_half = 0.0098f;
       g->notch_depth = 0.0034f;
       g->notch_gap = 0.0f;
