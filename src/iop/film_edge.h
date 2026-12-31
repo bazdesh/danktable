@@ -43,6 +43,7 @@ typedef struct dt_film_edge_params_t
   gboolean turned_cw;      // which way the camera was turned for a vertical
   float skew;              // how far the short sides lean, in degrees
   float sides_uneven;      // angle of each side on its own, in degrees
+  float nicks;             // where a file slipped, 1 is like on scans
 } dt_film_edge_params_t;
 
 // what film gate keeps for a pipe. film holder reads it to know where the
@@ -66,6 +67,8 @@ typedef struct dt_film_edge_t
   float corners[4];        // left and right at the top, then at the bottom
   float bow;
   float lean[4];           // slope of each side
+  float nicks;             // 0 for none
+  float nick_most;         // the furthest one may go out
   float blur;              // of the small bumps, in lengths of them
   int notch_edge;          // the side with the notch, -1 for none
   float notch_at, notch_half, notch_depth, notch_gap;
@@ -188,6 +191,36 @@ static inline float _lean(const float slope, const float t, const float end)
   return slope * t + fabsf(slope) * end;
 }
 
+// where a file slipped when someone cut the opening by hand, how far the edge
+// goes out at position t along edge e, between -end and end. most of them are on
+// the way into a corner, on scans at 3 to 9% of the long side from it. the
+// corner itself is often not filed as far as the rest
+static inline float _nicks(const uint32_t seed, const int e, const float t, const float end)
+{
+  float out = 0.0f, shelf = 0.0f;
+  for(int k = 0; k < 4; k++)
+  {
+    const uint32_t s = _hash(seed + 0x2c1b3c6dU * (uint32_t)(4 * e + k + 1));
+    if(_cell(0, s) > (k < 2 ? 0.8f : 0.6f)) continue;
+    const float way = k == 0 ? -1.0f : 1.0f;
+    const float at = k < 2 ? way * (end - 0.03f - 0.06f * _cell(1, s))
+                           : (1.4f * _cell(1, s) - 0.7f) * end;
+    const float wide = 0.008f + 0.016f * _cell(2, s) * _cell(3, s);
+    const float deep = (k < 2 ? 1.0f : 0.5f) * (0.0012f + 0.0048f * _cell(4, s) * _cell(5, s));
+    // one of its sides is steeper
+    const float steep = 0.9f * _cell(6, s) - 0.45f;
+    const float d = (t - at) / wide;
+    const float n = CLAMP(1.25f * (1.0f - fabsf(d) / (d > 0.0f ? 1.0f + steep : 1.0f - steep)), 0.0f, 1.0f);
+    out = fmaxf(out, deep * n * n * (3.0f - 2.0f * n));
+    if(k < 2)
+    {
+      const float c = CLAMP((way * (t - at)) / 0.014f, 0.0f, 1.0f);
+      shelf = fmaxf(shelf, 0.0025f * _cell(7, s) * c * c * (3.0f - 2.0f * c));
+    }
+  }
+  return out - shelf;
+}
+
 // how far the edge comes into the opening at position t along edge e
 static inline float _edge(const dt_film_edge_t *const g, const int e, const float t)
 {
@@ -197,6 +230,14 @@ static inline float _edge(const dt_film_edge_t *const g, const int e, const floa
     + g->rough * _wobble(t / FILM_EDGE_ROUGH_LENGTH, 3, g->blur, s ^ 0x5bd1e995U)
     + (e < 2 ? _bow(g->bow, g->ax, t, g->ay) : _bow(g->bow, g->ay, t, g->ax))
     + _lean(g->lean[e], t, e < 2 ? g->ay : g->ax);
+}
+
+// how much further out it is there because of nicks. near is how far the place
+// is outside the edge: from well inside the opening none of them shows
+static inline float _nick(const dt_film_edge_t *const g, const int e, const float t, const float near)
+{
+  if(g->nicks <= 0.0f || near < -0.07f) return 0.0f;
+  return fminf(g->nicks * _nicks(g->seed, e, t, e < 2 ? g->ay : g->ax), g->nick_most);
 }
 
 // distance of (x, y) from the opening's edge, negative inside, all in long
@@ -210,15 +251,19 @@ static inline float _edge_distance(const dt_film_edge_t *const g, const float x,
   const float clear = g->reach + g->corner + g->soft;
   if(fabsf(u) < g->ax - clear && fabsf(v) < g->ay - clear) return -1.0f;
 
-  const float left = -g->ax + _edge(g, 0, v);
-  const float right = g->ax - _edge(g, 1, v);
-  const float top = -g->ay + _edge(g, 2, u);
-  const float bottom = g->ay - _edge(g, 3, u);
+  float left = _edge(g, 0, v) - g->ax - u;
+  float right = _edge(g, 1, v) - g->ax + u;
+  float top = _edge(g, 2, u) - g->ay - v;
+  float bottom = _edge(g, 3, u) - g->ay + v;
+  left -= _nick(g, 0, v, left);
+  right -= _nick(g, 1, v, right);
+  top -= _nick(g, 2, u, top);
+  bottom -= _nick(g, 3, u, bottom);
 
   // a rectangle with rounded corners
   const float corner = g->corners[(v > 0.0f ? 2 : 0) + (u > 0.0f ? 1 : 0)];
-  const float qx = fmaxf(left - u, u - right) + corner;
-  const float qy = fmaxf(top - v, v - bottom) + corner;
+  const float qx = fmaxf(left, right) + corner;
+  const float qy = fmaxf(top, bottom) + corner;
   const float ox = fmaxf(qx, 0.0f), oy = fmaxf(qy, 0.0f);
   return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - corner;
 }
@@ -372,6 +417,9 @@ static inline void _film_edge_setup(const dt_film_edge_params_t *const d,
     most = fmaxf(most, 2.0f * fabsf(g->lean[e]) * (e < 2 ? g->ay : g->ax));
   }
   g->reach += most;
+  g->nicks = d->nicks;
+  g->nick_most = 1.0f;
+  g->reach += 0.0025f * d->nicks;
   g->corner = 0.0f;
   for(int k = 0; k < 4; k++)
   {

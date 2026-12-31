@@ -77,11 +77,14 @@ goes before spektrafilm, so the frame is just film that got no light and the sim
 
 four types to pick from: a *machined* one and three *filed out* ones (*crisp, rough, soft*), all made to look like real scans. picking a type also sets the sizes and light to start from. with film gate on, nothing in this module touches the picture itself, only whats around it.
 + *thickness* - the holder is a couple mm of material, so you see its wall, the upper edge is more out of focus than the lower one and each side catches the light a bit differently
++ *second edge* - real holders are two plates with the film in between, this adds the edge of the other one
 + *picture light* - the holder is lit through the film, so it picks up the colors of the picture next to it
 + *film tint* - gives the holder the color of the film, so it doesnt print yellow
 + *frame shadow* - makes the black frame lighter towards the holder
 + *skew*, *uneven sides* - for holders cut by hand, big angles need a wider frame in film gate
 + *imperfections* - uneven light and a fine texture on the holder, so it doesnt look like an overlay
++ *nicks* - where the file slipped, mostly near the corners
++ *edge lines* - thin lines next to the film, machined only
 + *sprocket holes* have their own tab - three real shapes, 8 per frame for 35mm, they also throw light on the holder. you can turn the holder off and keep only the holes
 
 <img width="439" height="478" alt="image" src="https://github.com/user-attachments/assets/ccb8d216-941b-4b26-a9f1-734dc4ed581c" />

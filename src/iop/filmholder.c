@@ -34,7 +34,7 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
-DT_MODULE_INTROSPECTION(12, dt_iop_filmholder_params_t)
+DT_MODULE_INTROSPECTION(13, dt_iop_filmholder_params_t)
 
 typedef enum dt_iop_filmholder_shape_t
 {
@@ -90,7 +90,7 @@ typedef struct dt_iop_filmholder_params_t
   float picture_light;  // $MIN: 0.0 $MAX: 200.0 $DEFAULT: 100.0 $DESCRIPTION: "picture light"
   // one more for each type, 50% is about like on scans
   float marks;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "tool marks"
-  float torn;           // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "torn patches"
+  float nicks;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "nicks"
   float specks;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "specks"
   float shadow;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 15.0 $DESCRIPTION: "frame shadow"
   float flaws;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "imperfections"
@@ -98,6 +98,9 @@ typedef struct dt_iop_filmholder_params_t
   float sides_uneven;   // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.3 $DESCRIPTION: "uneven sides"
   float hole_rough;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "ragged edge"
   float hole_marks;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "tooth marks"
+  float second;         // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.0 $DESCRIPTION: "second edge"
+  float second_gap;     // $MIN: 0.0 $MAX: 3.0 $DEFAULT: 0.8 $DESCRIPTION: "distance"
+  float lines;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "edge lines"
 } dt_iop_filmholder_params_t;
 
 typedef dt_iop_filmholder_params_t dt_iop_filmholder_data_t;
@@ -111,9 +114,9 @@ typedef struct dt_iop_filmholder_gui_data_t
 {
   GtkNotebook *notebook;
   dt_gui_collapsible_section_t light_section, texture_section, place_section, edge_section;
-  GtkWidget *holder, *type, *short_sides, *long_sides, *overlap, *gap, *depth;
+  GtkWidget *holder, *type, *short_sides, *long_sides, *overlap, *gap, *second, *second_gap, *depth;
   GtkWidget *light, *light_width, *picture_light, *light_tint, *shadow;
-  GtkWidget *wear, *marks, *torn, *specks, *flaws;
+  GtkWidget *wear, *marks, *lines, *nicks, *specks, *flaws;
   GtkWidget *shift_along, *shift_across, *rotation, *jitter;
   GtkWidget *corner, *corner_uneven, *skew, *sides_uneven, *softness, *waviness, *roughness, *bow, *variant;
   GtkWidget *holes, *hole_shape, *hole_round, *hole_softness, *hole_count, *hole_size;
@@ -144,7 +147,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version < 1 || old_version > 11) return 1;
+  if(old_version < 1 || old_version > 12) return 1;
   dt_iop_filmholder_params_t *n = calloc(1, sizeof(dt_iop_filmholder_params_t));
   if(!n) return 1;
   // each version added something at the end: v2 the size of the holes, v3 the
@@ -153,7 +156,8 @@ int legacy_params(dt_iop_module_t *self,
   // v7 the light from the picture, v8 one setting for each type,
   // v9 the imperfections, v10 the angles of the sides,
   // v11 the ragged edge of the holes and the marks next to them. v12 gave every
-  // type a frame shadow, only the matte one had it before
+  // type a frame shadow, only the matte one had it before. v13 brought the second
+  // edge, lines for machined holders, and nicks for all filed ones
   const size_t size[] = { offsetof(dt_iop_filmholder_params_t, hole_size),
                           offsetof(dt_iop_filmholder_params_t, light_tint),
                           offsetof(dt_iop_filmholder_params_t, type),
@@ -164,19 +168,22 @@ int legacy_params(dt_iop_module_t *self,
                           offsetof(dt_iop_filmholder_params_t, flaws),
                           offsetof(dt_iop_filmholder_params_t, skew),
                           offsetof(dt_iop_filmholder_params_t, hole_rough),
-                          sizeof(dt_iop_filmholder_params_t) };
+                          offsetof(dt_iop_filmholder_params_t, second),
+                          offsetof(dt_iop_filmholder_params_t, second) };
   n->hole_size = 100.0f;
   memcpy(n, old_params, size[old_version - 1]);
-  if(old_version < 8) n->marks = n->torn = n->specks = n->shadow = 50.0f;
+  if(old_version < 8) n->marks = n->nicks = n->specks = n->shadow = 50.0f;
   if(n->type != DT_FILMHOLDER_MACHINED)
   {
     if(old_version < 5) n->corner_uneven = 55.0f;
     if(old_version < 6) n->depth = 50.0f;
   }
-  if(n->type != DT_FILMHOLDER_FILED_SOFT) n->shadow = 0.0f;
+  if(old_version < 12 && n->type != DT_FILMHOLDER_FILED_SOFT) n->shadow = 0.0f;
+  if(n->type == DT_FILMHOLDER_FILED_SOFT) n->nicks = 0.0f;
+  n->second_gap = 0.8f;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filmholder_params_t);
-  *new_version = 12;
+  *new_version = 13;
   return 0;
 }
 
@@ -300,6 +307,7 @@ static void _setup(const dt_dev_pixelpipe_iop_t *const piece,
     .corner = d->corner, .softness = d->softness,
     .corner_uneven = d->corner_uneven,
     .skew = d->skew, .sides_uneven = d->sides_uneven,
+    .nicks = d->type == DT_FILMHOLDER_MACHINED ? 0.0f : 0.02f * d->nicks,
     .waviness = d->waviness, .roughness = d->roughness, .bow = d->bow,
     .variant = d->variant, .salt = 0x51ed270bU, .shift_opening = TRUE,
     .turned_cw = dt_image_orientation(&piece->pipe->image) == ORIENTATION_ROTATE_CW_90_DEG };
@@ -307,6 +315,9 @@ static void _setup(const dt_dev_pixelpipe_iop_t *const piece,
   // without a holder the opening is far bigger than the film
   if(!d->holder) g->ax = g->ay = 100.0f;
   else if(d->type == DT_FILMHOLDER_FILED_SOFT) g->reach += SHADOW_REACH;
+  // without film gate there is no clear film around the picture to show in them
+  if(_picture_share(piece) > 0.999f)
+    g->nick_most = fmaxf(fminf(fminf(g->over[0], g->over[1]), fminf(g->over[2], g->over[3])) - g->soft, 0.0f);
 
   // softness is the holder out of focus, so the small bumps go with it
   g->blur = g->soft / FILM_EDGE_ROUGH_LENGTH;
@@ -372,7 +383,7 @@ void modify_roi_in(dt_iop_module_t *self,
   _film_edge_roi_in(&g, piece, roi_out, roi_in);
 
   const dt_iop_filmholder_data_t *const d = piece->data;
-  if(!_needs_view(d)) return;
+  if(!_needs_view(d) && g.nicks <= 0.0f) return;
   dt_film_edge_grid_t m;
   _film_edge_grid(&g, piece, roi_out->scale, &m);
   const float x0 = (roi_out->x - m.ox - m.cx) * m.to_l;
@@ -381,7 +392,8 @@ void modify_roi_in(dt_iop_module_t *self,
   const float clear = g.reach + g.corner + g.soft + 0.02f;
   if(x0 > clear - g.ax && x1 < g.ax - clear && y0 > clear - g.ay && y1 < g.ay - clear) return;
 
-  const int more = (int)ceilf(VIEW_REACH * 1.1f * _plate_height(d) / m.to_l);
+  const float need = _needs_view(d) ? VIEW_REACH * 1.1f * _plate_height(d) : 0.013f;
+  const int more = (int)ceilf(need / m.to_l);
   const int left = MAX(0, roi_in->x - more), top = MAX(0, roi_in->y - more);
   roi_in->width = MIN(m.pw, roi_in->x + roi_in->width + more) - left;
   roi_in->height = MIN(m.ph, roi_in->y + roi_in->height + more) - top;
@@ -493,9 +505,12 @@ typedef struct dt_film_shine_t
 {
   int type;
   float light, width, gap, wear, pixel, soft, depth;
+  float second, second_gap;  // width of the other plate's edge, and how far from this one
   float own;               // the setting of this type, 1 is like on scans
+  float lines, off;        // a polished edge, and how much wider it is on this side
   float ax, ay;            // half the size of the opening
   float gain[3], bend[3];  // tint of the light, and how it changes with it
+  float film[4], film_bend[4];  // the same for light that went through the film
   float base;              // green light through the clear film
   uint32_t seed;
 } dt_film_shine_t;
@@ -515,8 +530,11 @@ static void _shine_setup(const dt_iop_filmholder_data_t *const d,
   s->width = d->light_width / 100.0f;
   s->gap = d->type == DT_FILMHOLDER_MACHINED ? 0.0f : d->gap / 100.0f;
   s->wear = d->wear / 100.0f;
-  s->own = 0.02f * (d->type == DT_FILMHOLDER_FILED_CRISP ? d->torn
-                    : d->type == DT_FILMHOLDER_FILED_ROUGH ? d->specks
+  s->second = d->type == DT_FILMHOLDER_MACHINED ? 0.0f : d->second / 100.0f;
+  s->second_gap = d->second_gap / 100.0f;
+  s->lines = d->type == DT_FILMHOLDER_MACHINED ? 0.02f * d->lines : 0.0f;
+  s->off = 0.0f;
+  s->own = 0.02f * (d->type == DT_FILMHOLDER_FILED_ROUGH ? d->specks
                     : d->type == DT_FILMHOLDER_FILED_SOFT ? d->shadow : d->marks);
   s->pixel = pixel;
   s->soft = g->soft;
@@ -554,35 +572,46 @@ static inline int _facing(const dt_film_edge_t *const g, const float x, const fl
 // closer to the lens: seen from there they are never quite one above the
 // other, and each side shows more or less of the wall and catches its own light
 static inline void _look_at(const dt_film_shine_t *const s, const dt_film_edge_t *const g,
-                            const float x, const float y,
-                            float *const gap, float *const width, float *const light)
+                            const float x, const float y, dt_film_shine_t *const here)
 {
-  *gap = s->gap;
-  *width = s->width;
-  *light = s->light;
-  if(s->depth <= 0.0f) return;
+  if(s->depth <= 0.0f && s->second <= 0.0f && s->lines <= 0.0f) return;
 
   float u, v, fx, fy;
   const int k = _facing(g, x, y, &u, &v, &fx, &fy);
   const float round = 4.0f * fx * fx * fy * fy;
 
   const uint32_t seed = s->seed + 0x6a09e667U;
-  float lean[6];
-  for(int i = 0; i < 6; i++)
+  float lean[8];
+  for(int i = 0; i < 8; i++)
   {
     // never close to 0, or both edges would line up after all
-    const float c = 2.0f * _cell(i, seed) - 1.0f;
+    const float c = 2.0f * _cell(i < 6 ? i : i + 10, seed) - 1.0f;
     lean[i] = c < 0.0f ? 0.5f * c - 0.5f : 0.5f * c + 0.5f;
   }
+  // the two plates never lie quite one above the other
+  here->second_gap *= 1.0f + 0.7f * (lean[6] * fx + lean[7] * fy);
+  here->off = 0.35f * (lean[6] * fx + lean[7] * fy);
+  if(s->depth <= 0.0f) return;
+
   const float turn = (2.0f * _cell(6, seed) - 1.0f) * (u * fy - v * fx) / g->ax;
   const float own = 2.0f * _cell(8 + k, seed) - 1.0f;
   const float own2 = 2.0f * _cell(12 + k, seed) - 1.0f;
 
-  *gap *= fmaxf(1.0f + s->depth * (1.2f * (lean[0] * fx + lean[1] * fy) + 0.6f * turn + 1.0f * round * own), 0.0f);
+  here->gap *= fmaxf(1.0f + s->depth * (1.2f * (lean[0] * fx + lean[1] * fy) + 0.6f * turn + 1.0f * round * own), 0.0f);
   // more of the walls that are further from the middle
-  *width *= fmaxf(1.0f + s->depth * (0.5f * (fx * fx - fy * fy) + 0.7f * (lean[2] * fx + lean[3] * fy)
-                                     + 0.4f * round * own2), 0.25f);
-  *light *= exp2f(s->depth * 1.2f * (lean[4] * fx + lean[5] * fy));
+  here->width *= fmaxf(1.0f + s->depth * (0.5f * (fx * fx - fy * fy) + 0.7f * (lean[2] * fx + lean[3] * fy)
+                                          + 0.4f * round * own2), 0.25f);
+  here->light *= exp2f(s->depth * 1.2f * (lean[4] * fx + lean[5] * fy));
+}
+
+// how far a nick goes out at (x, y)
+static inline float _nick_at(const dt_film_edge_t *const g, const float x, const float y)
+{
+  if(g->nicks <= 0.0f) return 0.0f;
+  float u, v, fx, fy;
+  _facing(g, x, y, &u, &v, &fx, &fy);
+  return g->nicks * ((fx == 0.0f ? 0.0f : fx * fx * _nicks(g->seed, u > 0.0f ? 1 : 0, v, g->ay))
+                     + (fy == 0.0f ? 0.0f : fy * fy * _nicks(g->seed, v > 0.0f ? 3 : 2, u, g->ax)));
 }
 
 // soft random patches from 0 to 1, two layers
@@ -668,6 +697,32 @@ static inline float _shine(const dt_film_shine_t *const s,
   return sum / BLUR_POINTS;
 }
 
+// a machined wall that was polished: the plate below the film reflects light
+// through it, an even strip next to the film and then thin lines side by side
+// that get weaker, one for each cut of the tool. measured on two 6x7 scans
+#define FILM_LINES 5
+static inline float _edge_lines(const dt_film_shine_t *const s, const float x, const float y, const float dist)
+{
+  // place and light of each, next to the strip
+  static const float at[FILM_LINES] = { -0.45f, 0.07f, 0.35f, 0.85f, 1.45f };
+  static const float much[FILM_LINES] = { 0.10f, 0.28f, 0.26f, 0.20f, 0.14f };
+  const float strip = 0.0045f * (1.0f + s->off);
+  if(s->lines <= 0.0f || dist <= -s->soft || dist > 4.0f * strip) return 0.0f;
+  const float blur = sqrtf(0.25f * s->soft * s->soft + 1.5f * s->pixel * s->pixel + 0.0002f * 0.0002f);
+  const float along = _patches(x / 0.06f, y / 0.06f, 0.0f, s->seed + 21U) - 0.5f;
+  const float over = dist / strip + 0.12f * along - 1.0f;
+  float light = 0.16f * _fade(over, 2.0f * blur / strip)
+    + 0.05f * expf(-1.3f * fmaxf(over, 0.0f)) * (1.0f - _fade(over, 2.0f * blur / strip));
+  const float line = 0.00035f, wide = sqrtf(line * line + blur * blur);
+  for(int k = 0; k < FILM_LINES; k++)
+  {
+    const float own = _cell(k, s->seed + 23U) - 0.5f;
+    const float d = strip * (over - at[k] - 0.12f * own) / wide;
+    light += (1.0f + own) * much[k] * line / wide * expf(-d * d);
+  }
+  return 0.1845f * s->lines * light * exp2f(1.2f * along) * _fade(over - 2.2f, 1.2f);
+}
+
 // smooth random values from 0 to 1, one layer
 static inline float _grain(const float x, const float y, const uint32_t seed)
 {
@@ -692,25 +747,6 @@ static inline float _strokes(const float along, const float across, const float 
   return 0.65f * _grain(p, q, seed) + 0.35f * _grain(2.3f * p, 2.1f * q, seed + 1U);
 }
 
-// a file that slipped tears out grains: up to 1 on a grain, 0 in between
-static inline float _pebbles(const float x, const float y, const uint32_t seed)
-{
-  const float fx = floorf(x), fy = floorf(y);
-  float best = 0.0f;
-  for(int j = -1; j <= 1; j++)
-    for(int i = -1; i <= 1; i++)
-    {
-      const int cx = (int)fx + i, cy = (int)fy + j;
-      const uint32_t row = _hash((uint32_t)cy * 0x85ebca6bU ^ seed);
-      const float dx = cx + _cell(cx, row) - x;
-      const float dy = cy + _cell(cx, row + 1U) - y;
-      const float size = 0.30f + 0.50f * _cell(cx, row + 2U);
-      const float shine = 0.5f + 0.5f * _cell(cx, row + 3U);
-      best = fmaxf(best, shine * (1.0f - _fade(size - sqrtf(dx * dx + 1.8f * dy * dy), 0.25f)));
-    }
-  return best;
-}
-
 // points across a round blur of 1, denser towards its middle, each standing
 // for as much light
 #define ROUND_POINTS 24
@@ -724,112 +760,118 @@ static const float _round_point[ROUND_POINTS][2] =
     { 0.6107f, -0.5724f }, { -0.0399f, 0.9469f }, { -0.6263f, -0.7203f },
     { 1.0562f, 0.1748f }, { -0.9642f, 0.7054f }, { 0.3077f, -1.3244f } };
 
-// light left by strokes that change their angle every now and then, when the
-// file was held differently. where one stretch ends the next one fades in.
-// steps is how much darker a stroke is than the metal between them
-static inline float _filed(const gboolean crisp, const float along, const float across,
-                           const float slow, const float steps, const float blur, const uint32_t seed)
+// marks of a file from 0 to 1: straight, side by side and at one angle, until
+// the file was held differently. where one stretch ends the next one fades in.
+// some stretches were cut nearly across, and some the other way
+static inline float _file_marks(const float along, const float across, const float slant, const float turn,
+                                const float thick, const float length, const uint32_t seed)
 {
-  const float turn = (along + 0.7f * across) / (crisp ? 0.055f : 0.12f);
-  const float start = floorf(turn);
-  const float in = CLAMP((turn - start) / 0.12f, 0.0f, 1.0f);
-  const float focus = _in_focus(blur / (crisp ? 0.0013f : 0.0014f));
-  // the light of all strokes together, which is what a blur leaves
-  const float metal = CLAMP(crisp ? 0.26f + 0.46f * slow : 0.84f + 0.80f * slow, 0.0f, 1.0f);
-  const float even = metal + (1.0f - metal) * exp2f(-steps);
+  const float part = (along + 0.4f * across) / 0.16f;
+  const float start = floorf(part);
+  const float in = CLAMP((part - start) / 0.06f, 0.0f, 1.0f);
   float sum = 0.0f;
   for(int k = in < 1.0f ? 1 : 0; k >= 0; k--)
   {
     const int grip = (int)start - k;
-    const float share = k ? 1.0f - in : in;
-    const float lean = _cell(grip, seed + 9U);
-    const uint32_t marks = seed + 10U + 7U * (uint32_t)grip;
-    float stroke;
-    if(crisp)
-    {
-      const float angle = (_cell(grip, seed + 8U) < 0.5f ? -1.0f : 1.0f) * (0.12f + 0.24f * lean);
-      const float v = _strokes(along, across, angle, 0.0013f, 0.012f, marks);
-      stroke = 1.0f - _fade(v - 0.44f - 0.30f * slow, 0.26f);
-    }
-    else
-    {
-      const float v = _strokes(along, across, 0.15f + 0.70f * lean, 0.0011f, 0.0045f, marks);
-      stroke = 1.0f - _fade(v - 0.70f - 0.45f * slow, 0.09f);
-    }
-    sum += share * (even + (exp2f(-steps * stroke) - even) * focus);
+    const float held = _cell(grip, seed + 9U);
+    const float angle = (_cell(grip, seed + 8U) < 0.25f ? -1.0f : 1.0f)
+      * (_cell(grip, seed + 7U) < 0.15f ? 1.1f + 0.3f * held : slant + turn * held);
+    sum += (k ? 1.0f - in : in) * _strokes(along, across, angle, thick, length, seed + 10U + 7U * (uint32_t)grip);
   }
   return sum;
 }
 
-// the same for an opening someone filed out to show the edge of the film: the
-// holder lies flat on the film first (the gap), then comes the filed wall. all
-// of it is out of focus by the softness, and as the wall leads away from the
-// film, more and more so. nothing shines through these holders, the wall only
-// reflects, each in its way (guessed from scans):
-// crisp: shiny plastic, glints that get weaker away from the film
-// rough: glossy and dark, lit mostly from the sprocket holes, with a pale gap
-// soft: matte, an even glow
-// hole is how much of a sprocket hole lies below the gap, spill how much light
-// from the holes falls on the wall
-static inline float _shine_filed(const dt_film_shine_t *const s,
-                                 const float x, const float y, const float dist,
-                                 const float hole, const float spill)
+// the filed walls of an opening. a holder is two plates with the film between
+// them. they were clamped together and filed in one go, so the same nicks are on
+// both, but in use they never lie quite one above the other. nothing shines
+// through them, the walls only reflect (all measured on scans):
+// lower: below the film and in focus. nearly as bright as the clear film, with
+//   thin dull scratches, less light further away from the film
+// upper: above the film, more and more out of focus. bright strokes that fade
+// matte: no marks to see, an even glow
+typedef enum dt_film_look_t
 {
-  const float share = 1.0f - _fade(dist, s->soft);
-  if(share <= 0.0f) return 0.0f;
+  DT_FILM_WALL_LOWER,
+  DT_FILM_WALL_UPPER,
+  DT_FILM_WALL_MATTE,
+} dt_film_look_t;
 
-  const gboolean crisp = s->type == DT_FILMHOLDER_FILED_CRISP;
-  const gboolean rough = s->type == DT_FILMHOLDER_FILED_ROUGH;
-  // a lens that is open wider blurs what lies further away sooner. on the
-  // shiny one the marks are closer to the focus than the edge
-  const float base = crisp ? 0.30f * s->soft : s->soft;
-  const float deep = crisp ? 0.40f * s->soft : (rough ? 2.2f : 3.6f) * sqrtf(0.0015f * s->soft) + 0.6f * s->soft;
+typedef struct dt_film_wall_t
+{
+  dt_film_look_t look;
+  float start, width;      // from the edge of the opening
+  float light;
+  float ledge;             // light under the holder before the wall
+  gboolean gloss;          // black in the print, with chips in it
+  float specks;
+  uint32_t seed;
+} dt_film_wall_t;
+
+// how wide the wall is at (x, y). nick is 1 where the file slipped
+static inline float _wall_width(const dt_film_shine_t *const s, const dt_film_wall_t *const w,
+                                const float x, const float y, const float nick, const float blur)
+{
+  float width = 1.0f;
+  if(w->look == DT_FILM_WALL_MATTE)
+    width += s->wear * (0.4f * (_patches(x / 0.015f, y / 0.015f, blur / 0.015f, w->seed) - 0.5f)
+                        + 1.0f * (_patches(x / 0.10f, y / 0.10f, blur / 0.10f, w->seed + 6U) - 0.5f));
+  else
+  {
+    const gboolean lower = w->look == DT_FILM_WALL_LOWER;
+    const float tooth = lower ? 0.0022f : 0.0045f;
+    width += (lower ? 0.5f : 0.2f) * nick
+      + s->wear * (1.6f * (_patches(x / 0.08f, y / 0.08f, blur / 0.08f, w->seed + 6U) - 0.5f)
+                   + 0.7f * (_patches(x / 0.014f, y / 0.014f, blur / 0.014f, w->seed) - 0.5f)
+                   + (lower ? 0.5f : 0.25f) * (_patches(x / tooth, y / tooth, blur / tooth, w->seed + 7U) - 0.5f));
+  }
+  return w->width * fmaxf(width, 0.15f);
+}
+
+// light from one wall at (x, y), dist away from the film. spill is how much
+// light from the sprocket holes falls on it. past until the other plate is in
+// front of it
+static inline float _wall(const dt_film_shine_t *const s, const dt_film_wall_t *const w,
+                          const float x, const float y, const float dist,
+                          const float nick, const float spill, const float until)
+{
+  const gboolean lower = w->look == DT_FILM_WALL_LOWER;
+  // a lens that is open wider blurs what lies further away sooner. the lower
+  // plate lies on the film
+  const float base = lower ? 0.30f * s->soft : s->soft;
+  const float deep = lower ? 0.40f * s->soft
+    : (w->look == DT_FILM_WALL_MATTE ? 3.6f : w->gloss ? 1.4f : 2.2f) * sqrtf(0.0015f * s->soft) + 0.6f * s->soft;
   const float high = 2.0f * s->depth * deep;
-  if(s->width <= 0.0f || dist > 1.6f * s->gap + 5.0f * s->width + 2.0f * (s->soft + high) + 2.0f * s->pixel)
-    return share * LEAST_LIGHT;
+  if(w->width <= 0.0f || dist > 1.1f * w->start + 5.0f * w->width + 2.0f * (s->soft + high) + 2.0f * s->pixel)
+    return LEAST_LIGHT;
 
   const float px = 1.5f * s->pixel;
-  const uint32_t seed = s->seed + 0x51ed27U * (uint32_t)s->type;
-
-  const float near = _patches(x / 0.05f, y / 0.05f, 0.0f, seed + 5U);
-  const float gap = s->gap * (0.75f + 0.5f * near);
-
   // the lower edge of the wall is about as sharp as the film
-  const float spread = base + high * CLAMP((dist - gap) / s->width, 0.0f, 1.3f);
+  const float spread = base + high * CLAMP((dist - w->start) / w->width, 0.0f, 1.3f);
   const float blur = sqrtf(spread * spread + px * px);
-
-  // where the wall ends: a file never cuts straight
-  const float often = 0.57f - 0.25f * (s->own - 1.0f);
-  const float slip = crisp
-    ? s->wear * fminf(8.0f * s->own, 1.0f) * 0.43f / (1.0f - often)
-      * fmaxf(_patches(x / 0.09f, y / 0.09f, 0.0f, seed) - often, 0.0f) : 0.0f;
-  float width = 1.0f;
-  if(crisp)
-    width += 9.0f * slip
-      + s->wear * (1.2f * (_patches(x / 0.03f, y / 0.03f, blur / 0.03f, seed + 6U) - 0.6f)
-                   + 0.5f * (_patches(x / 0.006f, y / 0.006f, blur / 0.006f, seed + 7U) - 0.5f));
-  else if(rough)
-    width += s->wear * (0.6f * (_patches(x / 0.007f, y / 0.007f, blur / 0.007f, seed) - 0.5f)
-                        + 1.0f * (_patches(x / 0.05f, y / 0.05f, blur / 0.05f, seed + 6U) - 0.5f));
-  else
-    width += s->wear * (0.4f * (_patches(x / 0.015f, y / 0.015f, blur / 0.015f, seed) - 0.5f)
-                        + 1.0f * (_patches(x / 0.10f, y / 0.10f, blur / 0.10f, seed + 6U) - 0.5f));
-  const float end = gap + s->width * fmaxf(width, 0.15f);
+  const float end = fminf(w->start + _wall_width(s, w, x, y, nick, blur), until);
   // nothing of the wall gets blurred this far
-  if(dist > end + 1.5f * spread + fmaxf(0.5f * spread, px)) return share * LEAST_LIGHT;
+  if(dist > end + 1.5f * spread + fmaxf(fmaxf(0.5f * spread, px), 0.2f * w->width)) return LEAST_LIGHT;
 
+  // without a gap the wall goes on below the film. it must not fade in on top of
+  // the film fading out, that would leave a thin line with less light
+  const float apart = CLAMP(w->start / (s->soft + fmaxf(0.5f * spread, px)), 0.0f, 1.0f);
+  // or comes back this far, and there is no light before it
+  if(apart >= 1.0f && w->ledge <= 0.0f
+     && dist < w->start - 1.4f * spread - fmaxf(0.5f * spread, px)) return LEAST_LIGHT;
+
+  const uint32_t seed = w->seed;
   const float slow = _patches(x / 0.04f, y / 0.04f, 0.0f, seed + 3U) - 0.5f;
-  const float torn = CLAMP(12.0f * slip, 0.0f, 1.0f);
-  const float light = s->light * (rough ? 1.2f + 3.2f * spill : 1.0f + 2.5f * spill);
+  const float pale = CLAMP(5.0f * (_patches(x / 0.05f, y / 0.05f, 0.0f, seed + 19U) - 0.52f), 0.0f, 1.0f);
   // glossy walls are lit more evenly close to the holes
-  const float steps = s->wear * (rough ? (6.5f - 3.9f * fminf(spill, 1.0f)) * fminf(2.0f * s->own, 1.0f) : 5.6f);
-  const float ledge = s->light * (crisp ? 0.18f * hole : rough ? 0.11f + 0.40f * hole : 0.11f * hole);
+  const float steps = s->wear * (w->look == DT_FILM_WALL_UPPER ? 1.0f - 0.6f * fminf(spill, 1.0f) : 1.0f);
 
   // the blur mixes light from all around. details finer than the distance
   // between its points average out before
   const float fine = sqrtf(0.3f * spread * spread + px * px);
   const float edge = fmaxf(0.5f * spread, px);
-  const float rim_width = sqrtf(0.0144f * s->width * s->width + edge * edge);
+  // the upper plate has no clear end, it gets out of the light
+  const float last = w->look == DT_FILM_WALL_UPPER ? fmaxf(edge, (w->gloss ? 0.05f : 0.15f) * w->width) : edge;
+  const float rim_width = sqrtf(0.0144f * w->width * w->width + edge * edge);
 
   // the marks follow the side they are on, both sides meet in the corner
   const float side = _fade(fabsf(x) - s->ax - fabsf(y) + s->ay, 0.008f);
@@ -841,61 +883,107 @@ static inline float _shine_filed(const dt_film_shine_t *const s,
     const float along = k ? y : x;
     // some light gets under the holder too, most of it through sprocket holes
     const float rub = (_strokes(along, dist, 0.9f, 0.0030f, 0.020f, seed + 13U) - 0.5f) * _in_focus(blur / 0.0030f);
-    const float lip = ledge * exp2f(3.0f * s->wear * rub);
+    const float lip = w->ledge * exp2f(2.0f * s->wear * rub);
     for(int n = 0; n < ROUND_POINTS; n++)
     {
       const float t = along + spread * _round_point[n][0];
       const float at = dist + spread * _round_point[n][1];
-      const float across = at - gap;
-      const float covered = _fade(across, edge);
+      const float across = at - w->start;
+      const float covered = apart * _fade(across, edge);
       const float under = LEAST_LIGHT + lip * covered;
-      const float lit = (1.0f - covered) * _fade(at - end, edge);
+      const float lit = (1.0f - covered) * _fade(at - end, last);
       if(lit <= 0.0f)
       {
         sum += part * under;
         continue;
       }
 
-      // light on the wall. bare spots throw none of it at the scanner
-      float wall;
-      if(crisp)
+      // light on the wall in stops
+      const float up = CLAMP(across / fmaxf(end - w->start, 1e-6f), 0.0f, 1.0f);
+      float stops;
+      if(lower)
       {
-        // fainter and finer marks below the others
-        const float w = (_strokes(t, across, 0.15f, 0.0007f, 0.005f, seed + 14U) - 0.5f) * _in_focus(fine / 0.0007f);
-        wall = 0.0f;
-        if(torn < 1.0f)
-          wall += (1.0f - torn) * exp2f(-0.7f * steps * w) * _filed(TRUE, t, across, slow, steps, fine, seed);
-        if(torn > 0.0f)
+        const float marks = _file_marks(t, across, 0.10f, 0.50f, 0.0008f, 0.012f, seed);
+        // thin scratches that throw none of the light at the lens, and what a
+        // blur leaves of them
+        const float thin = 0.14f + (1.0f - _fade(marks - 0.64f, 0.12f) - 0.14f) * _in_focus(fine / 0.0008f);
+        const float faint = (_strokes(t, across, 0.25f, 0.0006f, 0.008f, seed + 14U) - 0.5f) * _in_focus(fine / 0.0006f);
+        const float grit = _patches(t / 0.0013f, across / 0.0010f, fine / 0.0010f, seed + 16U) - 0.5f;
+        stops = steps * (1.6f + 3.0f * slow - 4.5f * thin * (1.0f - nick) + 3.5f * faint + 2.5f * grit - 2.0f * up * up);
+        if(nick > 0.0f)
         {
-          const float grain = 0.33f + (_pebbles(t / 0.0021f, across / 0.0021f, seed + 11U) - 0.33f)
-            * _in_focus(fine / 0.0021f) + 0.6f * w;
-          // the torn part is dark along both of its edges, more or less
-          const float dark = _fade(fminf(across, end - at) - 0.0010f - 0.0020f * w, 0.0012f);
-          wall += torn * exp2f(-steps * (0.95f + 1.0f * near) * grain * (1.0f - 0.8f * dark));
+          // the metal is crumpled there, and paler where grains came out
+          const float fold = _patches(t / 0.0026f, across / 0.0019f, 0.0f, seed + 12U) - 0.5f;
+          stops -= steps * nick * (1.0f + pale) * 4.0f
+            * (0.45f + (_fade(fabsf(fold) - 0.03f * pale, 0.06f) - 0.45f) * _in_focus(fine / 0.0010f))
+            + steps * nick * 1.5f * pale;
         }
-        wall *= exp2f(s->wear * (1.7f + 3.0f * slow - 2.4f * CLAMP(across / (end - gap), 0.0f, 1.0f)));
       }
-      else if(rough)
+      else if(w->look == DT_FILM_WALL_UPPER)
       {
-        // dull specks come in clumps, more of them further up
+        const float marks = _file_marks(t, across, 0.35f, 0.45f, w->gloss ? 0.0011f : 0.0015f,
+                                        w->gloss ? 0.0090f : 0.0065f, seed) - 0.5f;
         const float clump = _patches(t / 0.013f, across / 0.006f, fine / 0.006f, seed + 12U) - 0.5f;
-        const float high_up = CLAMP(across / s->width, 0.0f, 1.0f);
-        wall = _filed(FALSE, t, across, slow + s->own * (1.2f * clump - 0.35f * high_up)
-                                       - 0.15f * fmaxf(s->own - 1.0f, 0.0f), steps, fine, seed)
-          * exp2f(s->wear * (0.5f + 3.0f * slow + 3.0f * s->own * high_up * clump));
+        // burrs, most of them along its lower edge
+        const float burr = _patches(t / 0.0019f, across / 0.0024f, fine / 0.0019f, seed + 15U) - 0.5f;
+        if(w->gloss)
+        {
+          const float chips = 1.0f - _fade(marks + 0.9f * w->specks * clump - 0.24f, 0.09f);
+          stops = steps * (1.6f + 3.0f * slow + nick + 3.0f * burr - 1.5f * up
+                           - 7.0f * (0.10f + (chips - 0.10f) * _in_focus(fine / 0.0015f)));
+        }
+        else
+          stops = steps * (0.3f + 10.0f * (1.0f - 0.4f * up) * marks * _in_focus(fine / 0.0015f) + 4.0f * slow + 1.2f * nick
+                           + (3.0f + 6.0f * fmaxf(1.0f - 4.0f * up, 0.0f)) * burr
+                           + 5.0f * w->specks * (0.3f + 0.7f * up) * clump - 2.2f * up);
       }
       else
-        wall = exp2f(s->wear * (0.8f * (_strokes(t, across, 1.25f, 0.0050f, 0.015f, seed + 10U) - 0.5f) * _in_focus(fine / 0.0050f)
-                                + 1.5f * slow
-                                + 1.2f * (_patches(t / 0.012f, across / 0.012f, fine / 0.012f, seed + 12U) - 0.5f)));
+        stops = steps * (0.8f * (_strokes(t, across, 1.25f, 0.0050f, 0.015f, seed + 10U) - 0.5f) * _in_focus(fine / 0.0050f)
+                         + 1.5f * slow
+                         + 1.2f * (_patches(t / 0.012f, across / 0.012f, fine / 0.012f, seed + 12U) - 0.5f));
       // the lower edge catches the most light, less and less gets further up
-      const float up = CLAMP(across / (end - gap), 0.0f, 1.0f);
       const float rim = across / rim_width;
-      wall *= light * exp2f(s->depth * 1.2f * (0.12f * s->width / rim_width * expf(-rim * rim) - (crisp ? 0.0f : up)));
-      sum += part * (under + fmaxf(wall - under, 0.0f) * lit);
+      stops += s->depth * 1.2f * (0.12f * w->width / rim_width * expf(-rim * rim) - (lower ? 0.0f : up));
+      sum += part * (under + fmaxf(w->light * exp2f(stops) - under, 0.0f) * lit);
     }
   }
-  return share * sum / ROUND_POINTS;
+  return sum / ROUND_POINTS;
+}
+
+// the walls of a filed holder at (x, y). hole is how much of a sprocket hole
+// lies below the gap, spill how much light from the holes falls on the walls
+static inline float _shine_filed(const dt_film_shine_t *const s,
+                                 const float x, const float y, const float dist, const float out,
+                                 const float hole, const float spill)
+{
+  const float share = 1.0f - _fade(dist, s->soft);
+  if(share <= 0.0f) return 0.0f;
+
+  const gboolean crisp = s->type == DT_FILMHOLDER_FILED_CRISP;
+  const gboolean rough = s->type == DT_FILMHOLDER_FILED_ROUGH;
+  const uint32_t seed = s->seed + 0x51ed27U * (uint32_t)s->type;
+  const float nick = CLAMP(out / 0.0020f, 0.0f, 1.0f);
+  const float near = _patches(x / 0.05f, y / 0.05f, 0.0f, seed + 5U);
+
+  // the one that the settings are for, and the other plate
+  dt_film_wall_t own = { .look = crisp ? DT_FILM_WALL_LOWER : rough ? DT_FILM_WALL_UPPER : DT_FILM_WALL_MATTE,
+                         .start = s->gap * (0.75f + 0.5f * near), .width = s->width,
+                         .light = s->light * (rough ? 0.8f + 5.0f * spill * spill : 1.0f + 2.5f * spill),
+                         .ledge = s->light * (crisp ? 0.18f * hole : rough ? 0.07f + 0.44f * hole : 0.11f * hole),
+                         .gloss = rough, .specks = s->own, .seed = seed };
+  if(s->second <= 0.0f) return share * _wall(s, &own, x, y, dist, nick, spill, 10.0f);
+
+  dt_film_wall_t other = { .look = crisp ? DT_FILM_WALL_UPPER : DT_FILM_WALL_LOWER,
+                           .width = s->second, .light = s->light * (crisp ? 0.4f : 1.0f) * (1.0f + 2.5f * spill),
+                           .specks = 0.5f, .seed = seed + 0x35a7bdU };
+  if(crisp)
+    other.start = own.start + s->width + s->second_gap * (0.85f + 0.3f * near);
+  else
+    own.start += s->second;
+  // the upper plate hides the lower one
+  const float a = _wall(s, &own, x, y, dist, nick, spill, crisp ? other.start : 10.0f);
+  const float b = _wall(s, &other, x, y, dist, nick, spill, crisp ? 10.0f : own.start);
+  return share * (a + b - LEAST_LIGHT);
 }
 
 // how much light is left on the film right before the edge of a matte holder:
@@ -1217,6 +1305,12 @@ static void _tint_setup(const dt_iop_filmholder_data_t *const d,
     s->gain[c] = powf(w->clear[c] / w->clear[1], tint);
     s->bend[c] = usual->bend[c] * tint * color;
   }
+  for(int c = 0; c < 3; c++)
+  {
+    s->film[c] = w->clear[c] / w->clear[1];
+    s->film_bend[c] = usual->bend[c] * color;
+  }
+  s->film[3] = s->film_bend[3] = 0.0f;
   s->base = w->clear[1];
 }
 
@@ -1344,6 +1438,13 @@ static inline void _view_at(const dt_film_view_t *const w, const float *const vi
   }
 }
 
+// where the wall starts that the settings are for. the edge of the lower plate
+// comes before the gap
+static inline float _wall_start(const dt_film_shine_t *const s)
+{
+  return s->gap + (s->type == DT_FILMHOLDER_FILED_CRISP ? 0.0f : s->second);
+}
+
 // how the light on the holder changes against light through clear film only.
 // the wall sees the border first and more of the picture further up. light
 // from the sprocket holes is white and comes on top of that, so close to them
@@ -1357,7 +1458,8 @@ static inline void _from_picture(const dt_film_shine_t *const s, const dt_film_e
   float u, v, fx, fy;
   _facing(g, x, y, &u, &v, &fx, &fy);
   const float nx = g->cs * fx - g->sn * fy, ny = g->sn * fx + g->cs * fy;
-  const float up = CLAMP((dist - s->gap) / fmaxf(s->width, 1e-6f), 0.0f, 1.2f);
+  const float start = _wall_start(s);
+  const float up = CLAMP((dist - start) / fmaxf(s->width, 1e-6f), 0.0f, 1.2f);
   const float high = w->plate * (0.1f + 0.9f * up);
   const float out = fmaxf(dist, 0.0f);
 
@@ -1375,15 +1477,31 @@ static inline void _from_picture(const dt_film_shine_t *const s, const dt_film_e
 
   // the same shares of light as in _shine() and _shine_filed()
   const gboolean rough = s->type == DT_FILMHOLDER_FILED_ROUGH;
-  const float wall = CLAMP((dist - s->gap) / fmaxf(0.2f * s->width, 1e-6f) + 0.5f, 0.0f, 1.0f);
-  const float film = rough ? 0.11f + (1.2f - 0.11f) * wall
+  const float wall = CLAMP((dist - start) / fmaxf(0.2f * s->width, 1e-6f) + 0.5f, 0.0f, 1.0f);
+  const float film = rough ? 0.07f + (0.8f - 0.07f) * wall
                            : s->type == DT_FILMHOLDER_MACHINED ? 1.0f : 0.02f + 0.98f * wall;
-  const float hole = rough ? 0.40f * through * (1.0f - wall) + 3.2f * spill * wall
+  const float hole = rough ? 0.44f * through * (1.0f - wall) + 5.0f * spill * spill * wall
                            : 2.5f * (through * (1.0f - wall) + spill * wall);
   for(int c = 0; c < 3; c++)
   {
     const float seen = light[c] / (VIEW_POINTS * usual * w->clear[c]);
     change[c] = powf(CLAMP((film * seen + hole) / (film + hole), 0.02f, 4.0f), w->amount);
+  }
+  if(s->type == DT_FILMHOLDER_MACHINED) return;
+
+  // on scans of filed ones much of the color is lost: the light has been back
+  // and forth between the plates. the lower one gets most of it straight from
+  // the lamp
+  const gboolean crisp = s->type == DT_FILMHOLDER_FILED_CRISP;
+  const gboolean lower = crisp ? s->second <= 0.0f || dist < s->gap + s->width + 0.5f * s->second_gap
+                               : s->second > 0.0f && dist < s->second + 0.5f * s->gap;
+  const float gray = 0.25f * change[0] + 0.6f * change[1] + 0.15f * change[2];
+  const float bright = powf(gray, lower ? 0.35f : 0.6f);
+  for(int c = 0; c < 3; c++)
+  {
+    // film that only gets denser changes a little in color too, and prints gray
+    const float dense = powf(gray, s->film_bend[c]);
+    change[c] = bright * powf(bright, s->film_bend[c]) * powf(change[c] / (gray * dense), lower ? 0.12f : 0.22f);
   }
 }
 
@@ -1448,14 +1566,13 @@ void process(dt_iop_module_t *self,
   for(int j = 0; j < oh; j++)
   {
     const int py = roi_out->y + j - m.oy;  // row in the scaled picture
-    const int iy = py - roi_in->y;
-    const gboolean row_in = iy >= 0 && iy < roi_in->height;
+    const int row = py - roi_in->y;
     const float y = (py + 0.5f - m.cy) * m.to_l;
     float *const o = out + (size_t)j * ow * 4;
     for(int i = 0; i < ow; i++)
     {
       const int px = roi_out->x + i - m.ox;
-      const int ix = px - roi_in->x;
+      int ix = px - roi_in->x, iy = row;
       float *const op = o + (size_t)i * 4;
       const float x = (px + 0.5f - m.cx) * m.to_l;
 
@@ -1475,16 +1592,16 @@ void process(dt_iop_module_t *self,
       // the corners, where the marks change sides, move with the lean
       here.ax -= _lean(g.lean[x > 0.0f ? 1 : 0], y, g.ay);
       here.ay -= _lean(g.lean[y > 0.0f ? 3 : 2], x, g.ax);
-      if(dist > -0.05f) _look_at(&l, &g, x, y, &here.gap, &here.width, &here.light);
+      if(dist > -0.05f) _look_at(&l, &g, x, y, &here);
 
       // right at the film the holder shows through the holes. on the wall it is
       // their light that falls on it
-      const float high = (dist - here.gap) / fmaxf(l.width, 1e-6f);
+      const float high = (dist - _wall_start(&here)) / fmaxf(l.width, 1e-6f);
       // before the wall the film lies on the holder and is in focus
       glow = hole + (glow - hole) * CLAMP(10.0f * high + 1.0f, 0.0f, 1.0f);
       const float through = h.light * glow;
       // without holes the light comes from all around
-      float bare = glow, spill = l.type == DT_FILMHOLDER_FILED_ROUGH ? 0.6f : 0.0f;
+      float bare = glow, spill = l.type == DT_FILMHOLDER_FILED_ROUGH ? 0.3f : 0.0f;
       if(h.on)
       {
         spill = through;
@@ -1498,13 +1615,21 @@ void process(dt_iop_module_t *self,
         }
       }
       // past the film there is only the holder
-      const gboolean inside = row_in && ix >= 0 && ix < roi_in->width;
+      gboolean inside = ix >= 0 && ix < roi_in->width && iy >= 0 && iy < roi_in->height;
+      if(!inside && dist < g.soft && g.nicks > 0.0f)
+      {
+        // a nick shows some more of the film, which goes on like it ends here
+        ix = CLAMP(ix < 0 ? -1 - ix : ix >= roi_in->width ? 2 * roi_in->width - 1 - ix : ix, 0, roi_in->width - 1);
+        iy = CLAMP(iy < 0 ? -1 - iy : iy >= roi_in->height ? 2 * roi_in->height - 1 - iy : iy, 0, roi_in->height - 1);
+        inside = TRUE;
+      }
       const float a = inside ? _fade(dist, g.soft) : 0.0f;
       const float away = inside ? _to_picture(&frame, x, y) : 1.0f;
       const float off = CLAMP(away / 0.0025f, 0.0f, 1.0f);
 
       const float all = l.type == DT_FILMHOLDER_MACHINED ? _shine(&here, x, y, dist, spill)
-                                                         : _shine_filed(&here, x, y, dist, through, spill);
+                                                         : _shine_filed(&here, x, y, dist, _nick_at(&g, x, y),
+                                                                        through, spill);
       float shine[3];
       _tint(&l, all, 1.0f - a, bare, shine);
       // the least light stays, or this could get below it
@@ -1514,6 +1639,15 @@ void process(dt_iop_module_t *self,
         float change[3];
         _from_picture(&here, &g, &m, &w, view, x, y, dist, through, h.on ? spill : 0.0f, change);
         for(int c = 0; c < 3; c++) shine[c] *= 1.0f + (change[c] - 1.0f) * (1.0f - least / all);
+      }
+      if(l.lines > 0.0f)
+      {
+        const float lines = (1.0f - a) * _edge_lines(&here, x, y, dist);
+        // the same wall gives the rest of the light, so that loses its yellow too
+        const float gray = fminf(l.lines, 1.0f);
+        for(int c = 0; c < 3; c++)
+          shine[c] = shine[c] * powf(l.film[c] / l.gain[c], gray)
+            + (lines > 0.0f ? lines * l.film[c] * powf(lines / l.base, l.film_bend[c]) : 0.0f);
       }
 
       float left[3] = { 1.0f, 1.0f, 1.0f };
@@ -1537,7 +1671,7 @@ void process(dt_iop_module_t *self,
         {
           float u, v, fx, fy;
           _facing(&g, x, y, &u, &v, &fx, &fy);
-          const float to = here.gap + 0.6f * here.width;
+          const float to = _wall_start(&here) + 0.6f * here.width;
           _from_picture(&here, &g, &m, &w, view, x + (g.cs * fx - g.sn * fy) * (to - dist),
                         y + (g.sn * fx + g.cs * fy) * (to - dist), to, 0.0f,
                         h.on ? h.light * _hole_fan(&h, x, y, 0.5f * w.plate) : 0.0f, back);
@@ -1602,6 +1736,7 @@ int process_cl(dt_iop_module_t *self,
   const float fan = _fan_share(&l);
   const float shade_reach = _shade_reach(d), shade_in = _shade_in(shade_reach);
   const float clear = g.reach + g.corner + g.soft;
+  const float nicks[2] = { g.nicks, g.nick_most };
   const float gate_clear = frame.gate.reach + frame.gate.corner + frame.gate.soft;
 
   const int devid = piece->pipe->devid;
@@ -1645,7 +1780,8 @@ int process_cl(dt_iop_module_t *self,
      CLARRAY(4, g.over), CLARG(g.wav), CLARG(g.rough), CLARG(g.bow),
      CLARRAY(4, g.lean), CLARRAY(4, g.corners), CLARG(g.soft), CLARG(clear), CLARG(g.seed),
      CLARG(l.type), CLARG(l.light), CLARG(l.width), CLARG(l.gap), CLARG(l.depth), CLARG(fan),
-     CLARG(l.wear), CLARG(l.own), CLARG(l.seed),
+     CLARG(l.wear), CLARG(l.own), CLARG(l.second), CLARG(l.second_gap), CLARG(l.lines),
+     CLARRAY(2, nicks), CLARRAY(4, l.film), CLARRAY(4, l.film_bend), CLARG(l.seed),
      CLARG(l.gain[0]), CLARG(l.gain[1]), CLARG(l.gain[2]),
      CLARG(l.bend[0]), CLARG(l.bend[1]), CLARG(l.bend[2]),
      CLARG(h.on), CLARG(h.along_x), CLARG(h.half), CLARG(h.end),
@@ -1705,26 +1841,26 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(w == g->type)
   {
     // sizes and light like on scans with such a holder, to start from
-    static const float start[][13] = {
+    static const float start[][16] = {
       // light, width, gap, tint, wear, softness, corner, waviness, uneven corners,
-      // skew, uneven sides, frame shadow, size
-      { 7.0f, 0.5f, 0.0f, 0.0f, 50.0f, 0.12f, 1.5f, 0.15f, 0.0f, 0.0f, 0.3f, 15.0f, 0.8f },
-      { 90.0f, 0.9f, 0.0f, 100.0f, 60.0f, 0.12f, 3.0f, 0.4f, 55.0f, 0.4f, 0.2f, 0.0f, 3.0f },
-      { 100.0f, 1.6f, 0.9f, 100.0f, 60.0f, 0.04f, 2.5f, 0.3f, 55.0f, 0.0f, 0.8f, 0.0f, 4.0f },
-      { 70.0f, 1.5f, 0.9f, 100.0f, 50.0f, 0.12f, 2.0f, 0.3f, 55.0f, 0.0f, 1.0f, 50.0f, 4.0f },
+      // skew, uneven sides, frame shadow, nicks, second edge, its distance, size
+      { 7.0f, 0.5f, 0.0f, 0.0f, 50.0f, 0.12f, 1.5f, 0.15f, 0.0f, 0.0f, 0.3f, 15.0f, 50.0f, 0.0f, 0.8f, 0.8f },
+      { 90.0f, 0.7f, 0.0f, 100.0f, 60.0f, 0.06f, 2.5f, 0.3f, 55.0f, 0.4f, 0.2f, 0.0f, 50.0f, 1.0f, 1.2f, 4.0f },
+      { 100.0f, 1.6f, 0.9f, 100.0f, 60.0f, 0.04f, 2.5f, 0.3f, 55.0f, 0.0f, 0.8f, 0.0f, 50.0f, 0.0f, 0.8f, 4.0f },
+      { 70.0f, 1.5f, 0.9f, 100.0f, 50.0f, 0.12f, 2.0f, 0.3f, 55.0f, 0.0f, 1.0f, 50.0f, 25.0f, 0.0f, 0.8f, 4.0f },
     };
     const float *const v = start[CLAMP(p->type, DT_FILMHOLDER_MACHINED, DT_FILMHOLDER_FILED_SOFT)];
     GtkWidget *const sliders[] = { g->light, g->light_width, g->gap, g->light_tint, g->wear, g->softness,
                                    g->corner, g->waviness, g->corner_uneven, g->skew, g->sides_uneven, g->shadow,
-                                   g->short_sides, g->long_sides };
+                                   g->nicks, g->second, g->second_gap, g->short_sides, g->long_sides };
     float *const values[] = { &p->light, &p->light_width, &p->gap, &p->light_tint, &p->wear, &p->softness,
                               &p->corner, &p->waviness, &p->corner_uneven, &p->skew, &p->sides_uneven, &p->shadow,
-                              &p->short_sides, &p->long_sides };
+                              &p->nicks, &p->second, &p->second_gap, &p->short_sides, &p->long_sides };
     // all in one step of the history, together with the type
     DT_ENTER_GUI_UPDATE();
     for(size_t i = 0; i < G_N_ELEMENTS(sliders); i++)
     {
-      *values[i] = v[MIN(i, 12)];
+      *values[i] = v[MIN(i, 15)];
       dt_bauhaus_slider_set(sliders[i], *values[i]);
     }
     DT_LEAVE_GUI_UPDATE();
@@ -1732,17 +1868,25 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   if(!w || w == g->type)
   {
     gtk_widget_set_visible(g->marks, p->type == DT_FILMHOLDER_MACHINED);
-    gtk_widget_set_visible(g->torn, p->type == DT_FILMHOLDER_FILED_CRISP);
+    gtk_widget_set_visible(g->lines, p->type == DT_FILMHOLDER_MACHINED);
+    gtk_widget_set_visible(g->nicks, p->type != DT_FILMHOLDER_MACHINED);
+    // the gap of the others is what lies between the edges
+    gtk_widget_set_visible(g->second_gap, p->type == DT_FILMHOLDER_FILED_CRISP);
     gtk_widget_set_visible(g->specks, p->type == DT_FILMHOLDER_FILED_ROUGH);
   }
   if(!w || w == g->type || w == g->holder)
+  {
     gtk_widget_set_sensitive(g->gap, p->holder && p->type != DT_FILMHOLDER_MACHINED);
+    gtk_widget_set_sensitive(g->second, p->holder && p->type != DT_FILMHOLDER_MACHINED);
+  }
+  if(!w || w == g->holder || w == g->type || w == g->second)
+    gtk_widget_set_sensitive(g->second_gap, p->holder && p->second > 0.0f);
   if(!w || w == g->holder)
   {
     // random placement, bow and variant also go for the holes
     GtkWidget *const widgets[] = { g->type, g->short_sides, g->long_sides, g->overlap, g->light,
                                    g->light_width, g->depth, g->picture_light, g->light_tint, g->wear,
-                                   g->marks, g->torn, g->specks, g->shadow, g->rotation, g->corner,
+                                   g->marks, g->lines, g->nicks, g->specks, g->shadow, g->rotation, g->corner,
                                    g->corner_uneven, g->skew, g->sides_uneven, g->softness,
                                    g->waviness, g->roughness };
     for(size_t i = 0; i < G_N_ELEMENTS(widgets); i++)
@@ -1803,6 +1947,11 @@ void gui_init(dt_iop_module_t *self)
                                  _("how far the holder covers the film"));
   g->gap = _film_edge_slider(self, "gap", "%", 2, TRUE,
                              _("white line between the film and the filed edge"));
+  g->second = _film_edge_slider(self, "second", "%", 2, TRUE,
+                                _("width of the edge of the other plate: crisp gets one\n"
+                                  "further out, rough and soft one right at the film"));
+  g->second_gap = _film_edge_slider(self, "second_gap", "%", 2, TRUE,
+                                    _("white line between the two edges"));
   g->depth = _film_edge_slider(self, "depth", "%", 0, FALSE,
                                _("how thick the holder is. its upper edge moves away\n"
                                  "from the lower one and gets more out of focus"));
@@ -1834,9 +1983,12 @@ void gui_init(dt_iop_module_t *self)
   // only the one of the current type shows
   g->marks = _film_edge_slider(self, "marks", "%", 0, FALSE,
                                _("fine lines along the edge from how it was made"));
-  g->torn = _film_edge_slider(self, "torn", "%", 0, FALSE,
-                              _("where the file slipped and tore out grains:\n"
-                                "more is more often"));
+  g->nicks = _film_edge_slider(self, "nicks", "%", 0, FALSE,
+                              _("where the file slipped, mostly near the corners.\n"
+                                "more is deeper. edge variant picks another set"));
+  g->lines = _film_edge_slider(self, "lines", "%", 0, FALSE,
+                               _("gray strip and thin lines next to the film, like on\n"
+                                 "a polished holder. 50% is like on real scans"));
   g->specks = _film_edge_slider(self, "specks", "%", 0, FALSE,
                                 _("dull specks on the wall and how much they clump"));
   g->flaws = _film_edge_slider(self, "flaws", "%", 0, FALSE,
