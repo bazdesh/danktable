@@ -27,6 +27,7 @@ now it also comes with new features/sliders - *luma grain and sparkle* (allows y
 + *camera colors* - the film sees the raw sensor colors instead of the input profile, great for led stage lights. uses measured data of 52 cameras ([rawtoaces-data](https://github.com/AcademySoftwareFoundation/rawtoaces-data)), needs color calibration off
 + *scan with* - scan the negative with a camera (white led, halogen, rgb led) or a lab/cinema scanner instead of the default daylight. only without print paper, measure again in film lab after changing it
 + *scene light* - shoot tungsten film in daylight, or daylight film under bulbs
++ *blue sky* - gives blues the spectrum of real skylight (CIE daylight data) instead of a blue surface. same color, but the film sees less red in it, so skies come out deeper. only for arctic and athanor, blue clothes change too
 
 <img width="346" height="470" alt="image" src="https://github.com/user-attachments/assets/291db4bc-95ff-4f6e-8438-d5de89a08951" /><img width="346" height="652" alt="image" src="https://github.com/user-attachments/assets/b622ba13-d081-46f4-a776-8921d820ab99" />
 

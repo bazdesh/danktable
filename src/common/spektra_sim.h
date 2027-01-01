@@ -527,6 +527,9 @@ typedef struct sf_sim_params_t
   /* [dt] the light on the scene in K. The film stays balanced for its own, so
      any other light leaves a color cast. 0 = the film's own light */
   double scene_light;           /* 0 */
+  /* [dt] how much of the blues is taken for sky instead of for something blue,
+     0 to 1, for tables of surfaces */
+  double sky;                   /* 0 */
   /* [su] SettingsParams.apply_hanatos2025_adaptation_bandwidth /
    * ..._adaptation_surface: the two halves of the hanatos2025 sensitivity
    * adaptation, both applied in sf_sim_build() and both skipped for a profile

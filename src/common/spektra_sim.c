@@ -370,6 +370,7 @@ struct sf_sim_t
   float raw_scale_f;
   int tc_n;
   double *tc_lut;    /* tc_n*tc_n*3 raw CMY exposure (double) */
+  float *sky_spectra;  /* [dt] only while the simulation is built */
   float *tc_lut_f;   /* float copy — halves cache footprint, enables fast path */
 
   /* precomputed float inverses (avoid div per pixel in hot loops) */
@@ -1686,6 +1687,7 @@ void sf_sim_params_defaults(sf_sim_params_t *p)
   memset(p, 0, sizeof(*p));
   p->exposure_comp_ev = 0.0;
   p->scene_light = 0.0;
+  p->sky = 0.0;
   p->couplers_active = true;
   p->scan_black_correction = p->scan_white_correction = true;
   p->scan_black_level = 0.01;
@@ -3527,14 +3529,12 @@ static double light_brightness(const double *light,
   return sum;
 }
 
-/* a light of some color temperature: a glowing filament up to 4000 K, daylight
-   from 5000 K, and from one to the other in between, as the lighting standards
-   do it. Equally bright at any temperature */
-static void light_of_kelvin(const sf_pack_t *pack,
-                            const double kelvin,
-                            double out[SF_NWL])
+/* the three parts any daylight is mixed from, the blue of a clear sky too, as the
+   CIE measured them */
+static void daylight_parts(const sf_pack_t *pack,
+                           double parts[3][SF_NWL])
 {
-  /* the CIE's measured daylight and how it varies, every 10 nm from 380 nm */
+  /* every 10 nm from 380 nm */
   static const double day[3][41]
       = { { 63.4,  65.8,  94.8,  104.8, 105.9, 96.8,  113.9, 125.6, 125.5, 121.3, 121.3,
             113.5, 113.1, 110.8, 106.5, 108.8, 105.3, 104.4, 100.0, 96.0,  95.1,  89.1,
@@ -3548,6 +3548,22 @@ static void light_of_kelvin(const sf_pack_t *pack,
             -1.8,  -1.5,  -1.3,  -1.2,  -1.0,  -0.5,  -0.3,  0.0,   0.2,   0.5,   2.1,
             3.2,   4.1,   4.7,   5.1,   6.7,   7.3,   8.6,   9.8,   10.2,  8.3,   9.6,
             8.5,   7.0,   7.6,   8.0,   6.7,   5.2,   7.4,   6.8 } };
+  for(int l = 0; l < SF_NWL; l++)
+  {
+    const double at = CLAMP((pack->wavelengths[l] - 380.0) / 10.0, 0.0, 40.0);
+    const int i = MIN((int)at, 39);
+    const double f = at - i;
+    for(int k = 0; k < 3; k++) parts[k][l] = (1.0 - f) * day[k][i] + f * day[k][i + 1];
+  }
+}
+
+/* a light of some color temperature: a glowing filament up to 4000 K, daylight
+   from 5000 K, and from one to the other in between, as the lighting standards
+   do it. Equally bright at any temperature */
+static void light_of_kelvin(const sf_pack_t *pack,
+                            const double kelvin,
+                            double out[SF_NWL])
+{
   const double t = 1000.0 / fmax(kelvin, 4000.0);
   const double x = t >= 1.0 / 7.0
                        ? ((-4.6070 * t + 2.9678) * t + 0.09911) * t + 0.244063
@@ -3556,23 +3572,114 @@ static void light_of_kelvin(const sf_pack_t *pack,
   const double m = 0.0241 + 0.2562 * x - 0.7341 * y;
   const double m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m;
   const double m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m;
-  double filament[SF_NWL], daylight[SF_NWL];
+  double filament[SF_NWL], daylight[SF_NWL], parts[3][SF_NWL];
+  daylight_parts(pack, parts);
   for(int l = 0; l < SF_NWL; l++)
   {
     const double nm = pack->wavelengths[l];
     filament[l] = pow(nm / 560.0, -5.0) / (exp(1.4388e7 / (nm * kelvin)) - 1.0);
-    const double at = CLAMP((nm - 380.0) / 10.0, 0.0, 40.0);
-    const int i = MIN((int)at, 39);
-    const double f = at - i;
-    double d[3];
-    for(int k = 0; k < 3; k++) d[k] = (1.0 - f) * day[k][i] + f * day[k][i + 1];
-    daylight[l] = d[0] + m1 * d[1] + m2 * d[2];
+    daylight[l] = parts[0][l] + m1 * parts[1][l] + m2 * parts[2][l];
   }
   const double share = CLAMP((kelvin - 4000.0) / 1000.0, 0.0, 1.0);
   const double k_day = share / light_brightness(daylight, pack->cmfs);
   const double k_filament = (1.0 - share) / light_brightness(filament, pack->cmfs);
   for(int l = 0; l < SF_NWL; l++)
     out[l] = k_day * daylight[l] + k_filament * filament[l];
+}
+
+static void xy_to_uv(double uv[2],
+                     const double xy[2])
+{
+  const double d = -2.0 * xy[0] + 12.0 * xy[1] + 3.0;
+  uv[0] = 4.0 * xy[0] / d;
+  uv[1] = 9.0 * xy[1] / d;
+}
+
+static double smooth_step(const double from,
+                          const double to,
+                          const double v)
+{
+  const double t = CLAMP((v - from) / (to - from), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+/* [dt] a copy of the upsampling table whose blues are the light of a clear sky
+   instead of something painted blue. Both are the same color to the eye, but the
+   sky sends the film less red. Every color keeps its value. Only for tables of
+   surfaces: the others already take blue for light */
+static float *sky_spectra(const sf_pack_t *pack,
+                          const sf_table_t *table,
+                          const double amount)
+{
+  const double *d65 = g_hash_table_lookup(pack->illuminants, "D65");
+  const size_t cells = (size_t)table->tc_n * table->tc_n;
+  float *out = malloc(cells * SF_NWL * sizeof(float));
+  if(!out || !d65)
+  {
+    free(out);
+    return NULL;
+  }
+  memcpy(out, table->spectra, cells * SF_NWL * sizeof(float));
+
+  /* daylight's parts as the table would store them, and the color of each */
+  double parts[3][SF_NWL], colors[9] = { 0.0 }, to_parts[9];
+  daylight_parts(pack, parts);
+  for(int k = 0; k < 3; k++)
+    for(int l = 0; l < SF_NWL; l++)
+    {
+      for(int c = 0; c < 3; c++) colors[c * 3 + k] += parts[k][l] * pack->cmfs[l][c];
+      parts[k][l] /= d65[l];
+    }
+  if(!mat3_inv(to_parts, colors))
+  {
+    free(out);
+    return NULL;
+  }
+
+  /* the way from white to the bluest daylight, where a clear sky lies */
+  double white_xy[2], white[2], blue[2];
+  illuminant_xy_from_spd(white_xy, d65, pack->cmfs);
+  const double bluest_xy[2] = { 0.2499, 0.2548 };
+  xy_to_uv(white, white_xy);
+  xy_to_uv(blue, bluest_xy);
+  const double length = hypot(blue[0] - white[0], blue[1] - white[1]);
+  const double dir[2] = { (blue[0] - white[0]) / length, (blue[1] - white[1]) / length };
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
+#endif
+  for(size_t i = 0; i < cells; i++)
+  {
+    float *spec = out + i * SF_NWL;
+    double xyz[3] = { 0.0, 0.0, 0.0 }, mix[3];
+    for(int l = 0; l < SF_NWL; l++)
+      for(int c = 0; c < 3; c++) xyz[c] += spec[l] * d65[l] * pack->cmfs[l][c];
+    mat3_mulv(mix, to_parts, xyz);
+    const double sum = xyz[0] + xyz[1] + xyz[2];
+    if(!(sum > 0.0)) continue;
+    const double xy[2] = { xyz[0] / sum, xyz[1] / sum };
+    double uv[2];
+    xy_to_uv(uv, xy);
+    const double along = (uv[0] - white[0]) * dir[0] + (uv[1] - white[1]) * dir[1];
+    const double beside = (uv[0] - white[0]) * dir[1] - (uv[1] - white[1]) * dir[0];
+    /* all of it from a pale sky to the deepest one, gone before the blue of LEDs */
+    double w = amount * smooth_step(0.0, 0.03, along)
+               * (1.0 - smooth_step(0.13, 0.24, along))
+               * (1.0 - smooth_step(0.012, 0.05, fabs(beside)));
+    if(!(w > 0.0)) continue;
+
+    double sky[SF_NWL], most = 1e9;
+    for(int l = 0; l < SF_NWL; l++)
+    {
+      sky[l] = mix[0] * parts[0][l] + mix[1] * parts[1][l] + mix[2] * parts[2][l];
+      if(sky[l] < spec[l]) most = MIN(most, spec[l] / (spec[l] - sky[l]));
+    }
+    /* ease off before any part of the light would turn negative */
+    if(!(most > 0.0)) continue;
+    w /= sqrt(sqrt(1.0 + pow(w / most, 4.0)));
+    for(int l = 0; l < SF_NWL; l++) spec[l] += w * (sky[l] - spec[l]);
+  }
+  return out;
 }
 
 /* [su] one 2D LUT lookup of the filming stage: linear RGB -> raw exposure */
@@ -3969,6 +4076,7 @@ void sf_sim_free(sf_sim_t *s)
 {
   if(!s) return;
   free(s->tc_lut);
+  free(s->sky_spectra);
   free(s->tc_lut_f);
   free(s->enl_lut); free(s->enl_sx); free(s->enl_sy); free(s->enl_sz);
   free(s->enl_cmin); free(s->enl_cmax);
@@ -4139,6 +4247,18 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
   s->ev_scale = pow(2.0, p->exposure_comp_ev);
   s->raw_scale = 1.0;
 
+  if(reflectance && p->sky > 0.0)
+  {
+    s->sky_spectra = sky_spectra(pack, table, p->sky);
+    if(!s->sky_spectra)
+    {
+      set_error(errmsg, "spektra_sim: could not put the sky into the upsampling table");
+      sf_sim_free(s);
+      return NULL;
+    }
+  }
+  const float *const spectra = s->sky_spectra ? s->sky_spectra : table->spectra;
+
   /* [su] compute_tc_lut: spectra × (sensitivity × window / norm) for an
      irradiance table; relight × sensitivity, neutral-normalized, for a
      reflectance one */
@@ -4207,7 +4327,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
     for(int i = 0; i < n; i++)
       for(int j = 0; j < n; j++)
       {
-        const float *spec = table->spectra + ((size_t)i * n + j) * SF_NWL;
+        const float *spec = spectra + ((size_t)i * n + j) * SF_NWL;
         double acc[3] = { 0.0, 0.0, 0.0 };
         for(int l = 0; l < SF_NWL; l++)
         {
@@ -4239,7 +4359,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       double tc_white[2], neutral[SF_NWL];
       tri2quad(tc_white, proj_xy);
       const double scale = (double)(n - 1);
-      cubic_interp_2d_nf(neutral, table->spectra, n, SF_NWL,
+      cubic_interp_2d_nf(neutral, spectra, n, SF_NWL,
                          tc_white[0] * scale, tc_white[1] * scale);
       double raw_neutral[3] = { 0.0, 0.0, 0.0 };
       for(int l = 0; l < SF_NWL; l++)
@@ -4321,7 +4441,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       tri2quad(tc, proj_xy);
       const double scale = (double)(n - 1);
       cubic_interp_2d(gray, s->tc_lut, n, tc[0] * scale, tc[1] * scale);
-      if(!camera_tc_lut(s, pack, table->spectra, reflectance ? illu_ref : NULL,
+      if(!camera_tc_lut(s, pack, spectra, reflectance ? illu_ref : NULL,
                         (const double (*)[3])sens_lit, proj_xy))
       {
         set_error(errmsg, "spektra_sim: out of memory for the camera color table");
@@ -4381,6 +4501,8 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
         }
       free(old);
     }
+    free(s->sky_spectra);
+    s->sky_spectra = NULL;
     /* float copies for the fast per-pixel expose path. ev_scale is copied
        once at the end of the build, together with raw_scale. */
     for(int c = 0; c < 9; c++) s->m_in_f[c] = (float)s->m_in[c];
