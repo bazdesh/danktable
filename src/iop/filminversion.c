@@ -121,11 +121,22 @@
 // and sit at one extreme of the density range, so they drag the floor and
 // ceiling percentiles -- and with them the neutral axis -- away from the
 // picture. A grid cell is discarded when it carries no texture, is reachable
-// from the frame border, and sits clearly away from the textured content.
+// from the frame border, and is either clearly thinner than the textured
+// content or so dense that it can only be a holder. A sky is just as smooth
+// and bright, and reaches the border too, but film never gets that dense.
 #define HD_REBATE_FLATNESS 0.010f   // mean |neighbour delta| in log10 density
 #define HD_REBATE_SEPARATION 0.15f  // log10 density away from the content median
+#define HD_HOLDER_DENSITY 1.5f      // log10 density above the picture's thin end
 #define HD_REBATE_MIN_KEEP 0.20f    // never discard more than 80% of the grid
 #define HD_REBATE_MIN_CELLS 64      // nor leave fewer cells than this to measure
+// What is white, how contrasty and how bright the picture is, and its cast
+// are read only where there is detail, as NegPy's meters do: a sky, a wall or
+// a dark background says little about them, and a blue sky is not white.
+// Squares of 2x2 blocks count when their blocks differ enough.
+#define HD_DETAIL_BLOCK 8           // NegPy activity_block
+#define HD_DETAIL_DENSITY 0.05f     // NegPy activity_gate_density, log10 density
+#define HD_DETAIL_MIN_SHARE 0.05f   // NegPy activity_min_fraction, below it all cells count
+#define HD_DETAIL_MIN_CELLS 6000    // fewer are not enough to find white in
 
 // NegPy's bounds pass (normalization.py analyze_log_exposure_bounds_from_log
 // and negpy_core bounds.rs same_pixel_color_floor_refs), see _measure_bounds().
@@ -1222,30 +1233,27 @@ static float _quickselect_float(float *arr, size_t n, size_t k)
   return arr[left];
 }
 
-// Drops the unexposed surround from the grid, compacting the survivors to
-// the front of grid[0..2] and returning their count.
+// Marks the unexposed surround in `reject` and returns how many cells are
+// left. `luma` is the grid's density.
 //
 // A cell qualifies only if all three hold: it has no local texture, it is
 // reachable from the frame border through other such cells, and its density
-// is far from the median of the textured cells. Border connectivity is what
-// preserves genuinely flat picture content -- skies, walls, studio backdrops
-// -- and taking the reference from textured cells alone keeps the separation
-// test honest even when the surround covers much of the frame.
+// is not one of the picture: far below the median of the textured cells, or
+// far above it and denser than a picture gets on film. Taking the reference
+// from textured cells alone keeps that test honest even when the surround
+// covers much of the frame. On a positive nothing is too dense.
 //
-// Bails out with the grid untouched whenever the outcome would be
+// Bails out with nothing marked whenever the outcome would be
 // untrustworthy, so a frame with no surround, or one flat throughout, is
 // left exactly as it was.
-static size_t _reject_unexposed_border(float *const grid[3], const int gw, const int gh)
+static size_t _reject_unexposed_border(const float *const luma, const int gw, const int gh,
+                                       const gboolean positive, uint8_t *const reject)
 {
   const size_t ncells = (size_t)gw * (size_t)gh;
   if(gw < 3 || gh < 3 || ncells < (size_t)HD_REBATE_MIN_CELLS) return ncells;
 
-  float *const luma = malloc(sizeof(float) * ncells);
   float *const detail = malloc(sizeof(float) * ncells);
-  if(!luma || !detail) { free(luma); free(detail); return ncells; }
-
-  for(size_t i = 0; i < ncells; i++)
-    luma[i] = 0.2126f * grid[0][i] + 0.7152f * grid[1][i] + 0.0722f * grid[2][i];
+  if(!detail) return ncells;
 
   // Local texture as the mean absolute difference to the 4-neighbourhood.
   // Taken across the grid rather than within a block so it stays meaningful
@@ -1267,7 +1275,7 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
   }
 
   float *const tex = malloc(sizeof(float) * ncells);
-  if(!tex) { free(detail); free(luma); return ncells; }
+  if(!tex) { free(detail); return ncells; }
 
   size_t ntex = 0;
   for(size_t i = 0; i < ncells; i++)
@@ -1275,19 +1283,22 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
 
   if(ntex < (size_t)HD_REBATE_MIN_CELLS)
   {
-    free(tex); free(detail); free(luma);
-    return ncells;
+    free(tex); free(detail); return ncells;
   }
   const float content = _quickselect_float(tex, ntex, ntex / 2);
   free(tex);
 
-  uint8_t *const reject = calloc(ncells, sizeof(uint8_t));
+  float *const all = malloc(sizeof(float) * ncells);
+  if(!all) { free(detail); return ncells; }
+  memcpy(all, luma, sizeof(float) * ncells);
+  const float thin = _quickselect_float(all, ncells, ncells / 100);
+  free(all);
+
+  const float below = content - HD_REBATE_SEPARATION;
+  const float above = positive ? INFINITY : thin + HD_HOLDER_DENSITY;
+
   uint32_t *const stack = malloc(sizeof(uint32_t) * ncells);
-  if(!reject || !stack)
-  {
-    free(stack); free(reject); free(detail); free(luma);
-    return ncells;
-  }
+  if(!stack) { free(detail); return ncells; }
 
   size_t top = 0;
   for(int gy = 0; gy < gh; gy++)
@@ -1297,7 +1308,7 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
     {
       if(!edge_row && gx != 0 && gx != gw - 1) continue;
       const size_t i = (size_t)gy * gw + gx;
-      if(detail[i] < HD_REBATE_FLATNESS && fabsf(luma[i] - content) > HD_REBATE_SEPARATION)
+      if(detail[i] < HD_REBATE_FLATNESS && (luma[i] < below || luma[i] > above))
       {
         reject[i] = 1;
         stack[top++] = (uint32_t)i;
@@ -1317,7 +1328,7 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
       if(nx[k] < 0 || nx[k] >= gw || ny[k] < 0 || ny[k] >= gh) continue;
       const size_t j = (size_t)ny[k] * gw + nx[k];
       if(reject[j]) continue;
-      if(fabsf(luma[j] - content) <= HD_REBATE_SEPARATION) continue;
+      if(luma[j] >= below && luma[j] <= above) continue;
       if(detail[j] >= HD_REBATE_FLATNESS)
       {
         // a cell on the step out of the surround reads as textured, but one
@@ -1336,24 +1347,82 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
 
   size_t kept = 0;
   for(size_t i = 0; i < ncells; i++) if(!reject[i]) kept++;
-
   if(kept < (size_t)HD_REBATE_MIN_CELLS || (float)kept < HD_REBATE_MIN_KEEP * (float)ncells)
-    kept = ncells; // too little would survive to measure from -- keep it all
-  else
   {
-    size_t w = 0;
-    for(size_t i = 0; i < ncells; i++)
-    {
-      if(reject[i]) continue;
-      for(int c = 0; c < 3; c++) grid[c][w] = grid[c][i];
-      w++;
-    }
-    kept = w;
+    // too little would survive to measure from -- keep it all
+    memset(reject, 0, ncells);
+    kept = ncells;
   }
 
   free(stack);
-  free(reject);
   free(detail);
+  return kept;
+}
+
+// Drops the unexposed surround from the grid if asked to and puts the cells
+// with detail first. Returns how many cells are left; `detailed` is how many
+// of them have detail, or all when there are too few.
+static size_t _sort_grid(float *const grid[3], const int gw, const int gh, const gboolean reject_border,
+                         const gboolean positive, size_t *const detailed)
+{
+  const size_t ncells = (size_t)gw * (size_t)gh;
+  *detailed = ncells;
+  float *const luma = malloc(sizeof(float) * ncells);
+  uint8_t *const reject = calloc(ncells, sizeof(uint8_t));
+  uint8_t *const detail = calloc(ncells, sizeof(uint8_t));
+  size_t kept = ncells;
+  if(!luma || !reject || !detail) goto done;
+
+  for(size_t i = 0; i < ncells; i++)
+    luma[i] = 0.2126f * grid[0][i] + 0.7152f * grid[1][i] + 0.0722f * grid[2][i];
+  if(reject_border) kept = _reject_unexposed_border(luma, gw, gh, positive, reject);
+
+  const int block = HD_DETAIL_BLOCK, side = 2 * block;
+  size_t ndetail = 0;
+  for(int sy = 0; sy + side <= gh; sy += side)
+    for(int sx = 0; sx + side <= gw; sx += side)
+    {
+      float lo = INFINITY, hi = -INFINITY;
+      for(int k = 0; k < 4; k++)
+      {
+        float sum = 0.0f;
+        int n = 0;
+        for(int y = sy + (k / 2) * block; y < sy + (k / 2 + 1) * block; y++)
+          for(int x = sx + (k % 2) * block; x < sx + (k % 2 + 1) * block; x++)
+          {
+            const size_t i = (size_t)y * gw + x;
+            if(reject[i]) continue;
+            sum += luma[i];
+            n++;
+          }
+        if(!n) continue;
+        lo = fminf(lo, sum / n);
+        hi = fmaxf(hi, sum / n);
+      }
+      if(hi <= lo + HD_DETAIL_DENSITY) continue;
+      for(int y = sy; y < sy + side; y++)
+        for(int x = sx; x < sx + side; x++)
+        {
+          const size_t i = (size_t)y * gw + x;
+          if(reject[i]) continue;
+          detail[i] = 1;
+          ndetail++;
+        }
+    }
+
+  for(int c = 0; c < 3; c++)
+  {
+    float *const sorted = luma; // not needed anymore
+    size_t n = 0;
+    for(size_t i = 0; i < ncells; i++) if(detail[i]) sorted[n++] = grid[c][i];
+    for(size_t i = 0; i < ncells; i++) if(!detail[i] && !reject[i]) sorted[n++] = grid[c][i];
+    memcpy(grid[c], sorted, sizeof(float) * n);
+  }
+  *detailed = ndetail < HD_DETAIL_MIN_CELLS || (float)ndetail < HD_DETAIL_MIN_SHARE * (float)ncells ? kept : ndetail;
+
+done:
+  free(detail);
+  free(reject);
   free(luma);
   return kept;
 }
@@ -1363,12 +1432,13 @@ static size_t _reject_unexposed_border(float *const grid[3], const int gw, const
 // pixels wide. The per-block median of a small fixed sample is what makes
 // the statistics robust to dust specks and grain. With reject_border, the
 // unexposed surround is dropped before returning, so the count returned may
-// be lower than the grid dimensions imply. Caller frees grid_out[0..2] via
+// be lower than the grid dimensions imply. The first `detailed` cells are
+// those with detail, see _sort_grid(). Caller frees grid_out[0..2] via
 // dt_free_align().
 static size_t _build_density_grid(const float *const restrict in, const int width,
                                   const int ax0, const int ay0, const int ax1, const int ay1,
                                   const gboolean reject_border, const gboolean positive,
-                                  float *grid_out[3])
+                                  float *grid_out[3], size_t *const detailed)
 {
   const int aw = ax1 - ax0;
   const int ah = ay1 - ay0;
@@ -1421,7 +1491,7 @@ static size_t _build_density_grid(const float *const restrict in, const int widt
       }
     }
   }
-  return reject_border ? _reject_unexposed_border(grid_out, gw, gh) : ncells;
+  return _sort_grid(grid_out, gw, gh, reject_border, positive, detailed);
 }
 
 static int _cmp_float(const void *a, const void *b)
@@ -1460,11 +1530,6 @@ static inline double _percentile_d(double *const v, const size_t n, const double
 {
   qsort(v, n, sizeof(double), _cmp_double);
   return _percentile_sorted_d(v, n, q);
-}
-
-static inline double _median3(const double v[3])
-{
-  return fmax(fmin(v[0], v[1]), fmin(fmax(v[0], v[1]), v[2]));
 }
 
 static inline float _smoothstep01(const float t);
@@ -1609,7 +1674,9 @@ done:
 // nothing but red light doesn't show red's film base either, so that is then
 // taken from `base`, the whole picture's thin end, if there is one. Returns
 // how far the picture's own white was believed, 0 to 1.
-static float _measure_bounds(float *const grid[3], const size_t ncells,
+//
+// The range comes from all cells, white only from the first `detailed` ones.
+static float _measure_bounds(float *const grid[3], const size_t ncells, const size_t detailed,
                              const gboolean positive, const double *const base,
                              dt_aligned_pixel_t floor_out, dt_aligned_pixel_t ceil_out)
 {
@@ -1635,7 +1702,7 @@ static float _measure_bounds(float *const grid[3], const size_t ncells,
   }
 
   double white[3], white_chroma = 0.0;
-  const gboolean found = _bounds_dense_refs(L, ncells, lf, lc, cc, white, &white_chroma);
+  const gboolean found = _bounds_dense_refs(L, detailed, lf, lc, cc, white, &white_chroma);
   double trust = 1.0, wider = 1.0;
   if(!positive)
   {
@@ -1691,19 +1758,16 @@ static float _measure_bounds(float *const grid[3], const size_t ncells,
     const double whole = (lf[0] - cc[0]) + (lf[1] - cc[1]) + (lf[2] - cc[2]);
     const double reach_f = (whole * wider - total) / total;
     const double reach_c = ((lc[0] - cc[0]) + (lc[1] - cc[1]) + (lc[2] - cc[2])) / total;
-    // offset by the base's mean-minus-median, the placement NegPy's print
-    // constants are tuned to
-    const double shift = (cc[0] + cc[1] + cc[2] - 3.0 * _median3(cc)) / total;
     for(int c = 0; c < 3; c++)
     {
-      floors[c] = cf[c] + (reach_f + shift) * spans[c];
-      ceils[c] = cc[c] + (reach_c + shift) * spans[c];
+      floors[c] = cf[c] + reach_f * spans[c];
+      ceils[c] = cc[c] + reach_c * spans[c];
     }
   }
   else
   {
     const double mean_lf = (lf[0] + lf[1] + lf[2]) / 3.0, mean_lc = (lc[0] + lc[1] + lc[2]) / 3.0;
-    const double mean_cf = _median3(cf), mean_cc = _median3(cc);
+    const double mean_cf = (cf[0] + cf[1] + cf[2]) / 3.0, mean_cc = (cc[0] + cc[1] + cc[2]) / 3.0;
     for(int c = 0; c < 3; c++)
     {
       floors[c] = mean_lf + (cf[c] - mean_cf);
@@ -1800,7 +1864,8 @@ static float _meter_positive(const float *const restrict in, const int width, co
                              const dt_aligned_pixel_t floor, const dt_aligned_pixel_t ceil)
 {
   float *grid[3];
-  const size_t ncells = _build_density_grid(in, width, box[0], box[1], box[2], box[3], FALSE, TRUE, grid);
+  size_t detailed;
+  const size_t ncells = _build_density_grid(in, width, box[0], box[1], box[2], box[3], FALSE, TRUE, grid, &detailed);
   float *const lum = malloc(sizeof(float) * MAX(ncells, 1));
   for(size_t i = 0; i < ncells; i++)
   {
@@ -3039,16 +3104,18 @@ static void _measure(const float *const restrict in, const int width, const int 
   // reaching into the margin the whole-frame measurement leaves out gets the
   // same rejection, one inside it is trusted as drawn, flat sky and all
   const gboolean reject = !box || ax0 < whole[0] || ay0 < whole[1] || ax1 > whole[2] || ay1 > whole[3];
-  const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, positive, grid);
+  size_t detailed;
+  const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, positive, grid, &detailed);
   double base[3] = { 0.0, 0.0, 0.0 };
   if(box && !positive)
   {
     float *all[3];
-    const size_t n = _build_density_grid(in, width, whole[0], whole[1], whole[2], whole[3], TRUE, FALSE, all);
+    size_t detailed_all;
+    const size_t n = _build_density_grid(in, width, whole[0], whole[1], whole[2], whole[3], TRUE, FALSE, all, &detailed_all);
     _measure_base(all, n, base);
     for(int c = 0; c < 3; c++) dt_free_align(all[c]);
   }
-  const float trust = _measure_bounds(grid, ncells, positive, box && !positive ? base : NULL, m->floor, m->ceil);
+  const float trust = _measure_bounds(grid, ncells, detailed, positive, box && !positive ? base : NULL, m->floor, m->ceil);
   // a positive has no mask to take out, and stretching each channel over
   // its own range would balance its colors away, a sunset's included: all
   // three share one range, weighted as the eye weights them
@@ -3067,15 +3134,15 @@ static void _measure(const float *const restrict in, const int width, const int 
   // this frame's density spread; damping their ratio is what sets the
   // slope-scaling range, not either measurement directly.
   const float floor_ceil_range = _floor_ceil_range(m->floor, m->ceil);
-  const float textural_range = _measure_textural_range(grid, ncells);
+  const float textural_range = _measure_textural_range(grid, detailed);
   const float effective_range = _effective_grade_range(floor_ceil_range, textural_range);
   const float hardest = HD_FILM_RANGE_GRADE + trust * (HD_TEXTURAL_RANGE_MAX - HD_FILM_RANGE_GRADE);
   m->density_range = fmaxf(HD_TEXTURAL_RANGE_MIN, fminf(hardest, fabsf(effective_range)));
 
-  m->anchor = _measure_anchor(grid, ncells, m->floor, m->ceil);
+  m->anchor = _measure_anchor(grid, detailed, m->floor, m->ceil);
 
   // also taken for B&W, so switching to C-41 needs no new measurement
-  m->na = _measure_neutral_axis(grid, ncells, m->floor, m->ceil);
+  m->na = _measure_neutral_axis(grid, detailed, m->floor, m->ceil);
   m->na.confidence *= trust;
   _measure_shadow_tie_ref(grid, ncells, m->shadow_tie);
 
