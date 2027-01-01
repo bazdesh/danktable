@@ -98,13 +98,17 @@
 #include "common/spektra_core.h"
 #include "common/spektra_sim.h"
 
-DT_MODULE_INTROSPECTION(16, dt_iop_spektrafilm_params_t)
+DT_MODULE_INTROSPECTION(17, dt_iop_spektrafilm_params_t)
 
 /* camera_colors and scan_camera: anything else is sf_camera_hash() of a camera
    picked by hand */
 #define SF_CAMERA_PROFILE 0u
 #define SF_CAMERA_AUTO 1u
 #define SF_CAMERA_TYPICAL 1u /* scan_camera, the average of all */
+
+/* scene light in K, from a weak bulb to open shade */
+#define SF_SCENE_LIGHT_MIN 2000.0f
+#define SF_SCENE_LIGHT_MAX 10000.0f
 
 /* clump variation: the coarse copy's blur as a multiple of the clump sigma
    is the "clump range" slider (4 by default, the v12 fixed value, held in
@@ -557,6 +561,9 @@ typedef struct dt_iop_spektrafilm_params_t
      scan: a typical one (SF_CAMERA_TYPICAL) or a camera by hash */
   dt_iop_spektrafilm_scan_light_t scan_light; // $DEFAULT: DT_SPEKTRAFILM_SCAN_VIEWING $DESCRIPTION: "scan with"
   uint32_t scan_camera;        // $DEFAULT: 1
+  /* v17: the color temperature of the light on the scene, 0 = the light the
+     film is made for */
+  float scene_light;           // $MIN: 0.0 $MAX: 10000.0 $DEFAULT: 0.0 $DESCRIPTION: "scene light"
 } dt_iop_spektrafilm_params_t;
 
 /* one discovered profile: stock (= file base name), display name, stage */
@@ -568,6 +575,7 @@ typedef struct sf_prof_entry_t
   gboolean printing; /* stage == "printing" */
   gboolean positive; /* info.type == "positive" (slide / reversal) */
   gboolean bw;       /* channel_model == "bw" */
+  char light[SF_NAME_LEN]; /* the light a film is made for */
   /* development times this stock is characterised at; n_dev == 0 means a single
      characterisation, i.e. nothing for the development slider to choose */
   int n_dev;
@@ -586,6 +594,7 @@ typedef struct dt_iop_spektrafilm_gui_data_t
       *film_mottle;
   GtkWidget *adaptation_bandwidth, *adaptation_surface;
   GtkWidget *upsampling;
+  GtkWidget *scene_light;
   GtkWidget *camera_colors;
   GtkWidget *scan_section, *scan_light, *scan_camera;
   GtkWidget *camera_status;
@@ -1119,7 +1128,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version < 1 || old_version > 15) return 1;
+  if(old_version < 1 || old_version > 16) return 1;
 
   dt_iop_spektrafilm_params_t *n = calloc(1, sizeof(dt_iop_spektrafilm_params_t));
   if(!n) return 1;
@@ -1153,6 +1162,8 @@ int legacy_params(dt_iop_module_t *self,
   /* v15 -> v16: the scan's light and camera appended, the light at 0 (as the
      film was scanned before) */
   const size_t v15_size = offsetof(dt_iop_spektrafilm_params_t, scan_light);
+  /* v16 -> v17: scene light appended at 0 (the film's own, as calloc left it) */
+  const size_t v16_size = offsetof(dt_iop_spektrafilm_params_t, scene_light);
   n->scan_camera = SF_CAMERA_TYPICAL;
   if(old_version >= 12)
   {
@@ -1160,11 +1171,12 @@ int legacy_params(dt_iop_module_t *self,
            old_version == 12 ? v12_size
            : old_version == 13 ? v13_size
            : old_version == 14 ? v14_size
-                               : v15_size);
+           : old_version == 15 ? v15_size
+                               : v16_size);
     if(old_version == 12) n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 16;
+    *new_version = 17;
     return 0;
   }
   if(old_version >= 3)
@@ -1193,7 +1205,7 @@ int legacy_params(dt_iop_module_t *self,
     n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 16;
+    *new_version = 17;
     return 0;
   }
   const size_t head = offsetof(dt_iop_spektrafilm_params_v2_t, quality);
@@ -1233,7 +1245,7 @@ int legacy_params(dt_iop_module_t *self,
 
   *new_params = n;
   *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-  *new_version = 16;
+  *new_version = 17;
   return 0;
 }
 
@@ -1655,6 +1667,8 @@ static GList *_scan_profiles(const char *packdir)
     _shorten_name(e->name, sizeof e->name);
     const char *cm = sf_profile_channel_model(prof);
     e->bw = (cm && !strcmp(cm, "bw"));
+    const char *light = sf_profile_reference_illuminant(prof);
+    if(light) g_strlcpy(e->light, light, SF_NAME_LEN);
     e->n_dev = sf_profile_dev_times(prof, e->dev_times, SF_MAX_DEV_TIMES);
     e->hash = _name_hash(e->stock);
     sf_profile_free(prof);
@@ -1993,6 +2007,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &p->upsampling_hash, sizeof p->upsampling_hash);
   key = _mix64(key, &p->paper_hash, sizeof p->paper_hash);
   key = _mix64(key, &p->exposure_ev, sizeof p->exposure_ev);
+  key = _mix64(key, &p->scene_light, sizeof p->scene_light);
   key = _mix64(key, &p->print_exposure_ev, sizeof p->print_exposure_ev);
   key = _mix64(key, &p->print_auto_exposure, sizeof p->print_auto_exposure);
   key = _mix64(key, &p->print_contrast, sizeof p->print_contrast);
@@ -2352,6 +2367,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     sp.preflash_y_shift = p->preflash_y_shift;
     sp.scan_film = p->scan_film;
     sp.spectral_lut_hash = p->upsampling_hash;
+    sp.scene_light = p->scene_light;
     sp.scan_black_correction = p->scan_black_correction;
     sp.scan_white_correction = p->scan_white_correction;
     sp.scan_black_level = p->scan_black_level;
@@ -5510,6 +5526,16 @@ static void _stock_coupler_matrix(const sf_prof_entry_t *e,
   for(int k = 0; k < 9; k++) out[k] = (float)G[k];
 }
 
+/* The color temperature of the light the film is made for */
+static float _stock_light(const sf_prof_entry_t *e)
+{
+  double kelvin = 0.0;
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(_pack && e) kelvin = sf_pack_light_kelvin(_pack, e->light);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  return kelvin > 0.0 ? CLAMPF((float)kelvin, SF_SCENE_LIGHT_MIN, SF_SCENE_LIGHT_MAX) : 5500.0f;
+}
+
 /* Point the per-channel rms and Langmuir sliders at the loaded stock: their
    reset targets become its own values, and a field still on -1 ("follow the
    stock") shows the value it resolves to. Only the side of the couplers model
@@ -5540,7 +5566,10 @@ static void _sync_stock_controls(dt_iop_module_t *self)
   const float *pdmin = &p->grain_density_min_r, *punif = &p->grain_uniformity_r;
   const float *ppart = &p->grain_particle_2, *phal = &p->halation_strength_r;
   const float *ptw = &p->scatter_tail_weight_r;
+  const float light = _stock_light(e);
   DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_slider_set_default(g->scene_light, light);
+  dt_bauhaus_slider_set(g->scene_light, p->scene_light > 0.0f ? p->scene_light : light);
   for(int c = 0; c < 3; c++)
   {
     dt_bauhaus_slider_set_default(g->grain_dmin[c], dmin[c]);
@@ -5878,6 +5907,10 @@ void gui_changed(dt_iop_module_t *self,
      gates the two sliders under it. */
   if(w == g->scan_black_correction || w == g->scan_white_correction || w == g->scan_light)
     _update_print_sensitivity(self);
+  /* back on the film's own light: follow the film again when it changes */
+  if(w == g->scene_light
+     && fabsf(p->scene_light - _stock_light(_current_film_entry(g, p))) < 1.0f)
+    p->scene_light = 0.0f;
   /* clump range only acts while clump variation is on */
   if(w == g->grain_clump_spread)
     gtk_widget_set_sensitive(g->grain_clump_range, p->grain_on && p->grain_clump_spread > 0.0f);
@@ -7425,6 +7458,7 @@ SF_RATIO_CURVE(_sf_ratio_gamma, 0.25f, 4.0f)
 SF_RATIO_CURVE(_sf_ratio_langmuir, 0.05f, SF_LANGMUIR_LINEAR_K)
 SF_RATIO_CURVE(_sf_ratio_scatter, 0.2f, 4.0f)
 SF_RATIO_CURVE(_sf_ratio_format, 5.0f, 250.0f)
+SF_RATIO_CURVE(_sf_ratio_light, SF_SCENE_LIGHT_MIN, SF_SCENE_LIGHT_MAX)
 SF_RATIO_CURVE(_sf_ratio_clump, SF_CLUMP_RANGE_MIN, SF_CLUMP_RANGE_MAX)
 
 /* slider position = sqrt of the normalised value: the low end gets the room */
@@ -7791,6 +7825,21 @@ void gui_init(dt_iop_module_t *self)
   g_signal_connect(G_OBJECT(g->upsampling), "value-changed",
                    G_CALLBACK(_upsampling_changed), self);
   dt_gui_box_add(self->widget, g->upsampling);
+
+  g->scene_light = dt_bauhaus_slider_from_params(self, "scene_light");
+  /* 0 in the params follows the film; _sync_stock_controls() shows its light */
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_slider_set_hard_min(g->scene_light, SF_SCENE_LIGHT_MIN);
+  DT_LEAVE_GUI_UPDATE();
+  dt_bauhaus_slider_set_digits(g->scene_light, 0);
+  dt_bauhaus_slider_set_step(g->scene_light, 50.0f);
+  dt_bauhaus_slider_set_format(g->scene_light, " K");
+  dt_bauhaus_slider_set_curve(g->scene_light, _sf_ratio_light);
+  gtk_widget_set_tooltip_text(
+      g->scene_light,
+      _("the light the film sees the scene in. a film made for another light\n"
+        "gets a color cast. leave the photo's own white balance neutral.\n"
+        "double-click for the light the film is made for."));
 
   g->adaptation_bandwidth = dt_bauhaus_toggle_from_params(self, "adaptation_bandwidth");
   gtk_widget_set_tooltip_text(

@@ -482,12 +482,18 @@ void sf_sim_scatter_params(const sf_sim_t *sim,
                            double tail_um[3],
                            double tail_weight[3]);
 
+/* the color temperature in K of the light a film is made for, by its name in the
+   pack, 0 when the pack has none by that name */
+double sf_pack_light_kelvin(const sf_pack_t *pack,
+                            const char *illuminant);
+
 const char *sf_profile_stock(const sf_profile_t *p);
 const char *sf_profile_name(const sf_profile_t *p);
 const char *sf_profile_stage(const sf_profile_t *p);        /* "filming" / "printing" */
 const char *sf_profile_type(const sf_profile_t *p);         /* "negative" / "positive" */
 const char *sf_profile_target_print(const sf_profile_t *p); /* may be NULL */
 const char *sf_profile_channel_model(const sf_profile_t *p); /* "color" / "bw" / NULL */
+const char *sf_profile_reference_illuminant(const sf_profile_t *p); /* may be NULL */
 /* Copies out the development times this stock is characterised at, in minutes,
  * and returns how many there are (0 when it has no family). */
 int sf_profile_dev_times(const sf_profile_t *p,
@@ -518,6 +524,9 @@ typedef struct sf_sim_params_t
 {
   /* camera / filming */
   double exposure_comp_ev;      /* 0 */
+  /* [dt] the light on the scene in K. The film stays balanced for its own, so
+     any other light leaves a color cast. 0 = the film's own light */
+  double scene_light;           /* 0 */
   /* [su] SettingsParams.apply_hanatos2025_adaptation_bandwidth /
    * ..._adaptation_surface: the two halves of the hanatos2025 sensitivity
    * adaptation, both applied in sf_sim_build() and both skipped for a profile

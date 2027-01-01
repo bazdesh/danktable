@@ -1649,6 +1649,7 @@ const char *sf_profile_stage(const sf_profile_t *p) { return p->stage; }
 const char *sf_profile_type(const sf_profile_t *p) { return p->type; }
 const char *sf_profile_target_print(const sf_profile_t *p) { return p->target_print; }
 const char *sf_profile_channel_model(const sf_profile_t *p) { return p->channel_model; }
+const char *sf_profile_reference_illuminant(const sf_profile_t *p) { return p->reference_illuminant; }
 int sf_profile_dev_times(const sf_profile_t *p,
                          double *out,
                          int maxn)
@@ -1684,6 +1685,7 @@ void sf_sim_params_defaults(sf_sim_params_t *p)
 {
   memset(p, 0, sizeof(*p));
   p->exposure_comp_ev = 0.0;
+  p->scene_light = 0.0;
   p->couplers_active = true;
   p->scan_black_correction = p->scan_white_correction = true;
   p->scan_black_level = 0.01;
@@ -3499,6 +3501,80 @@ static void illuminant_xy_from_spd(double out[2],
   out[1] = xyz[1] / sum;
 }
 
+double sf_pack_light_kelvin(const sf_pack_t *pack,
+                            const char *illuminant)
+{
+  const double *spd = illuminant ? g_hash_table_lookup(pack->illuminants, illuminant) : NULL;
+  if(!spd) return 0.0;
+  /* tungsten films are made for 3200 K. The pack stands in a warmer household
+     bulb for them, which would overdo every cast */
+  if(!strcmp(illuminant, "T")) return 3200.0;
+  double xy[2];
+  illuminant_xy_from_spd(xy, spd, pack->cmfs);
+  /* as xy_to_CCT() of common/illuminants.h, whose other names clash with this file */
+  const double n = (xy[0] - 0.3366) / (xy[1] - 0.1735);
+  const double kelvin = -949.86315 + 6253.80338 * exp(-n / 0.92159)
+                        + 28.70599 * exp(-n / 0.20039) + 0.00004 * exp(-n / 0.07125);
+  return 50.0 * round(kelvin / 50.0);
+}
+
+/* how bright a light looks to the eye */
+static double light_brightness(const double *light,
+                               const double cmfs[][3])
+{
+  double sum = 0.0;
+  for(int l = 0; l < SF_NWL; l++) sum += light[l] * cmfs[l][1];
+  return sum;
+}
+
+/* a light of some color temperature: a glowing filament up to 4000 K, daylight
+   from 5000 K, and from one to the other in between, as the lighting standards
+   do it. Equally bright at any temperature */
+static void light_of_kelvin(const sf_pack_t *pack,
+                            const double kelvin,
+                            double out[SF_NWL])
+{
+  /* the CIE's measured daylight and how it varies, every 10 nm from 380 nm */
+  static const double day[3][41]
+      = { { 63.4,  65.8,  94.8,  104.8, 105.9, 96.8,  113.9, 125.6, 125.5, 121.3, 121.3,
+            113.5, 113.1, 110.8, 106.5, 108.8, 105.3, 104.4, 100.0, 96.0,  95.1,  89.1,
+            90.5,  90.3,  88.4,  84.0,  85.1,  81.9,  82.6,  84.9,  81.3,  71.9,  74.3,
+            76.4,  63.3,  71.7,  77.0,  65.2,  47.7,  68.6,  65.0 },
+          { 38.5,  35.0,  43.4,  46.3,  43.9,  37.1,  36.7,  35.9,  32.6,  27.9,  24.3,
+            20.1,  16.2,  13.2,  8.6,   6.1,   4.2,   1.9,   0.0,   -1.6,  -3.5,  -3.5,
+            -5.8,  -7.2,  -8.6,  -9.5,  -10.9, -10.7, -12.0, -14.0, -13.6, -12.0, -13.3,
+            -12.9, -10.6, -11.6, -12.2, -10.2, -7.8,  -11.2, -10.4 },
+          { 3.0,   1.2,   -1.1,  -0.5,  -0.7,  -1.2,  -2.6,  -2.9,  -2.8,  -2.6,  -2.6,
+            -1.8,  -1.5,  -1.3,  -1.2,  -1.0,  -0.5,  -0.3,  0.0,   0.2,   0.5,   2.1,
+            3.2,   4.1,   4.7,   5.1,   6.7,   7.3,   8.6,   9.8,   10.2,  8.3,   9.6,
+            8.5,   7.0,   7.6,   8.0,   6.7,   5.2,   7.4,   6.8 } };
+  const double t = 1000.0 / fmax(kelvin, 4000.0);
+  const double x = t >= 1.0 / 7.0
+                       ? ((-4.6070 * t + 2.9678) * t + 0.09911) * t + 0.244063
+                       : ((-2.0064 * t + 1.9018) * t + 0.24748) * t + 0.237040;
+  const double y = (-3.0 * x + 2.870) * x - 0.275;
+  const double m = 0.0241 + 0.2562 * x - 0.7341 * y;
+  const double m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m;
+  const double m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m;
+  double filament[SF_NWL], daylight[SF_NWL];
+  for(int l = 0; l < SF_NWL; l++)
+  {
+    const double nm = pack->wavelengths[l];
+    filament[l] = pow(nm / 560.0, -5.0) / (exp(1.4388e7 / (nm * kelvin)) - 1.0);
+    const double at = CLAMP((nm - 380.0) / 10.0, 0.0, 40.0);
+    const int i = MIN((int)at, 39);
+    const double f = at - i;
+    double d[3];
+    for(int k = 0; k < 3; k++) d[k] = (1.0 - f) * day[k][i] + f * day[k][i + 1];
+    daylight[l] = d[0] + m1 * d[1] + m2 * d[2];
+  }
+  const double share = CLAMP((kelvin - 4000.0) / 1000.0, 0.0, 1.0);
+  const double k_day = share / light_brightness(daylight, pack->cmfs);
+  const double k_filament = (1.0 - share) / light_brightness(filament, pack->cmfs);
+  for(int l = 0; l < SF_NWL; l++)
+    out[l] = k_day * daylight[l] + k_filament * filament[l];
+}
+
 /* [su] one 2D LUT lookup of the filming stage: linear RGB -> raw exposure */
 static void expose_pixel(const double m_in[9],
                          const double *tc_lut,
@@ -4112,6 +4188,19 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
         for(int l = 0; l < SF_NWL; l++) sens_w[l][m] *= w[l] / norm;
       }
     }
+    /* [dt] with another light on the scene, each color of it reaches the film
+       stronger or weaker than from the film's own. Gray is still balanced for
+       the film's own light further down, so the cast stays */
+    double sens_lit[SF_NWL][3];
+    memcpy(sens_lit, sens_w, sizeof(sens_lit));
+    if(p->scene_light > 0.0)
+    {
+      double light[SF_NWL], own[SF_NWL];
+      light_of_kelvin(pack, p->scene_light, light);
+      light_of_kelvin(pack, sf_pack_light_kelvin(pack, film->reference_illuminant), own);
+      for(int l = 0; l < SF_NWL; l++)
+        for(int m = 0; m < 3; m++) sens_lit[l][m] *= light[l] / own[l];
+    }
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
 #endif
@@ -4127,7 +4216,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
              illuminant is what turns it into an exposure. An irradiance table
              already is light and is integrated as it stands */
           const double sp = reflectance ? spec[l] * illu_ref[l] : spec[l];
-          for(int m = 0; m < 3; m++) acc[m] += sp * sens_w[l][m];
+          for(int m = 0; m < 3; m++) acc[m] += sp * sens_lit[l][m];
         }
         double *dst = s->tc_lut + ((size_t)i * n + j) * 3;
         dst[0] = acc[0];
@@ -4233,7 +4322,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       const double scale = (double)(n - 1);
       cubic_interp_2d(gray, s->tc_lut, n, tc[0] * scale, tc[1] * scale);
       if(!camera_tc_lut(s, pack, table->spectra, reflectance ? illu_ref : NULL,
-                        (const double (*)[3])sens_w, proj_xy))
+                        (const double (*)[3])sens_lit, proj_xy))
       {
         set_error(errmsg, "spektra_sim: out of memory for the camera color table");
         sf_sim_free(s);
