@@ -71,6 +71,15 @@ static inline float fi_smoothstep01(const float t)
   return x * x * (3.0f - 2.0f * x);
 }
 
+// mirror of _apply_crosstalk()
+static inline float4 fi_crosstalk(const float4 d_print, const float share, const float4 xt_r, const float4 xt_g,
+                                  const float4 xt_b, const float paper_white)
+{
+  const float4 e = d_print - paper_white;
+  const float4 mixed = paper_white + (float4)(dot(xt_r.xyz, e.xyz), dot(xt_g.xyz, e.xyz), dot(xt_b.xyz, e.xyz), e.w);
+  return share < 1.0f ? d_print + share * (mixed - d_print) : mixed;
+}
+
 // mirror of _skin_weight(): print is linear, in the print's primaries
 static inline float fi_skin_weight(const float4 print, const float hue, const float range, const float chroma_zero)
 {
@@ -276,8 +285,8 @@ static inline float fi_held_saturation(const float4 D, const float separation, c
      in the module's frame, see _held_saturation()
    compress, compress_from and compress_set squeeze strong colors before the
      curve, see _compress_color()
-   crosstalk, xt_r/g/b and paper_white are the dye crosstalk, see the end of
-     _print_densities()
+   crosstalk, xt_r/g/b, xt_skin and paper_white are the dye crosstalk, see
+     _apply_crosstalk()
    midtone_gamma and mid_c are the per-layer midtone gamma and its centers
      (frame->v_gamma),
      .w for B&W, see _midtone_gamma() */
@@ -297,7 +306,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
               const float skin_protect, const float skin_hue, const float skin_range, const float skin_chroma,
               const float blue_protect, const float blue_hue, const float blue_scale,
               const int crosstalk, const float4 xt_r, const float4 xt_g, const float4 xt_b,
-              const float paper_white, const float4 midtone_gamma, const float4 mid_c,
+              const float xt_skin, const float paper_white, const float4 midtone_gamma, const float4 mid_c,
               const int wmode, global float2 *weights,
               const int toning, const float4 tone_hl, const float4 tone_sh,
               const float4 tone_img, const float4 tone_paper,
@@ -395,30 +404,32 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
 
     float4 d_print = fi_hd_curve_layers(v, curve, layer_toe_k, layer_shoulder_k);
 
-    if(crosstalk)
-    {
-      const float4 e = d_print - paper_white;
-      d_print = paper_white + (float4)(dot(xt_r.xyz, e.xyz), dot(xt_g.xyz, e.xyz), dot(xt_b.xyz, e.xyz), e.w);
-    }
-
-    float protect = 0.0f, blue = 0.0f;
+    // the skin weight is read before the crosstalk, see _process_print()
+    float skin = 0.0f;
     if(wmode == FI_WEIGHTS_READ)
-    {
-      const float2 w = weights[pos];
-      protect = skin_protect * w.x;
-      blue = blue_protect * w.y;
-    }
-    else if(wmode == FI_WEIGHTS_WRITE)
+      skin = weights[pos].x;
+    else if(wmode == FI_WEIGHTS_WRITE || skin_protect > 0.0f || (crosstalk && xt_skin > 0.0f))
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
-      weights[pos] = (float2)(fi_skin_weight(pre, skin_hue, skin_range, skin_chroma), fi_blue_weight(pre, blue_hue, blue_scale));
-      return;
+      skin = fi_skin_weight(pre, skin_hue, skin_range, skin_chroma);
     }
-    else if(skin_protect > 0.0f || blue_protect > 0.0f)
+    const float xt_share = 1.0f - xt_skin * skin;
+    if(crosstalk) d_print = fi_crosstalk(d_print, xt_share, xt_r, xt_g, xt_b, paper_white);
+
+    const float protect = skin_protect * skin;
+    float blue = 0.0f;
+    if(wmode == FI_WEIGHTS_READ)
+      blue = blue_protect * weights[pos].y;
+    else if(wmode == FI_WEIGHTS_WRITE || blue_protect > 0.0f)
     {
       const float4 pre = out_scale * (fi_density_to_linear(d_print) - bpc_black) / (1.0f - bpc_black);
-      if(skin_protect > 0.0f) protect = skin_protect * fi_skin_weight(pre, skin_hue, skin_range, skin_chroma);
-      if(blue_protect > 0.0f) blue = blue_protect * fi_blue_weight(pre, blue_hue, blue_scale);
+      const float w = fi_blue_weight(pre, blue_hue, blue_scale);
+      if(wmode == FI_WEIGHTS_WRITE)
+      {
+        weights[pos] = (float2)(skin, w);
+        return;
+      }
+      blue = blue_protect * w;
     }
 
     // mirror of _tone_drain()
@@ -456,11 +467,7 @@ filminversion(read_only image2d_t in, write_only image2d_t out,
       const float from = fmax(fmin(v.x, fmin(v.y, v.z)), film_end);
       const float4 vs = select(v, (float4)(from) + k * (v - (float4)(from)), isgreater(v, (float4)(from)));
       d_print = fi_hd_curve_layers(vs, curve, layer_toe_k, layer_shoulder_k);
-      if(crosstalk)
-      {
-        const float4 e = d_print - paper_white;
-        d_print = paper_white + (float4)(dot(xt_r.xyz, e.xyz), dot(xt_g.xyz, e.xyz), dot(xt_b.xyz, e.xyz), e.w);
-      }
+      if(crosstalk) d_print = fi_crosstalk(d_print, xt_share, xt_r, xt_g, xt_b, paper_white);
       adjusted = d_print;
     }
     else

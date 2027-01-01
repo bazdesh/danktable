@@ -3552,8 +3552,10 @@ static void expose_pixel_f(const float m_in[9],
 
    The table holds the film's exposure to one spectrum per cell. The same
    spectrum also gives a camera color, so each patch of the old table lands
-   somewhere in the new one and carries its exposure there. Where two patches
-   land on the same spot (deepest red and the green edge) they are averaged.
+   somewhere in the new one and carries its exposure there. Where the table
+   folds over, several patches land on the same spot. The ones turned inside
+   out hardly count there, and each counts less the closer it is to a fold or
+   to the strongest colors, so that no patch starts or ends with a step.
    Colors no spectrum of the table gives take after the nearest that one does.
 
    Camera colors are ordered green, red, blue: tri2quad() cannot tell colors
@@ -3594,11 +3596,13 @@ static bool camera_tc_lut(sf_sim_t *s,
      unit of camera light; at[0] < 0 marks colors that do not exist */
   double (*at)[2] = malloc(sizeof(double) * 2 * n * n);
   double (*exposure)[3] = malloc(sizeof(double) * 3 * n * n);
+  double *weight = calloc((size_t)n * n, sizeof(double));
   double (*sum)[4] = calloc((size_t)n * n, sizeof(double) * 4);
-  if(!at || !exposure || !sum)
+  if(!at || !exposure || !weight || !sum)
   {
     free(at);
     free(exposure);
+    free(weight);
     free(sum);
     return false;
   }
@@ -3645,10 +3649,34 @@ static bool camera_tc_lut(sf_sim_t *s,
       tri2quad(to, share);
       at[k][0] = to[0] * scale;
       at[k][1] = to[1] * scale;
+      weight[k] = fmin((1.0 - strength) / 0.1, 1.0);
       for(int c = 0; c < 3; c++)
         exposure[k][c] = film_all[c] > 0.0
                              ? s->tc_lut[k * 3 + c] * film[c] / film_all[c] / light : 0.0;
     }
+
+  /* how much each corner counts: the size its surroundings have in the new
+     table, next to nothing where they are turned inside out */
+  const int wi = CLAMP((int)(tc_white[0] * scale), 1, n - 2);
+  const int wj = CLAMP((int)(tc_white[1] * scale), 1, n - 2);
+  double upright = 0.0;
+  for(int pass = 0; pass < 2; pass++)
+    for(int i = pass ? 0 : wi; i < (pass ? n : wi + 1); i++)
+      for(int j = pass ? 0 : wj; j < (pass ? n : wj + 1); j++)
+      {
+        const size_t k = (size_t)i * n + j;
+        if(at[k][0] < 0.0) continue;
+        const double *const up = at[i > 0 && at[k - n][0] >= 0.0 ? k - n : k];
+        const double *const down = at[i < n - 1 && at[k + n][0] >= 0.0 ? k + n : k];
+        const double *const left = at[j > 0 && at[k - 1][0] >= 0.0 ? k - 1 : k];
+        const double *const right = at[j < n - 1 && at[k + 1][0] >= 0.0 ? k + 1 : k];
+        const double size = (down[0] - up[0]) * (right[1] - left[1])
+                            - (right[0] - left[0]) * (down[1] - up[1]);
+        if(!pass)
+          upright = size < 0.0 ? -1.0 : 1.0;
+        else
+          weight[k] = weight[k] * fmax(size * upright, 0.0) + 1e-6;
+      }
 
   /* carry every patch over, as two triangles */
   for(int i = 0; i + 1 < n; i++)
@@ -3673,13 +3701,17 @@ static bool camera_tc_lut(sf_sim_t *s,
             const double w0 = 1.0 - w1 - w2;
             if(w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
             double *const dst = sum[(size_t)x * n + y];
+            const double share = w0 * weight[v[0]] + w1 * weight[v[1]] + w2 * weight[v[2]];
+            if(!(share > 0.0)) continue;
             for(int c = 0; c < 3; c++)
-              dst[c] += w0 * exposure[v[0]][c] + w1 * exposure[v[1]][c] + w2 * exposure[v[2]][c];
-            dst[3] += 1.0;
+              dst[c] += share
+                        * (w0 * exposure[v[0]][c] + w1 * exposure[v[1]][c] + w2 * exposure[v[2]][c]);
+            dst[3] += share;
           }
       }
   free(at);
   free(exposure);
+  free(weight);
 
   /* fill the rest from the nearest colors along the edge, blended so that it
      runs on smoothly */

@@ -144,6 +144,22 @@
 #define HD_BOUNDS_LUMA_B 0.0753
 // NegPy's to_log_density clamps transmittance to [1e-6, 1]
 #define HD_BOUNDS_MAX_DENSITY 6.0f
+// how the three layers' ranges compare to each other on color negative film:
+// the average of 16 stocks, each scanned in four kinds of light (red was
+// 0.83 to 1.24 of green, blue 0.95 to 1.38)
+#define HD_FILM_RANGE_R 0.9
+#define HD_FILM_RANGE_B 1.1
+// a measured range is believed up to the first difference between the layers
+// (natural log, film taken out) and not at all from the second
+#define HD_FILM_RANGE_TRUST 0.45
+#define HD_FILM_RANGE_DOUBT 0.8
+// the same for how colored the brightest parts are at their most neutral:
+// 0.01 to 0.15 on ordinary photos, above 0.3 under colored stage lights
+#define HD_FILM_CHROMA_TRUST 0.18
+#define HD_FILM_CHROMA_DOUBT 0.30
+// the hardest grade range then, about what a contrasty photo gets: the tones
+// of colored light say little about the picture's contrast
+#define HD_FILM_RANGE_GRADE 1.6f
 
 #define HD_TEXTURAL_LO_PERCENTILE 10.0f  // NegPy textural_range_clip=10.0
 #define HD_TEXTURAL_HI_PERCENTILE 90.0f
@@ -253,7 +269,7 @@
 #define HD_BLUE_FLOOR 0.5f
 
 
-DT_MODULE_INTROSPECTION(37, dt_iop_filminversion_params_t)
+DT_MODULE_INTROSPECTION(38, dt_iop_filminversion_params_t)
 
 
 typedef enum dt_iop_filminversion_mode_t
@@ -427,6 +443,7 @@ typedef struct dt_iop_filminversion_params_t
   float color_compression;    // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "color compression"
   float compression_softness;   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "softness"
   float compression_brightness; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "brightness"
+  float xt_skin;              // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "spare skin"
 } dt_iop_filminversion_params_t;
 
 // how many colors hold_colors has room for
@@ -488,6 +505,7 @@ typedef struct dt_iop_filminversion_tuning_t
   float protect_smooth; // percent of the image's shorter side
   gboolean paper_white_at_one;
   gboolean crosstalk;   // xt is not the identity
+  float xt_skin;        // how far skin is left out of it
   float xt[3][4];       // rows: red, green, blue density; columns: cyan, magenta, yellow dye
   dt_aligned_pixel_t midtone_gamma; // per layer, global plus trim; [3] is the global one, for B&W
   // B&W toning: density per unit of silver density each toner adds to each
@@ -592,8 +610,11 @@ typedef struct dt_iop_filminversion_gui_data_t
   GtkWidget *midtone_gamma, *layer_midtones[3];
   GtkWidget *separation_damping;
   GtkWidget *bypass_timing, *timing_box; // timing_box: what the bypass turns off
-  GtkWidget *blue_protect, *blue_hue, *blue_range, *protect_smooth, *skin_protect, *skin_hue, *skin_range, *skin_chroma, *skin_picker;
-  GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_box;
+  GtkWidget *blue_protect, *blue_hue, *blue_range, *protect_smooth, *skin_protect;
+  // what counts as skin, in the color tab and again next to "spare skin":
+  // the same settings, kept in step by gui_changed()
+  GtkWidget *skin_hue[2], *skin_range[2], *skin_chroma[2], *skin_picker[2];
+  GtkWidget *xt_page, *bypass_crosstalk, *xt_reference, *xt_strength, *xt_skin, *xt_skin_box, *xt_box;
   GtkWidget *xt_part; // the crosstalk half of the development tab, color only
   GtkWidget *edge_amount, *edge_radius, *edge_threshold, *edge_halo;
   GtkWidget *xt_heading[3], *xt[6];
@@ -783,13 +804,15 @@ int legacy_params(dt_iop_module_t *self,
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, color_compression));
   else if(old_version == 36)
     memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, compression_softness));
+  else if(old_version == 37)
+    memcpy(n, old_params, offsetof(dt_iop_filminversion_params_t, xt_skin));
   // on by default for new edits only, so older ones keep their look
   if(old_version < 24) n->protect_smooth = 0.0f;
   // on by default for new edits only; v18 had it already
   if(old_version < 18) n->paper_white_at_one = FALSE;
   *new_params = n;
   *new_params_size = sizeof(dt_iop_filminversion_params_t);
-  *new_version = 37;
+  *new_version = 38;
   return 0;
 }
 
@@ -1018,6 +1041,7 @@ static void _tuning_from_params(const dt_iop_filminversion_params_t *const p,
                             { p->xt_cyan_green, 0.0f, p->xt_yellow_green },
                             { p->xt_cyan_blue, p->xt_magenta_blue, 0.0f } };
   t->crosstalk = FALSE;
+  t->xt_skin = p->xt_skin;
   for(int r = 0; r < 3; r++)
   {
     float own = 1.0f;
@@ -1443,6 +1467,8 @@ static inline double _median3(const double v[3])
   return fmax(fmin(v[0], v[1]), fmin(fmax(v[0], v[1]), v[2]));
 }
 
+static inline float _smoothstep01(const float t);
+
 // The lowest-chroma HD_BOUNDS_CHROMA_QUANTILE of a band, with chroma read
 // on each channel's offset divided by `gamma` (its provisional span). Fills
 // sel with the selected row indices and returns their median chroma, or a
@@ -1491,7 +1517,7 @@ static void _bounds_column_medians(const double (*const d)[3], const size_t *con
 // chromatic, and the caller keeps the percentile refs.
 static gboolean _bounds_dense_refs(float *const L[3], const size_t n,
                                    const double luma_floors[3], const double luma_ceils[3],
-                                   const double base[3], double out[3])
+                                   const double base[3], double out[3], double *const chroma_out)
 {
   double denom[3];
   for(int c = 0; c < 3; c++)
@@ -1534,6 +1560,7 @@ static gboolean _bounds_dense_refs(float *const L[3], const size_t n,
   for(int c = 0; c < 3; c++) spans[c] = luma_floors[c] - base[c];
   size_t nsel = 0;
   const double first_chroma = _bounds_chroma_select((const double (*)[3])d, nb, spans, sel, &nsel, chroma, scratch);
+  *chroma_out = first_chroma;
   // a loose first cap: pass 2 would self-normalize a homogeneous colored
   // cluster to zero chroma and read it as neutral
   if(first_chroma < 0.0 || first_chroma > HD_BOUNDS_FIRST_PASS_CAP) goto done;
@@ -1574,8 +1601,17 @@ done:
 // NegPy works in log10 transmittance, where the dense end is the low
 // "floor"; ours is density, where the thin end is. Hence L = -D going in,
 // and floor = -ceil, ceil = -floor coming out.
-static void _measure_bounds(float *const grid[3], const size_t ncells,
-                            dt_aligned_pixel_t floor_out, dt_aligned_pixel_t ceil_out)
+//
+// Under colored stage lights nothing in the picture is white. Whatever passes
+// for it then, say a shirt in cyan light, leaves one layer a fraction of its
+// range, and that color blows out in the print. No film does that, so such a
+// range is replaced with one that has the proportions of film. A drawn area in
+// nothing but red light doesn't show red's film base either, so that is then
+// taken from `base`, the whole picture's thin end, if there is one. Returns
+// how far the picture's own white was believed, 0 to 1.
+static float _measure_bounds(float *const grid[3], const size_t ncells,
+                             const gboolean positive, const double *const base,
+                             dt_aligned_pixel_t floor_out, dt_aligned_pixel_t ceil_out)
 {
   float *L[3];
   float *sorted[3];
@@ -1598,9 +1634,51 @@ static void _measure_bounds(float *const grid[3], const size_t ncells,
     cc[c] = _percentile_sorted_f(sorted[c], ncells, 100.0 - HD_BOUNDS_COLOR_CLIP);
   }
 
-  double sp[3];
-  if(_bounds_dense_refs(L, ncells, lf, lc, cc, sp))
-    for(int c = 0; c < 3; c++) cf[c] = sp[c];
+  double white[3], white_chroma = 0.0;
+  const gboolean found = _bounds_dense_refs(L, ncells, lf, lc, cc, white, &white_chroma);
+  double trust = 1.0, wider = 1.0;
+  if(!positive)
+  {
+    static const double film[3] = { HD_FILM_RANGE_R, 1.0, HD_FILM_RANGE_B };
+    trust = 0.0;
+    if(found)
+    {
+      double lo = INFINITY, hi = 0.0;
+      for(int c = 0; c < 3; c++)
+      {
+        const double range = (cc[c] - white[c]) / film[c];
+        lo = fmin(lo, range);
+        hi = fmax(hi, range);
+      }
+      if(lo > 0.0)
+        trust = 1.0 - _smoothstep01((log(hi / lo) - HD_FILM_RANGE_TRUST)
+                                    / (HD_FILM_RANGE_DOUBT - HD_FILM_RANGE_TRUST));
+      trust *= 1.0 - _smoothstep01((white_chroma - HD_FILM_CHROMA_TRUST)
+                                   / (HD_FILM_CHROMA_DOUBT - HD_FILM_CHROMA_TRUST));
+    }
+    if(base)
+      for(int c = 0; c < 3; c++)
+      {
+        const double shift = (1.0 - trust) * (base[c] - cc[c]);
+        cc[c] += shift;
+        lc[c] += shift;
+      }
+    // as long as the strongest layer needs, so that the light's own color fits
+    double range = 0.0, mean = 0.0;
+    for(int c = 0; c < 3; c++)
+    {
+      range = fmax(range, (cc[c] - cf[c]) / film[c]);
+      mean += (cc[c] - cf[c]) / 3.0;
+    }
+    if(mean > 1e-6) wider = trust + (1.0 - trust) * range / mean;
+    for(int c = 0; c < 3; c++)
+    {
+      const double like_film = cc[c] - range * film[c];
+      cf[c] = found ? like_film + trust * (white[c] - like_film) : like_film;
+    }
+  }
+  else if(found)
+    for(int c = 0; c < 3; c++) cf[c] = white[c];
 
   double floors[3], ceils[3];
   const double spans[3] = { cf[0] - cc[0], cf[1] - cc[1], cf[2] - cc[2] };
@@ -1610,7 +1688,8 @@ static void _measure_bounds(float *const grid[3], const size_t ncells,
     // the luma window reaches past the color refs by one shared fraction of
     // each channel's own span: a reach in log units would tint a film whose
     // channels differ in density range
-    const double reach_f = ((lf[0] - cf[0]) + (lf[1] - cf[1]) + (lf[2] - cf[2])) / total;
+    const double whole = (lf[0] - cc[0]) + (lf[1] - cc[1]) + (lf[2] - cc[2]);
+    const double reach_f = (whole * wider - total) / total;
     const double reach_c = ((lc[0] - cc[0]) + (lc[1] - cc[1]) + (lc[2] - cc[2])) / total;
     // offset by the base's mean-minus-median, the placement NegPy's print
     // constants are tuned to
@@ -1642,6 +1721,17 @@ static void _measure_bounds(float *const grid[3], const size_t ncells,
   }
   floor_out[3] = 0.0f;
   ceil_out[3] = 1.0f;
+  return trust;
+}
+
+// the thin end of each layer over a whole picture, as _measure_bounds() has it
+static void _measure_base(float *const grid[3], const size_t ncells, double base[3])
+{
+  for(int c = 0; c < 3; c++)
+  {
+    qsort(grid[c], ncells, sizeof(float), _cmp_float);
+    base[c] = -CLAMP(_percentile_sorted_f(grid[c], ncells, HD_BOUNDS_COLOR_CLIP), 0.0, HD_BOUNDS_MAX_DENSITY);
+  }
 }
 
 // P10-P90 spread of the RAW (not floor/ceiling-normalized) luma-weighted
@@ -2224,6 +2314,12 @@ static inline float _skin_weight(const float print[3], const float hue, const fl
   return w_hue * w_chroma * w_light;
 }
 
+// whether anything asks for the skin weight
+static inline gboolean _needs_skin(const dt_iop_filminversion_data_t *const d)
+{
+  return d->tune.skin_protect > 0.0f || (d->tune.crosstalk && d->tune.xt_skin > 0.0f);
+}
+
 // How much a print color is blue or violet, 0 to 1, by its hue only: the
 // vivid ones are the ones that need it most. Near-grays, whose hue is noise,
 // get nothing.
@@ -2556,24 +2652,38 @@ static float _film_end(const dt_iop_filminversion_data_t *const d,
   return fminf(v[0], fminf(v[1], v[2]));
 }
 
+// The paper's curve: each layer's print density, before the crosstalk
+static inline void _paper_densities(const float v[3], dt_aligned_pixel_t D_print,
+                                    const dt_iop_filminversion_frame_t *const frame)
+{
+  for(int c = 0; c < 3; c++)
+    D_print[c] = _hd_curve(v[c], frame->a_sh_c[c], frame->a_hl_c[c], frame->d_min_eff, frame->d_max_eff);
+}
+
+// Dye crosstalk on the density above paper white, as NegPy mixes it: each
+// channel's density is a mix of the three dye amounts. share is how much of
+// it a pixel gets, less than 1 on skin that is spared
+static inline void _apply_crosstalk(dt_aligned_pixel_t D_print, const float share,
+                                    const dt_iop_filminversion_data_t *const d)
+{
+  if(!d->tune.crosstalk) return;
+  const float pw = d->tune.paper_white;
+  const float e[3] = { D_print[0] - pw, D_print[1] - pw, D_print[2] - pw };
+  for(int r = 0; r < 3; r++)
+  {
+    const float mixed = pw + d->tune.xt[r][0] * e[0] + d->tune.xt[r][1] * e[1] + d->tune.xt[r][2] * e[2];
+    D_print[r] = share < 1.0f ? D_print[r] + share * (mixed - D_print[r]) : mixed;
+  }
+}
+
 // The print's dye densities for the layers' exposures: the paper's curve,
 // then the dyes' crosstalk
 static inline void _print_from_exposures(const float v[3], dt_aligned_pixel_t D_print,
                                          const dt_iop_filminversion_data_t *const d,
                                          const dt_iop_filminversion_frame_t *const frame)
 {
-  for(int c = 0; c < 3; c++)
-    D_print[c] = _hd_curve(v[c], frame->a_sh_c[c], frame->a_hl_c[c], frame->d_min_eff, frame->d_max_eff);
-
-  // dye crosstalk on the density above paper white, as NegPy mixes it: each
-  // channel's density is a mix of the three dye amounts
-  if(d->tune.crosstalk)
-  {
-    const float pw = d->tune.paper_white;
-    const float e[3] = { D_print[0] - pw, D_print[1] - pw, D_print[2] - pw };
-    for(int r = 0; r < 3; r++)
-      D_print[r] = pw + d->tune.xt[r][0] * e[0] + d->tune.xt[r][1] * e[1] + d->tune.xt[r][2] * e[2];
-  }
+  _paper_densities(v, D_print, frame);
+  _apply_crosstalk(D_print, 1.0f, d);
 }
 
 static inline void _print_densities(const dt_aligned_pixel_t pix_in,
@@ -2584,6 +2694,26 @@ static inline void _print_densities(const dt_aligned_pixel_t pix_in,
   float v[3];
   _layer_exposures(pix_in, v, d, frame);
   _print_from_exposures(v, D_print, d, frame);
+}
+
+static inline void _print_linear(const dt_aligned_pixel_t D_print, float print[3],
+                                 const dt_iop_filminversion_frame_t *const frame)
+{
+  for(int c = 0; c < 3; c++)
+    print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
+}
+
+// The print skin is looked for in: without the crosstalk, which turns skin
+// and would move it out of the hues to look for as its sliders move
+static inline void _print_before_crosstalk(const dt_aligned_pixel_t pix_in, float print[3],
+                                           const dt_iop_filminversion_data_t *const d,
+                                           const dt_iop_filminversion_frame_t *const frame)
+{
+  float v[3];
+  dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
+  _layer_exposures(pix_in, v, d, frame);
+  _paper_densities(v, D, frame);
+  _print_linear(D, print, frame);
 }
 
 // linear -> log10 density -> per-channel normalization -> pivot/slope
@@ -2781,22 +2911,27 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
     float v[3];
     _layer_exposures(pix_in, v, d, frame);
     for(int c = 0; c < 3; c++) v[c] += edge;
-    _print_from_exposures(v, D_print, d, frame);
-    float protect = 0.0f, blue = 0.0f;
+    _paper_densities(v, D_print, frame);
+    float skin = 0.0f;
     if(weights)
-    {
-      protect = d->tune.skin_protect * weights[0];
-      blue = d->tune.blue_protect * weights[1];
-    }
-    else if(d->tune.skin_protect > 0.0f || d->tune.blue_protect > 0.0f)
+      skin = weights[0];
+    else if(_needs_skin(d))
     {
       float pre[3];
-      for(int c = 0; c < 3; c++)
-        pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D_print[c]), frame->bpc_black);
-      if(d->tune.skin_protect > 0.0f)
-        protect = d->tune.skin_protect * _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
-      if(d->tune.blue_protect > 0.0f)
-        blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
+      _print_linear(D_print, pre, frame);
+      skin = _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
+    }
+    const float xt_share = 1.0f - d->tune.xt_skin * skin;
+    _apply_crosstalk(D_print, xt_share, d);
+    const float protect = d->tune.skin_protect * skin;
+    float blue = 0.0f;
+    if(weights)
+      blue = d->tune.blue_protect * weights[1];
+    else if(d->tune.blue_protect > 0.0f)
+    {
+      float pre[3];
+      _print_linear(D_print, pre, frame);
+      blue = d->tune.blue_protect * _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
     }
     // where the pixel sits along the print, before its colors change
     const float pos = ((D_print[0] + D_print[1] + D_print[2]) / 3.0f - frame->d_min_eff)
@@ -2817,7 +2952,8 @@ static inline void _process_print(const dt_aligned_pixel_t pix_in,
       const float from = fmaxf(fminf(v[0], fminf(v[1], v[2])), frame->film_end);
       for(int c = 0; c < 3; c++)
         if(v[c] > from) v[c] = from + k * (v[c] - from);
-      _print_from_exposures(v, D_print, d, frame);
+      _paper_densities(v, D_print, frame);
+      _apply_crosstalk(D_print, xt_share, d);
       k = 1.0f;
     }
     _adjust_dyes(D_print, k, d->tune.layer_density, d->tune.paper_black, drain, &d->tune);
@@ -2904,7 +3040,15 @@ static void _measure(const float *const restrict in, const int width, const int 
   // same rejection, one inside it is trusted as drawn, flat sky and all
   const gboolean reject = !box || ax0 < whole[0] || ay0 < whole[1] || ax1 > whole[2] || ay1 > whole[3];
   const size_t ncells = _build_density_grid(in, width, ax0, ay0, ax1, ay1, reject, positive, grid);
-  _measure_bounds(grid, ncells, m->floor, m->ceil);
+  double base[3] = { 0.0, 0.0, 0.0 };
+  if(box && !positive)
+  {
+    float *all[3];
+    const size_t n = _build_density_grid(in, width, whole[0], whole[1], whole[2], whole[3], TRUE, FALSE, all);
+    _measure_base(all, n, base);
+    for(int c = 0; c < 3; c++) dt_free_align(all[c]);
+  }
+  const float trust = _measure_bounds(grid, ncells, positive, box && !positive ? base : NULL, m->floor, m->ceil);
   // a positive has no mask to take out, and stretching each channel over
   // its own range would balance its colors away, a sunset's included: all
   // three share one range, weighted as the eye weights them
@@ -2925,12 +3069,14 @@ static void _measure(const float *const restrict in, const int width, const int 
   const float floor_ceil_range = _floor_ceil_range(m->floor, m->ceil);
   const float textural_range = _measure_textural_range(grid, ncells);
   const float effective_range = _effective_grade_range(floor_ceil_range, textural_range);
-  m->density_range = fmaxf(HD_TEXTURAL_RANGE_MIN, fminf(HD_TEXTURAL_RANGE_MAX, fabsf(effective_range)));
+  const float hardest = HD_FILM_RANGE_GRADE + trust * (HD_TEXTURAL_RANGE_MAX - HD_FILM_RANGE_GRADE);
+  m->density_range = fmaxf(HD_TEXTURAL_RANGE_MIN, fminf(hardest, fabsf(effective_range)));
 
   m->anchor = _measure_anchor(grid, ncells, m->floor, m->ceil);
 
   // also taken for B&W, so switching to C-41 needs no new measurement
   m->na = _measure_neutral_axis(grid, ncells, m->floor, m->ceil);
+  m->na.confidence *= trust;
   _measure_shadow_tie_ref(grid, ncells, m->shadow_tie);
 
   for(int c = 0; c < 3; c++) dt_free_align(grid[c]);
@@ -2985,11 +3131,11 @@ static gboolean _picker_active(const dt_iop_module_t *const self, const dt_dev_p
       && _picker_is_active(self, piece, ((const dt_iop_filminversion_gui_data_t *)self->gui_data)->picker);
 }
 
-// the skin hue picker, which reads its area in _sample_skin()
+// one of the skin hue pickers, which read their area in _sample_skin()
 static gboolean _skin_picker_active(const dt_iop_module_t *const self, const dt_dev_pixelpipe_iop_t *const piece)
 {
-  return self->gui_data
-      && _picker_is_active(self, piece, ((const dt_iop_filminversion_gui_data_t *)self->gui_data)->skin_picker);
+  const dt_iop_filminversion_gui_data_t *const g = self->gui_data;
+  return g && (_picker_is_active(self, piece, g->skin_picker[0]) || _picker_is_active(self, piece, g->skin_picker[1]));
 }
 
 #ifdef HAVE_OPENCL
@@ -3415,11 +3561,8 @@ static void _sample_skin(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *co
   for(int y = y0; y < y1; y += step)
     for(int x = x0; x < x1; x += step)
     {
-      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
-      _print_densities(in + 4 * ((size_t)y * roi_in->width + x), D, d, frame);
       float print[3], lab[3];
-      for(int c = 0; c < 3; c++)
-        print[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
+      _print_before_crosstalk(in + 4 * ((size_t)y * roi_in->width + x), print, d, frame);
       _print_to_oklab(print, lab);
       const float chroma = hypotf(lab[1], lab[2]);
       if(chroma <= 0.0f) continue;
@@ -3463,7 +3606,7 @@ static float _protect_sigma(const dt_dev_pixelpipe_iop_t *const piece, const dt_
 {
   const dt_iop_filminversion_data_t *const d = piece->data;
   if(_is_bw(d->mode) || d->tune.protect_smooth <= 0.0f
-     || (d->tune.skin_protect <= 0.0f && d->tune.blue_protect <= 0.0f))
+     || (!_needs_skin(d) && d->tune.blue_protect <= 0.0f))
     return 0.0f;
   const float side = fminf(piece->buf_in.width, piece->buf_in.height);
   const float sigma = d->tune.protect_smooth * 0.01f * side * roi->scale / piece->iscale;
@@ -3529,12 +3672,14 @@ static inline void _protection_weights(const dt_aligned_pixel_t pix_in, float w[
                                        const dt_iop_filminversion_data_t *const d,
                                        const dt_iop_filminversion_frame_t *const frame)
 {
+  float v[3], pre[3];
   dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
-  _print_densities(pix_in, D, d, frame);
-  float pre[3];
-  for(int c = 0; c < 3; c++)
-    pre[c] = frame->anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame->bpc_black);
+  _layer_exposures(pix_in, v, d, frame);
+  _paper_densities(v, D, frame);
+  _print_linear(D, pre, frame);
   w[0] = _skin_weight(pre, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
+  _apply_crosstalk(D, 1.0f - d->tune.xt_skin * w[0], d);
+  _print_linear(D, pre, frame);
   w[1] = _blue_weight(pre, d->tune.blue_hue, d->tune.blue_scale);
 }
 
@@ -3622,11 +3767,8 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
     DT_OMP_FOR()
     for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
     {
-      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
-      _print_densities(in + k, D, d, &frame);
       float print[3];
-      for(int c = 0; c < 3; c++)
-        print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
+      _print_before_crosstalk(in + k, print, d, &frame);
       out[k + 3] = _skin_weight(print, d->tune.skin_hue, d->tune.skin_range, d->tune.skin_chroma);
     }
   }
@@ -3813,7 +3955,7 @@ static cl_int _enqueue_print(const int devid, const dt_iop_filminversion_global_
       CLARG(d->tune.skin_protect), CLARG(d->tune.skin_hue), CLARG(d->tune.skin_range), CLARG(d->tune.skin_chroma),
       CLARG(d->tune.blue_protect), CLARG(d->tune.blue_hue), CLARG(d->tune.blue_scale),
       CLARG(xt_on), CLFLARRAY(4, d->tune.xt[0]), CLFLARRAY(4, d->tune.xt[1]), CLFLARRAY(4, d->tune.xt[2]),
-      CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
+      CLARG(d->tune.xt_skin), CLARG(d->tune.paper_white), CLFLARRAY(4, d->tune.midtone_gamma), CLFLARRAY(4, frame.v_gamma),
       CLARG(wmode), CLARG(dev_w),
       CLARG(d->tune.toning), CLFLARRAY(4, d->tune.tone_hl), CLFLARRAY(4, d->tune.tone_sh),
       CLFLARRAY(4, d->tune.tone_img), CLFLARRAY(4, d->tune.tone_paper),
@@ -3993,7 +4135,7 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   dt_iop_filminversion_gui_data_t *g = self->gui_data;
   dt_iop_filminversion_params_t *p = self->params;
 
-  if(picker == g->skin_picker)
+  if(picker == g->skin_picker[0] || picker == g->skin_picker[1])
   {
     // the hue the picked area prints with, before the dye adjustment
     if(!p->measured || _is_bw(p->mode))
@@ -4020,17 +4162,17 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     else
     {
       // no sample of the area (yet): the hue of its mean color
-      dt_aligned_pixel_t D = { 0.0f, 0.0f, 0.0f, 0.0f };
-      _print_densities(self->picked_color, D, &d, &frame);
       float print[3];
-      for(int c = 0; c < 3; c++)
-        print[c] = frame.anchor_scale * _apply_bpc(_density_to_linear(D[c]), frame.bpc_black);
+      _print_before_crosstalk(self->picked_color, print, &d, &frame);
       p->skin_hue = _print_hue_degrees(print);
     }
     ++darktable.gui->reset;
-    dt_bauhaus_slider_set(g->skin_hue, p->skin_hue);
-    dt_bauhaus_slider_set(g->skin_range, p->skin_range);
-    dt_bauhaus_slider_set(g->skin_chroma, p->skin_chroma);
+    for(int k = 0; k < 2; k++)
+    {
+      dt_bauhaus_slider_set(g->skin_hue[k], p->skin_hue);
+      dt_bauhaus_slider_set(g->skin_range[k], p->skin_range);
+      dt_bauhaus_slider_set(g->skin_chroma[k], p->skin_chroma);
+    }
     --darktable.gui->reset;
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     return;
@@ -4313,7 +4455,7 @@ static float _sharpness_curve(const float in, const dt_bauhaus_curve_t dir)
 // the slider holding each mask's button
 static GtkWidget *_mask_quad(dt_iop_filminversion_gui_data_t *g, const int mask)
 {
-  return mask == FI_MASK_SKIN      ? g->skin_range
+  return mask == FI_MASK_SKIN      ? g->skin_range[0]
          : mask == FI_MASK_SHADOWS ? g->tone_sat[0][0]
          : mask == FI_MASK_HIGHLIGHTS ? g->tone_sat[1][0]
                                       : NULL;
@@ -4331,6 +4473,7 @@ static void _set_mask(dt_iop_module_t *self, const int mask)
   DT_ENTER_GUI_UPDATE();
   for(int m = FI_MASK_SKIN; m <= FI_MASK_HIGHLIGHTS; m++)
     dt_bauhaus_widget_set_quad_active(_mask_quad(g, m), m == mask);
+  dt_bauhaus_widget_set_quad_active(g->skin_range[1], mask == FI_MASK_SKIN);
   DT_LEAVE_GUI_UPDATE();
 }
 
@@ -4342,6 +4485,7 @@ static void _mask_callback(GtkWidget *quad, dt_iop_module_t *self)
   int mask = FI_MASK_NONE;
   for(int m = FI_MASK_SKIN; m <= FI_MASK_HIGHLIGHTS; m++)
     if(quad == _mask_quad(g, m)) mask = m;
+  if(quad == g->skin_range[1]) mask = FI_MASK_SKIN;
 
   // the blending's own mask display would draw over it
   if(on && self->request_mask_display)
@@ -4534,6 +4678,26 @@ static void _tone_look_changed(GtkWidget *w, dt_iop_module_t *self)
   _toner_menu_sync(self);
   _toning_sensitivity(self);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
+}
+
+// what counts as skin. k is the place: 0 the color tab, 1 the crosstalk
+static void _add_skin_sliders(dt_iop_module_t *self, const int k)
+{
+  dt_iop_filminversion_gui_data_t *g = self->gui_data;
+  g->skin_hue[k] = _new_slider(self, "skin_hue", N_("skin hue"),
+                               _("hue of the skin. pick it from a face"), 0);
+  dt_bauhaus_slider_set_format(g->skin_hue[k], "°");
+  g->skin_picker[k] = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, g->skin_hue[k]);
+  g->skin_range[k] = _new_slider(self, "skin_range", N_("skin range"),
+                                 _("how many hues around the skin hue count as skin"), 0);
+  dt_bauhaus_slider_set_format(g->skin_range[k], "°");
+  // in the slider's own button, as color equalizer shows its masks
+  dt_bauhaus_widget_set_quad(g->skin_range[k], self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
+                             _("show what counts as skin"));
+  g->skin_chroma[k] = _new_slider(self, "skin_chroma", N_("skin saturation limit"),
+                                  _("colors stronger than this don't count as skin"), 0);
+  // shown as Oklab chroma x 100
+  dt_bauhaus_slider_set_factor(g->skin_chroma[k], 100.0f);
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -4751,20 +4915,7 @@ void gui_init(dt_iop_module_t *self)
                                 _("less saturation for skin"), 0);
   dt_bauhaus_slider_set_format(g->skin_protect, "%");
   dt_bauhaus_slider_set_digits(g->skin_protect, 0);
-  g->skin_hue = _new_slider(self, "skin_hue", N_("skin hue"),
-                            _("hue of the skin. pick it from a face"), 0);
-  dt_bauhaus_slider_set_format(g->skin_hue, "°");
-  g->skin_picker = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, g->skin_hue);
-  g->skin_range = _new_slider(self, "skin_range", N_("skin range"),
-                              _("how many hues around the skin hue are protected"), 0);
-  dt_bauhaus_slider_set_format(g->skin_range, "°");
-  // in the slider's own button, as color equalizer shows its masks
-  dt_bauhaus_widget_set_quad(g->skin_range, self, dtgtk_cairo_paint_showmask, TRUE, _mask_callback,
-                             _("show what counts as skin"));
-  g->skin_chroma = _new_slider(self, "skin_chroma", N_("skin saturation limit"),
-                               _("colors stronger than this don't count as skin"), 0);
-  // shown as Oklab chroma x 100
-  dt_bauhaus_slider_set_factor(g->skin_chroma, 100.0f);
+  _add_skin_sliders(self, 0);
   g->protect_smooth = _new_slider(self, "protect_smooth", N_("protection smoothing"),
                                   _("smooths the protected areas so that grain doesn't show in them.\n"
                                     "the image isn't blurred"), 3);
@@ -4963,6 +5114,17 @@ void gui_init(dt_iop_module_t *self)
     }
   }
 
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "skin")));
+  g->xt_skin = _new_slider(self, "xt_skin", N_("spare skin"),
+                           _("leaves skin out of the crosstalk"), 0);
+  dt_bauhaus_slider_set_format(g->xt_skin, "%");
+  dt_bauhaus_slider_set_digits(g->xt_skin, 0);
+  GtkWidget *const xt_box = self->widget;
+  g->xt_skin_box = self->widget = dt_gui_vbox();
+  dt_gui_box_add(xt_box, g->xt_skin_box);
+  _add_skin_sliders(self, 1);
+  self->widget = xt_box;
+
   g->toning_page = self->widget = dt_ui_notebook_page(g->notebook, N_("toning"),
                                                       _("toning for black & white prints"));
   g->bypass_toning = dt_bauhaus_toggle_from_params(self, "bypass_toning");
@@ -5110,8 +5272,20 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   }
   // switched on again, it looks for the strongest colors anew
   if(w == g->sat_hold) _forget_hold(self);
-  if(!w || w == g->skin_protect || w == g->blue_protect)
-    gtk_widget_set_sensitive(g->protect_smooth, p->skin_protect > 0.0f || p->blue_protect > 0.0f);
+  if(!w || w == g->skin_protect || w == g->blue_protect || w == g->xt_skin)
+    gtk_widget_set_sensitive(g->protect_smooth,
+                             p->skin_protect > 0.0f || p->blue_protect > 0.0f || p->xt_skin > 0.0f);
+  if(!w || w == g->xt_skin)
+    gtk_widget_set_sensitive(g->xt_skin_box, p->xt_skin > 0.0f);
+  // the other slider of the same setting follows
+  for(int k = 0; w && k < 2; k++)
+  {
+    DT_ENTER_GUI_UPDATE();
+    if(w == g->skin_hue[k]) dt_bauhaus_slider_set(g->skin_hue[1 - k], p->skin_hue);
+    if(w == g->skin_range[k]) dt_bauhaus_slider_set(g->skin_range[1 - k], p->skin_range);
+    if(w == g->skin_chroma[k]) dt_bauhaus_slider_set(g->skin_chroma[1 - k], p->skin_chroma);
+    DT_LEAVE_GUI_UPDATE();
+  }
   if(!w || w == g->blue_protect)
   {
     gtk_widget_set_sensitive(g->blue_hue, p->blue_protect > 0.0f);
