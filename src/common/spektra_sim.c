@@ -370,7 +370,7 @@ struct sf_sim_t
   float raw_scale_f;
   int tc_n;
   double *tc_lut;    /* tc_n*tc_n*3 raw CMY exposure (double) */
-  float *sky_spectra;  /* [dt] only while the simulation is built */
+  float *nature_spectra; /* [dt] only while the simulation is built */
   float *tc_lut_f;   /* float copy — halves cache footprint, enables fast path */
 
   /* precomputed float inverses (avoid div per pixel in hot loops) */
@@ -1688,6 +1688,7 @@ void sf_sim_params_defaults(sf_sim_params_t *p)
   p->exposure_comp_ev = 0.0;
   p->scene_light = 0.0;
   p->sky = 0.0;
+  p->foliage = 0.0;
   p->couplers_active = true;
   p->scan_black_correction = p->scan_white_correction = true;
   p->scan_black_level = 0.01;
@@ -3529,12 +3530,26 @@ static double light_brightness(const double *light,
   return sum;
 }
 
+/* three curves given every 10 nm from 380 nm, at the pack's wavelengths */
+static void parts_at_wavelengths(const sf_pack_t *pack,
+                                 const double curves[3][41],
+                                 double parts[3][SF_NWL])
+{
+  for(int l = 0; l < SF_NWL; l++)
+  {
+    const double at = CLAMP((pack->wavelengths[l] - 380.0) / 10.0, 0.0, 40.0);
+    const int i = MIN((int)at, 39);
+    const double f = at - i;
+    for(int k = 0; k < 3; k++)
+      parts[k][l] = (1.0 - f) * curves[k][i] + f * curves[k][i + 1];
+  }
+}
+
 /* the three parts any daylight is mixed from, the blue of a clear sky too, as the
    CIE measured them */
 static void daylight_parts(const sf_pack_t *pack,
                            double parts[3][SF_NWL])
 {
-  /* every 10 nm from 380 nm */
   static const double day[3][41]
       = { { 63.4,  65.8,  94.8,  104.8, 105.9, 96.8,  113.9, 125.6, 125.5, 121.3, 121.3,
             113.5, 113.1, 110.8, 106.5, 108.8, 105.3, 104.4, 100.0, 96.0,  95.1,  89.1,
@@ -3548,13 +3563,29 @@ static void daylight_parts(const sf_pack_t *pack,
             -1.8,  -1.5,  -1.3,  -1.2,  -1.0,  -0.5,  -0.3,  0.0,   0.2,   0.5,   2.1,
             3.2,   4.1,   4.7,   5.1,   6.7,   7.3,   8.6,   9.8,   10.2,  8.3,   9.6,
             8.5,   7.0,   7.6,   8.0,   6.7,   5.2,   7.4,   6.8 } };
-  for(int l = 0; l < SF_NWL; l++)
-  {
-    const double at = CLAMP((pack->wavelengths[l] - 380.0) / 10.0, 0.0, 40.0);
-    const int i = MIN((int)at, 39);
-    const double f = at - i;
-    for(int k = 0; k < 3; k++) parts[k][l] = (1.0 - f) * day[k][i] + f * day[k][i + 1];
-  }
+  parts_at_wavelengths(pack, day, parts);
+}
+
+/* the same for what green leaves reflect and let through: a middle leaf and the
+   two ways others differ from it. Fitted to leaves of the PROSPECT-D model (Feret
+   et al. 2017, GPL-3). The dip near 670 nm is their chlorophyll */
+static void leaf_parts(const sf_pack_t *pack,
+                       double parts[3][SF_NWL])
+{
+  static const double leaf[3][41]
+      = { { 10.7,  10.7,  10.7,  10.7,  10.6,  10.5,  10.5,  10.5,  10.7,  10.8,
+            10.8,  11.1,  12.0,  14.6,  20.2,  26.7,  29.6,  30.7,  29.6,  25.3,
+            21.4,  19.4,  18.5,  17.1,  15.5,  15.0,  14.0,  12.3,  11.2,  10.1,
+            9.8,   12.6,  27.4,  47.2,  64.8,  79.7,  89.4,  93.9,  96.6,  98.9,  100.0 },
+          { 13.6,  13.6,  13.6,  13.4,  13.2,  13.0,  13.0,  12.6,  11.8,  11.2,
+            11.0,  10.0,  7.3,   3.1,   -0.3,  -0.2,  -0.1,  -0.6,  -1.5,  -3.0,
+            -3.2,  -2.8,  -2.6,  -1.9,  -0.7,  -0.4,  0.8,   3.3,   5.5,   8.7,
+            9.5,   1.2,   -4.7,  10.4,  34.1,  59.3,  78.1,  87.2,  92.8,  97.9,  100.0 },
+          { 1.7,   1.7,   1.7,   1.5,   1.2,   1.1,   1.1,   0.6,   -0.1,  -0.5,
+            -0.7,  -1.3,  -2.0,  -0.3,  7.9,   14.9,  10.9,  4.8,   0.7,   -3.9,
+            -7.5,  -9.0,  -9.6,  -10.3, -10.6, -10.7, -10.5, -9.4,  -7.8,  -4.6,
+            -3.9,  -11.2, -5.2,  19.2,  45.2,  68.7,  84.3,  91.3,  95.3,  98.8,  100.0 } };
+  parts_at_wavelengths(pack, leaf, parts);
 }
 
 /* a light of some color temperature: a glowing filament up to 4000 K, daylight
@@ -3603,38 +3634,68 @@ static double smooth_step(const double from,
   return t * t * (3.0 - 2.0 * t);
 }
 
-/* [dt] a copy of the upsampling table whose blues are the light of a clear sky
-   instead of something painted blue. Both are the same color to the eye, but the
-   sky sends the film less red. Every color keeps its value. Only for tables of
-   surfaces: the others already take blue for light */
-static float *sky_spectra(const sf_pack_t *pack,
-                          const sf_table_t *table,
-                          const double amount)
+/* how to find the mix of three parts that has some color, seen in some light */
+static gboolean mix_of_parts(const sf_pack_t *pack,
+                             const double *light,
+                             const double parts[3][SF_NWL],
+                             double to_parts[9])
 {
-  const double *d65 = g_hash_table_lookup(pack->illuminants, "D65");
-  const size_t cells = (size_t)table->tc_n * table->tc_n;
-  float *out = malloc(cells * SF_NWL * sizeof(float));
-  if(!out || !d65)
-  {
-    free(out);
-    return NULL;
-  }
-  memcpy(out, table->spectra, cells * SF_NWL * sizeof(float));
-
-  /* daylight's parts as the table would store them, and the color of each */
-  double parts[3][SF_NWL], colors[9] = { 0.0 }, to_parts[9];
-  daylight_parts(pack, parts);
+  double colors[9] = { 0.0 };
   for(int k = 0; k < 3; k++)
     for(int l = 0; l < SF_NWL; l++)
-    {
-      for(int c = 0; c < 3; c++) colors[c * 3 + k] += parts[k][l] * pack->cmfs[l][c];
-      parts[k][l] /= d65[l];
-    }
-  if(!mat3_inv(to_parts, colors))
+      for(int c = 0; c < 3; c++)
+        colors[c * 3 + k] += parts[k][l] * light[l] * pack->cmfs[l][c];
+  return mat3_inv(to_parts, colors);
+}
+
+/* swap a spectrum by some amount for the mix of parts with the same color */
+static void swap_spectrum(float spec[SF_NWL],
+                          const double xyz[3],
+                          const double parts[3][SF_NWL],
+                          const double to_parts[9],
+                          double amount)
+{
+  if(!(amount > 0.0)) return;
+  double mix[3], other[SF_NWL], most = 1e9;
+  mat3_mulv(mix, to_parts, xyz);
+  for(int l = 0; l < SF_NWL; l++)
   {
-    free(out);
-    return NULL;
+    other[l] = mix[0] * parts[0][l] + mix[1] * parts[1][l] + mix[2] * parts[2][l];
+    if(other[l] < spec[l]) most = MIN(most, spec[l] / (spec[l] - other[l]));
   }
+  /* ease off before any part of the light would turn negative */
+  if(!(most > 0.0)) return;
+  amount /= sqrt(sqrt(1.0 + pow(amount / most, 4.0)));
+  for(int l = 0; l < SF_NWL; l++) spec[l] += amount * (other[l] - spec[l]);
+}
+
+/* [dt] a copy of the upsampling table whose blues are the light of a clear sky and
+   whose greens are leaves, instead of something painted in those colors. Both are
+   the same color to the eye, but sky and leaves send the film less red. Every color
+   keeps its value. Only for tables of surfaces: the others already take blue for
+   light */
+static float *nature_spectra(const sf_pack_t *pack,
+                             const sf_table_t *table,
+                             const double sky,
+                             const double foliage)
+{
+  const double *d65 = g_hash_table_lookup(pack->illuminants, "D65");
+  if(!d65) return NULL;
+
+  /* the parts as the table would store them: what daylight is at D65, and leaves as
+     they are */
+  double day[3][SF_NWL], leaf[3][SF_NWL], to_day[9], to_leaf[9];
+  daylight_parts(pack, day);
+  for(int k = 0; k < 3; k++)
+    for(int l = 0; l < SF_NWL; l++) day[k][l] /= d65[l];
+  leaf_parts(pack, leaf);
+  if(!mix_of_parts(pack, d65, day, to_day) || !mix_of_parts(pack, d65, leaf, to_leaf))
+    return NULL;
+
+  const size_t cells = (size_t)table->tc_n * table->tc_n;
+  float *out = malloc(cells * SF_NWL * sizeof(float));
+  if(!out) return NULL;
+  memcpy(out, table->spectra, cells * SF_NWL * sizeof(float));
 
   /* the way from white to the bluest daylight, where a clear sky lies */
   double white_xy[2], white[2], blue[2];
@@ -3644,6 +3705,8 @@ static float *sky_spectra(const sf_pack_t *pack,
   xy_to_uv(blue, bluest_xy);
   const double length = hypot(blue[0] - white[0], blue[1] - white[1]);
   const double dir[2] = { (blue[0] - white[0]) / length, (blue[1] - white[1]) / length };
+  /* leaves lie along a line too, from dark to light ones */
+  const double middle[2] = { 0.1824, 0.5176 }, leaf_dir[2] = { 0.128, 0.992 };
 
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
@@ -3651,33 +3714,32 @@ static float *sky_spectra(const sf_pack_t *pack,
   for(size_t i = 0; i < cells; i++)
   {
     float *spec = out + i * SF_NWL;
-    double xyz[3] = { 0.0, 0.0, 0.0 }, mix[3];
+    double xyz[3] = { 0.0, 0.0, 0.0 };
     for(int l = 0; l < SF_NWL; l++)
       for(int c = 0; c < 3; c++) xyz[c] += spec[l] * d65[l] * pack->cmfs[l][c];
-    mat3_mulv(mix, to_parts, xyz);
     const double sum = xyz[0] + xyz[1] + xyz[2];
     if(!(sum > 0.0)) continue;
     const double xy[2] = { xyz[0] / sum, xyz[1] / sum };
     double uv[2];
     xy_to_uv(uv, xy);
-    const double along = (uv[0] - white[0]) * dir[0] + (uv[1] - white[1]) * dir[1];
-    const double beside = (uv[0] - white[0]) * dir[1] - (uv[1] - white[1]) * dir[0];
-    /* all of it from a pale sky to the deepest one, gone before the blue of LEDs */
-    double w = amount * smooth_step(0.0, 0.03, along)
-               * (1.0 - smooth_step(0.13, 0.24, along))
-               * (1.0 - smooth_step(0.012, 0.05, fabs(beside)));
-    if(!(w > 0.0)) continue;
 
-    double sky[SF_NWL], most = 1e9;
-    for(int l = 0; l < SF_NWL; l++)
-    {
-      sky[l] = mix[0] * parts[0][l] + mix[1] * parts[1][l] + mix[2] * parts[2][l];
-      if(sky[l] < spec[l]) most = MIN(most, spec[l] / (spec[l] - sky[l]));
-    }
-    /* ease off before any part of the light would turn negative */
-    if(!(most > 0.0)) continue;
-    w /= sqrt(sqrt(1.0 + pow(w / most, 4.0)));
-    for(int l = 0; l < SF_NWL; l++) spec[l] += w * (sky[l] - spec[l]);
+    const double from_white[2] = { uv[0] - white[0], uv[1] - white[1] };
+    const double along = from_white[0] * dir[0] + from_white[1] * dir[1];
+    const double beside = from_white[0] * dir[1] - from_white[1] * dir[0];
+    /* all of it from a pale sky to the deepest one, gone before the blue of LEDs */
+    swap_spectrum(spec, xyz, day, to_day,
+                  sky * smooth_step(0.0, 0.03, along)
+                      * (1.0 - smooth_step(0.13, 0.24, along))
+                      * (1.0 - smooth_step(0.012, 0.05, fabs(beside))));
+
+    const double from_leaf[2] = { uv[0] - middle[0], uv[1] - middle[1] };
+    const double lighter = from_leaf[0] * leaf_dir[0] + from_leaf[1] * leaf_dir[1];
+    const double aside = from_leaf[0] * leaf_dir[1] - from_leaf[1] * leaf_dir[0];
+    /* all of it for any green leaf, gone before gray, skin and the green of LEDs */
+    swap_spectrum(spec, xyz, leaf, to_leaf,
+                  foliage * smooth_step(0.02, 0.045, hypot(from_white[0], from_white[1]))
+                      * (1.0 - smooth_step(0.035, 0.07, fabs(lighter)))
+                      * (1.0 - smooth_step(0.012, 0.035, fabs(aside))));
   }
   return out;
 }
@@ -4076,7 +4138,7 @@ void sf_sim_free(sf_sim_t *s)
 {
   if(!s) return;
   free(s->tc_lut);
-  free(s->sky_spectra);
+  free(s->nature_spectra);
   free(s->tc_lut_f);
   free(s->enl_lut); free(s->enl_sx); free(s->enl_sy); free(s->enl_sz);
   free(s->enl_cmin); free(s->enl_cmax);
@@ -4247,17 +4309,17 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
   s->ev_scale = pow(2.0, p->exposure_comp_ev);
   s->raw_scale = 1.0;
 
-  if(reflectance && p->sky > 0.0)
+  if(reflectance && (p->sky > 0.0 || p->foliage > 0.0))
   {
-    s->sky_spectra = sky_spectra(pack, table, p->sky);
-    if(!s->sky_spectra)
+    s->nature_spectra = nature_spectra(pack, table, p->sky, p->foliage);
+    if(!s->nature_spectra)
     {
-      set_error(errmsg, "spektra_sim: could not put the sky into the upsampling table");
+      set_error(errmsg, "spektra_sim: could not put sky and leaves into the upsampling table");
       sf_sim_free(s);
       return NULL;
     }
   }
-  const float *const spectra = s->sky_spectra ? s->sky_spectra : table->spectra;
+  const float *const spectra = s->nature_spectra ? s->nature_spectra : table->spectra;
 
   /* [su] compute_tc_lut: spectra × (sensitivity × window / norm) for an
      irradiance table; relight × sensitivity, neutral-normalized, for a
@@ -4501,8 +4563,8 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
         }
       free(old);
     }
-    free(s->sky_spectra);
-    s->sky_spectra = NULL;
+    free(s->nature_spectra);
+    s->nature_spectra = NULL;
     /* float copies for the fast per-pixel expose path. ev_scale is copied
        once at the end of the build, together with raw_scale. */
     for(int c = 0; c < 9; c++) s->m_in_f[c] = (float)s->m_in[c];

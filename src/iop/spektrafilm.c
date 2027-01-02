@@ -98,7 +98,7 @@
 #include "common/spektra_core.h"
 #include "common/spektra_sim.h"
 
-DT_MODULE_INTROSPECTION(18, dt_iop_spektrafilm_params_t)
+DT_MODULE_INTROSPECTION(19, dt_iop_spektrafilm_params_t)
 
 /* camera_colors and scan_camera: anything else is sf_camera_hash() of a camera
    picked by hand */
@@ -566,6 +566,8 @@ typedef struct dt_iop_spektrafilm_params_t
   float scene_light;           // $MIN: 0.0 $MAX: 10000.0 $DEFAULT: 0.0 $DESCRIPTION: "scene light"
   /* v18: how much of the blues is taken for a clear sky */
   float sky;                   // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "blue sky"
+  /* v19: how much of the greens is taken for leaves */
+  float foliage;               // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "foliage"
 } dt_iop_spektrafilm_params_t;
 
 /* one discovered profile: stock (= file base name), display name, stage */
@@ -597,6 +599,7 @@ typedef struct dt_iop_spektrafilm_gui_data_t
   GtkWidget *adaptation_bandwidth, *adaptation_surface;
   GtkWidget *upsampling;
   GtkWidget *sky;
+  GtkWidget *foliage;
   GtkWidget *scene_light;
   GtkWidget *camera_colors;
   GtkWidget *scan_section, *scan_light, *scan_camera;
@@ -1131,7 +1134,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version < 1 || old_version > 17) return 1;
+  if(old_version < 1 || old_version > 18) return 1;
 
   dt_iop_spektrafilm_params_t *n = calloc(1, sizeof(dt_iop_spektrafilm_params_t));
   if(!n) return 1;
@@ -1169,6 +1172,8 @@ int legacy_params(dt_iop_module_t *self,
   const size_t v16_size = offsetof(dt_iop_spektrafilm_params_t, scene_light);
   /* v17 -> v18: blue sky appended at 0 */
   const size_t v17_size = offsetof(dt_iop_spektrafilm_params_t, sky);
+  /* v18 -> v19: foliage appended at 0 */
+  const size_t v18_size = offsetof(dt_iop_spektrafilm_params_t, foliage);
   n->scan_camera = SF_CAMERA_TYPICAL;
   if(old_version >= 12)
   {
@@ -1178,11 +1183,12 @@ int legacy_params(dt_iop_module_t *self,
            : old_version == 14 ? v14_size
            : old_version == 15 ? v15_size
            : old_version == 16 ? v16_size
-                               : v17_size);
+           : old_version == 17 ? v17_size
+                               : v18_size);
     if(old_version == 12) n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 18;
+    *new_version = 19;
     return 0;
   }
   if(old_version >= 3)
@@ -1211,7 +1217,7 @@ int legacy_params(dt_iop_module_t *self,
     n->grain_clump_range = 4.0f;
     *new_params = n;
     *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-    *new_version = 18;
+    *new_version = 19;
     return 0;
   }
   const size_t head = offsetof(dt_iop_spektrafilm_params_v2_t, quality);
@@ -1251,7 +1257,7 @@ int legacy_params(dt_iop_module_t *self,
 
   *new_params = n;
   *new_params_size = sizeof(dt_iop_spektrafilm_params_t);
-  *new_version = 18;
+  *new_version = 19;
   return 0;
 }
 
@@ -2015,6 +2021,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &p->exposure_ev, sizeof p->exposure_ev);
   key = _mix64(key, &p->scene_light, sizeof p->scene_light);
   key = _mix64(key, &p->sky, sizeof p->sky);
+  key = _mix64(key, &p->foliage, sizeof p->foliage);
   key = _mix64(key, &p->print_exposure_ev, sizeof p->print_exposure_ev);
   key = _mix64(key, &p->print_auto_exposure, sizeof p->print_auto_exposure);
   key = _mix64(key, &p->print_contrast, sizeof p->print_contrast);
@@ -2376,6 +2383,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     sp.spectral_lut_hash = p->upsampling_hash;
     sp.scene_light = p->scene_light;
     sp.sky = p->sky;
+    sp.foliage = p->foliage;
     sp.scan_black_correction = p->scan_black_correction;
     sp.scan_white_correction = p->scan_white_correction;
     sp.scan_black_level = p->scan_black_level;
@@ -5002,7 +5010,8 @@ static void _stamp_lut_hash(dt_iop_module_t *self)
 /* both halves of the hanatos sensitivity adaptation belong to the irradiance
    formula; sf_sim_build() does not run them for a reflectance table. Shown
    inert there rather than left live, which would offer two switches that
-   change nothing. Blue sky is the other way round: for reflectance tables only */
+   change nothing. Blue sky and foliage are the other way round: for reflectance
+   tables only */
 static void _update_adaptation_sensitivity(const dt_iop_spektrafilm_gui_data_t *g,
                                            const sf_table_entry_t *sel)
 {
@@ -5010,6 +5019,7 @@ static void _update_adaptation_sensitivity(const dt_iop_spektrafilm_gui_data_t *
   gtk_widget_set_sensitive(g->adaptation_bandwidth, !reflectance);
   gtk_widget_set_sensitive(g->adaptation_surface, !reflectance);
   gtk_widget_set_sensitive(g->sky, reflectance);
+  gtk_widget_set_sensitive(g->foliage, reflectance);
 }
 
 /* what keeps the camera's colors from reaching this module untouched, or NULL */
@@ -7841,6 +7851,14 @@ void gui_init(dt_iop_module_t *self)
       g->sky,
       _("how much blue is taken for sky: deeper, a little more cyan.\n"
         "goes by color, so blue clothes change too.\n"
+        "not for hanatos."));
+
+  g->foliage = dt_bauhaus_slider_from_params(self, "foliage");
+  dt_bauhaus_slider_set_format(g->foliage, "%");
+  gtk_widget_set_tooltip_text(
+      g->foliage,
+      _("how much green is taken for leaves: less yellow.\n"
+        "goes by color, so green clothes change too.\n"
         "not for hanatos."));
 
   g->scene_light = dt_bauhaus_slider_from_params(self, "scene_light");

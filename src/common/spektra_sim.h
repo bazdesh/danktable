@@ -530,6 +530,8 @@ typedef struct sf_sim_params_t
   /* [dt] how much of the blues is taken for sky instead of for something blue,
      0 to 1, for tables of surfaces */
   double sky;                   /* 0 */
+  /* [dt] the same for greens and leaves */
+  double foliage;               /* 0 */
   /* [su] SettingsParams.apply_hanatos2025_adaptation_bandwidth /
    * ..._adaptation_surface: the two halves of the hanatos2025 sensitivity
    * adaptation, both applied in sf_sim_build() and both skipped for a profile
